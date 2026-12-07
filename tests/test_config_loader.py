@@ -1,0 +1,40 @@
+from pathlib import Path
+
+import pytest
+
+from ireceptionist.config import (
+    ClientConfigNotFoundError,
+    build_agent_instructions,
+    format_inr_lakhs,
+    load_client_config,
+)
+
+
+def test_load_demo_realty_config() -> None:
+    cfg = load_client_config("darion_demo_realty", Path("configs/clients"))
+    assert cfg.client_id == "darion_demo_realty"
+    assert cfg.agency.name == "Darion Signature Estates"
+    assert cfg.qualification.min_budget_inr == 4_500_000
+    assert len(cfg.inventory) == 3
+    assert cfg.voice_pipeline.tts_provider == "sarvam"
+
+
+def test_load_missing_client_raises() -> None:
+    with pytest.raises(ClientConfigNotFoundError):
+        load_client_config("non_existent_client", Path("configs/clients"))
+
+
+def test_format_inr_lakhs_and_crores() -> None:
+    assert format_inr_lakhs(4_500_000) == "₹45.0 Lakhs"
+    assert format_inr_lakhs(24_000_000) == "₹2.40 Cr"
+
+
+def test_build_agent_instructions_includes_inventory_and_guardrails() -> None:
+    cfg = load_client_config("darion_demo_realty", Path("configs/clients"))
+    prompt = build_agent_instructions(cfg)
+    assert "Darion Signature Estates" in prompt
+    assert "Darion Meadows" in prompt
+    assert "₹45.0 Lakhs" in prompt
+    assert "record_qualified_lead" in prompt
+    assert "check_calendar_availability" in prompt
+    assert "book_site_visit" in prompt

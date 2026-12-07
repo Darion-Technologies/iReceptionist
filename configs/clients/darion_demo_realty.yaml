@@ -1,0 +1,92 @@
+version: '1.0'
+client_id: darion_demo_realty
+vertical: real_estate
+agency:
+  name: Darion Signature Estates
+  city: Hyderabad
+  timezone: Asia/Kolkata
+  operating_hours:
+    weekdays: 09:00-20:00
+    weekends: 09:30-19:00
+  failover_agent_name: Pavan Darivemula
+  failover_agent_phone: '+919876543210'
+  agent_email: visits@dariongroup.example
+voice_pipeline:
+  stt_provider: sarvam
+  stt_model: saaras:v4
+  stt_language: unknown
+  llm_provider: sarvam
+  llm_model: sarvam-105b-conversations
+  tts_provider: sarvam
+  tts_model: bulbul:v4-flash
+  tts_voice: simran_en_conversation
+  tts_language: en-IN
+  min_interruption_duration: 0.35
+  allow_interruptions: true
+qualification:
+  min_budget_inr: 4500000
+  currency_display: INR (Lakhs / Crores)
+  target_localities:
+  - Kokapet
+  - Tellapur
+  - Mokila
+  - Shankarpally
+  - Narsingi
+  supported_asset_categories:
+  - open_plots
+  - gated_villas
+  - high_rise_apartments
+  supported_timelines:
+  - immediate_0_3_months
+  - short_term_3_6_months
+  - medium_term_6_12_months
+  - exploratory_12_plus_months
+inventory:
+- project_id: darion-meadows-mokila
+  name: Darion Meadows
+  asset_category: open_plots
+  locality: Mokila
+  area_range_sqft: 1800 - 3600 sq ft (200 - 400 sq yds)
+  price_band_inr: ₹48 Lakhs - ₹96 Lakhs
+  highlights:
+  - HMDA & RERA approved gated layout
+  - 40 ft & 30 ft blacktop internal roads
+  - 15 mins from Kokapet Neopolis
+- project_id: darion-crest-tellapur
+  name: Darion Crest Villas
+  asset_category: gated_villas
+  locality: Tellapur
+  area_range_sqft: 2800 - 3850 sq ft
+  price_band_inr: ₹2.4 Cr - ₹3.4 Cr
+  highlights:
+  - 4 BHK triplex villas with private lawn
+  - 22,000 sq ft clubhouse and Olympic pool
+  - Possession ready in Q4 2027
+- project_id: darion-skyline-kokapet
+  name: Darion Skyline
+  asset_category: high_rise_apartments
+  locality: Kokapet
+  area_range_sqft: 1650 - 2450 sq ft
+  price_band_inr: ₹1.45 Cr - ₹2.25 Cr
+  highlights:
+  - 3 & 4 BHK corner residences overlooking Osman Sagar
+  - 5 mins to Outer Ring Road Exit 1
+faqs:
+- question: Are the layouts RERA and HMDA approved?
+  answer: Yes, all Darion Signature Estates projects hold active RERA registrations
+    and HMDA approvals, with bank loan tie-ups across SBI, HDFC, and ICICI.
+- question: Can I visit the site on Sunday?
+  answer: Yes, site visits are open seven days a week between 9:30 AM and 6:30 PM
+    with a dedicated relationship manager.
+- question: Is spot booking discount available?
+  answer: Pricing and spot offers are finalized directly with our senior relationship
+    manager during your site visit.
+integrations:
+  google_calendar_id: primary
+  google_credentials_file: ''
+  visit_duration_minutes: 45
+  slot_window_start_hour: 10
+  slot_window_end_hour: 18
+  notification_webhook_url: ''
+  whatsapp_enabled: true
+  sms_enabled: true

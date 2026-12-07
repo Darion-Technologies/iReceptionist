@@ -1,0 +1,590 @@
+import React, { useEffect, useState } from 'react';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { PortalShell } from '../components/PortalShell';
+import { apiFetch, AuthMeResponse, VerticalType } from '../lib/api';
+
+function GoogleGIcon() {
+  return (
+    <svg width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
+      <path fill="#4285F4" d="M23.745 12.27c0-.7-.06-1.4-.19-2.07H12v4.51h6.6c-.29 1.52-1.14 2.82-2.4 3.68v3.05h3.88c2.27-2.09 3.665-5.17 3.665-9.17Z" />
+      <path fill="#34A853" d="M12 24c3.24 0 5.95-1.08 7.93-2.91l-3.88-3.05c-1.08.72-2.45 1.16-4.05 1.16-3.12 0-5.77-2.11-6.72-4.96H1.29v3.14C3.26 21.3 7.31 24 12 24Z" />
+      <path fill="#FBBC05" d="M5.28 14.24c-.24-.72-.38-1.49-.38-2.24s.14-1.52.38-2.24V6.62H1.29C.47 8.24 0 10.06 0 12s.47 3.76 1.29 5.38l3.99-3.14Z" />
+      <path fill="#EA4335" d="M12 4.75c1.77 0 3.35.61 4.6 1.8l3.42-3.42C17.95 1.19 15.24 0 12 0 7.31 0 3.26 2.7 1.29 6.62l3.99 3.14c.95-2.85 3.6-4.96 6.72-4.96Z" />
+    </svg>
+  );
+}
+
+export function LoginPage() {
+  const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const nextPath = searchParams.get('next') || '';
+  const urlError = searchParams.get('auth_error');
+
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [errorMsg, setErrorMsg] = useState<string | null>(urlError);
+  const [submitting, setSubmitting] = useState(false);
+
+  const handleLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSubmitting(true);
+    setErrorMsg(null);
+    try {
+      const res = await apiFetch<{ redirect_to: string }>('/api/v1/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({ email, password }),
+      });
+      navigate(nextPath && nextPath.startsWith('/') ? nextPath : res.redirect_to);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to sign in.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleGoogleLogin = async () => {
+    setErrorMsg(null);
+    try {
+      const target = nextPath && nextPath.startsWith('/') ? nextPath : '/client/darion_demo_realty';
+      const res = await apiFetch<{ auth_url: string | null; detail?: string }>(
+        `/api/v1/auth/google/start?mode=json&next_path=${encodeURIComponent(target)}`
+      );
+      if (res.auth_url) {
+        window.location.href = res.auth_url;
+        return;
+      }
+      setErrorMsg(res.detail || 'Google Sign-In is not configured on this server yet.');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not initiate Google sign-in.');
+    }
+  };
+
+  return (
+    <PortalShell
+      badge="Workspace Sign In"
+      title="Sign in to iReceptionist"
+      subtitle="Access your Client Portal, live call summaries, and Google Calendar sync."
+    >
+      <div className="max-w-md mx-auto rounded-2xl border border-[#e4e6ef] bg-white p-6 md:p-8 space-y-5 shadow-xs">
+        {errorMsg && (
+          <div className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700">
+            {errorMsg}
+          </div>
+        )}
+
+        <button
+          type="button"
+          onClick={handleGoogleLogin}
+          className="w-full h-10 rounded-xl border border-[#dcdfe9] bg-white hover:bg-[#f7f8fc] flex items-center justify-center gap-2.5 text-xs font-semibold text-tx cursor-pointer transition-colors"
+        >
+          <GoogleGIcon />
+          <span>Continue with Google</span>
+        </button>
+
+        <div className="flex items-center gap-3 text-[11px] text-tx-tertiary">
+          <div className="flex-1 h-px bg-[#eef0f6]" />
+          <span>or sign in with work email</span>
+          <div className="flex-1 h-px bg-[#eef0f6]" />
+        </div>
+
+        <form onSubmit={handleLogin} className="space-y-4 text-xs">
+          <div>
+            <label htmlFor="login-email" className="block font-medium text-tx mb-1">
+              Work Email
+            </label>
+            <input
+              id="login-email"
+              type="email"
+              required
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              placeholder="founder@signatureestates.in"
+              className="w-full h-10 px-3 rounded-lg border border-[#dcdfe9] text-xs"
+            />
+          </div>
+
+          <div>
+            <label htmlFor="login-password" className="block font-medium text-tx mb-1">
+              Password
+            </label>
+            <input
+              id="login-password"
+              type="password"
+              required
+              autoComplete="current-password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              placeholder="Enter password"
+              className="w-full h-10 px-3 rounded-lg border border-[#dcdfe9] text-xs"
+            />
+          </div>
+
+          <button
+            type="submit"
+            disabled={submitting}
+            className="w-full h-10 rounded-xl bg-sr-indigo-600 hover:bg-sr-indigo-500 disabled:opacity-60 text-white text-xs font-semibold cursor-pointer transition-colors"
+          >
+            {submitting ? 'Signing in…' : 'Sign In'}
+          </button>
+        </form>
+
+        <p className="text-center text-xs text-tx-secondary pt-2 border-t border-[#eef0f6]">
+          Setting up a new office or clinic?{' '}
+          <Link to="/signup" className="font-semibold text-sr-indigo-700 hover:underline">
+            Create Business Account
+          </Link>
+        </p>
+      </div>
+    </PortalShell>
+  );
+}
+
+export function SignupPage() {
+  const navigate = useNavigate();
+  const [fullName, setFullName] = useState('');
+  const [email, setEmail] = useState('');
+  const [phone, setPhone] = useState('+91');
+  const [password, setPassword] = useState('');
+  const [agencyName, setAgencyName] = useState('');
+  const [vertical, setVertical] = useState<VerticalType>('real_estate');
+  const [city, setCity] = useState('Hyderabad');
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSubmitting(true);
+    setErrorMsg(null);
+    try {
+      const res = await apiFetch<{ redirect_to: string }>('/api/v1/auth/signup', {
+        method: 'POST',
+        body: JSON.stringify({
+          full_name: fullName,
+          email,
+          phone,
+          password,
+          agency_name: agencyName,
+          vertical,
+          city,
+        }),
+      });
+      navigate(res.redirect_to);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Signup failed.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <PortalShell
+      badge="New Workspace · Guided Onboarding"
+      title="Create your business account"
+      subtitle="Launch your 24/7 AI phone receptionist in under 15 minutes."
+    >
+      <div className="max-w-lg mx-auto rounded-2xl border border-[#e4e6ef] bg-white p-6 md:p-8 space-y-5 shadow-xs">
+        {errorMsg && (
+          <div className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700">
+            {errorMsg}
+          </div>
+        )}
+
+        <form onSubmit={handleSubmit} className="space-y-4 text-xs">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label htmlFor="signup-name" className="block font-medium text-tx mb-1">
+                Your Full Name
+              </label>
+              <input
+                id="signup-name"
+                type="text"
+                required
+                value={fullName}
+                onChange={(e) => setFullName(e.target.value)}
+                placeholder="Ananya Rao"
+                className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9] text-xs"
+              />
+            </div>
+            <div>
+              <label htmlFor="signup-phone" className="block font-medium text-tx mb-1">
+                Mobile (WhatsApp Alerts)
+              </label>
+              <input
+                id="signup-phone"
+                type="tel"
+                required
+                value={phone}
+                onChange={(e) => setPhone(e.target.value)}
+                placeholder="+919848011223"
+                className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9] text-xs"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label htmlFor="signup-agency" className="block font-medium text-tx mb-1">
+                Business / Clinic Name
+              </label>
+              <input
+                id="signup-agency"
+                type="text"
+                required
+                value={agencyName}
+                onChange={(e) => setAgencyName(e.target.value)}
+                placeholder="CarePlus Dental Studio"
+                className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9] text-xs"
+              />
+            </div>
+            <div>
+              <label htmlFor="signup-vertical" className="block font-medium text-tx mb-1">
+                Industry
+              </label>
+              <select
+                id="signup-vertical"
+                value={vertical}
+                onChange={(e) => setVertical(e.target.value as VerticalType)}
+                className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9] bg-white text-xs"
+              >
+                <option value="real_estate">Real Estate &amp; Plots</option>
+                <option value="clinic">Clinics &amp; Care Centers</option>
+                <option value="service_firm">Service Firm &amp; Advisory</option>
+              </select>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label htmlFor="signup-city" className="block font-medium text-tx mb-1">
+                Primary City
+              </label>
+              <input
+                id="signup-city"
+                type="text"
+                required
+                value={city}
+                onChange={(e) => setCity(e.target.value)}
+                className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9] text-xs"
+              />
+            </div>
+            <div>
+              <label htmlFor="signup-email" className="block font-medium text-tx mb-1">
+                Work Email
+              </label>
+              <input
+                id="signup-email"
+                type="email"
+                required
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="you@company.in"
+                className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9] text-xs"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label htmlFor="signup-password" className="block font-medium text-tx mb-1">
+              Password (minimum 8 characters)
+            </label>
+            <input
+              id="signup-password"
+              type="password"
+              required
+              minLength={8}
+              autoComplete="new-password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9] text-xs"
+            />
+          </div>
+
+          <button
+            type="submit"
+            disabled={submitting}
+            className="w-full h-10 rounded-xl bg-sr-indigo-600 hover:bg-sr-indigo-500 disabled:opacity-60 text-white text-xs font-semibold cursor-pointer transition-colors"
+          >
+            {submitting ? 'Creating workspace…' : 'Create Account & Start Setup →'}
+          </button>
+        </form>
+
+        <p className="text-center text-xs text-tx-secondary pt-2 border-t border-[#eef0f6]">
+          Already have an account?{' '}
+          <Link to="/login" className="font-semibold text-sr-indigo-700 hover:underline">
+            Sign in here
+          </Link>
+        </p>
+      </div>
+    </PortalShell>
+  );
+}
+
+export function InviteAcceptPage() {
+  const { token = '' } = useParams();
+  const navigate = useNavigate();
+  const [inviteInfo, setInviteInfo] = useState<{
+    agency_name: string;
+    email: string;
+    role: string;
+  } | null>(null);
+  const [fullName, setFullName] = useState('');
+  const [phone, setPhone] = useState('+91');
+  const [password, setPassword] = useState('');
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    apiFetch<{ agency_name: string; email: string; role: string }>(
+      `/api/v1/auth/invites/${encodeURIComponent(token)}`
+    )
+      .then(setInviteInfo)
+      .catch((err) =>
+        setErrorMsg(err instanceof Error ? err.message : 'Invite link is invalid or expired.')
+      );
+  }, [token]);
+
+  const handleAccept = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg(null);
+    try {
+      const res = await apiFetch<{ redirect_to: string }>(
+        `/api/v1/auth/invites/${encodeURIComponent(token)}/accept`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ full_name: fullName, phone, password }),
+        }
+      );
+      navigate(res.redirect_to);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not accept invite.');
+    }
+  };
+
+  return (
+    <PortalShell
+      badge="Team Invitation"
+      title={inviteInfo ? `Join ${inviteInfo.agency_name}` : 'Accept Workspace Invite'}
+      subtitle={inviteInfo ? `Invited as ${inviteInfo.role.replace(/_/g, ' ')} (${inviteInfo.email})` : ''}
+    >
+      <div className="max-w-md mx-auto rounded-2xl border border-[#e4e6ef] bg-white p-6 space-y-4 text-xs">
+        {errorMsg && (
+          <div className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-red-700">
+            {errorMsg}
+          </div>
+        )}
+        {inviteInfo && (
+          <form onSubmit={handleAccept} className="space-y-3.5">
+            <div>
+              <label className="block font-medium text-tx mb-1">Full Name</label>
+              <input
+                type="text"
+                required
+                value={fullName}
+                onChange={(e) => setFullName(e.target.value)}
+                className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9]"
+              />
+            </div>
+            <div>
+              <label className="block font-medium text-tx mb-1">Mobile Number</label>
+              <input
+                type="tel"
+                value={phone}
+                onChange={(e) => setPhone(e.target.value)}
+                className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9]"
+              />
+            </div>
+            <div>
+              <label className="block font-medium text-tx mb-1">Set Password (min 8 chars)</label>
+              <input
+                type="password"
+                required
+                minLength={8}
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9]"
+              />
+            </div>
+            <button
+              type="submit"
+              className="w-full h-10 rounded-xl bg-sr-indigo-600 hover:bg-sr-indigo-500 text-white font-semibold cursor-pointer"
+            >
+              Accept &amp; Open Portal
+            </button>
+          </form>
+        )}
+      </div>
+    </PortalShell>
+  );
+}
+
+export function AccountPage() {
+  const navigate = useNavigate();
+  const [me, setMe] = useState<AuthMeResponse | null>(null);
+  const [fullName, setFullName] = useState('');
+  const [phone, setPhone] = useState('');
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [notice, setNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    apiFetch<AuthMeResponse>('/api/v1/auth/me')
+      .then((res) => {
+        setMe(res);
+        if (res.user) {
+          setFullName(res.user.full_name);
+          setPhone(res.user.phone);
+        } else if (res.auth_mode === 'enforced') {
+          navigate('/login?next=/account');
+        }
+      })
+      .catch(() => {});
+  }, [navigate]);
+
+  const handleSaveProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setNotice(null);
+    try {
+      await apiFetch('/api/v1/auth/account', {
+        method: 'PATCH',
+        body: JSON.stringify({
+          full_name: fullName,
+          phone,
+          ...(newPassword ? { current_password: currentPassword, new_password: newPassword } : {}),
+        }),
+      });
+      setCurrentPassword('');
+      setNewPassword('');
+      setNotice('Account details updated.');
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : 'Unable to save changes.');
+    }
+  };
+
+  const handleRevokeOthers = async () => {
+    await apiFetch('/api/v1/auth/sessions/revoke-others', { method: 'POST' });
+    setNotice('Signed out all other active devices.');
+  };
+
+  const handleLogout = async () => {
+    await apiFetch('/api/v1/auth/logout', { method: 'POST' });
+    navigate('/login');
+  };
+
+  return (
+    <PortalShell
+      badge="Personal Account & Security"
+      title="Account Settings"
+      subtitle={me?.user ? `${me.user.email} · Role: ${me.user.global_role}` : 'Sign in to manage personal security settings'}
+      rightSlot={
+        me?.user ? (
+          <Link
+            to={me.user.default_client_id ? `/client/${me.user.default_client_id}` : '/admin'}
+            className="h-9 px-4 rounded-xl border border-[#dcdfe9] bg-white flex items-center text-xs font-medium text-tx hover:bg-[#f4f5f8]"
+          >
+            ← Back to Portal
+          </Link>
+        ) : (
+          <Link
+            to="/login"
+            className="h-9 px-4 rounded-xl bg-sr-indigo-600 text-white flex items-center text-xs font-medium"
+          >
+            Sign In
+          </Link>
+        )
+      }
+    >
+      {!me?.user ? (
+        <div className="max-w-md mx-auto rounded-2xl border border-[#e4e6ef] bg-white p-6 text-center space-y-3 text-xs">
+          <p className="text-tx-secondary">
+            You are browsing in open preview mode. Sign in or create a business account to manage team seats and security settings.
+          </p>
+          <div className="flex justify-center gap-2">
+            <Link to="/login" className="px-4 py-2 rounded-lg bg-sr-indigo-600 text-white font-medium">
+              Sign In
+            </Link>
+            <Link to="/signup" className="px-4 py-2 rounded-lg border border-[#dcdfe9] text-tx font-medium">
+              Create Account
+            </Link>
+          </div>
+        </div>
+      ) : (
+        <div className="max-w-2xl mx-auto space-y-4">
+          {notice && (
+            <div className="rounded-xl border border-sr-indigo-200 bg-sr-indigo-50 px-4 py-2.5 text-xs text-sr-indigo-900">
+              {notice}
+            </div>
+          )}
+          <form onSubmit={handleSaveProfile} className="rounded-2xl border border-[#e4e6ef] bg-white p-6 space-y-4 text-xs">
+            <h2 className="font-matter font-semibold text-sm text-tx">Profile &amp; Password</h2>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="block font-medium text-tx mb-1">Full Name</label>
+                <input
+                  type="text"
+                  required
+                  value={fullName}
+                  onChange={(e) => setFullName(e.target.value)}
+                  className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9]"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-tx mb-1">Mobile Number</label>
+                <input
+                  type="tel"
+                  value={phone}
+                  onChange={(e) => setPhone(e.target.value)}
+                  className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9]"
+                />
+              </div>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-[#eef0f6]">
+              <div>
+                <label className="block font-medium text-tx mb-1">Current Password</label>
+                <input
+                  type="password"
+                  value={currentPassword}
+                  onChange={(e) => setCurrentPassword(e.target.value)}
+                  placeholder="Required only if changing password"
+                  className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9]"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-tx mb-1">New Password (Optional)</label>
+                <input
+                  type="password"
+                  minLength={8}
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9]"
+                />
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={handleRevokeOthers}
+                  className="h-9 px-3.5 rounded-lg border border-[#dcdfe9] hover:bg-[#f4f5f8] text-tx-secondary cursor-pointer"
+                >
+                  Revoke Other Devices
+                </button>
+                <button
+                  type="button"
+                  onClick={handleLogout}
+                  className="h-9 px-3.5 rounded-lg border border-red-200 text-red-700 hover:bg-red-50 cursor-pointer"
+                >
+                  Sign Out
+                </button>
+              </div>
+              <button
+                type="submit"
+                className="h-9 px-4 rounded-lg bg-sr-indigo-600 hover:bg-sr-indigo-500 text-white font-medium cursor-pointer"
+              >
+                Save Changes
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+    </PortalShell>
+  );
+}

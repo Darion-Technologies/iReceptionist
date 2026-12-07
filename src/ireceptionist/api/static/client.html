@@ -1,0 +1,703 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Site Visit Schedule · Client Portal</title>
+  <style>
+    :root {
+      --bg: #f5f7fa;
+      --surface: #ffffff;
+      --surface-2: #f8fafc;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --muted: #64748b;
+      --emerald: #059669;
+      --emerald-bg: #ecfdf5;
+      --blue: #2563eb;
+      --blue-bg: #eff6ff;
+      --amber: #d97706;
+      --amber-bg: #fffbeb;
+      --red: #dc2626;
+      --red-bg: #fef2f2;
+      --radius: 12px;
+      --font: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--font);
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+    }
+    .header {
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      padding: 14px 28px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 16px;
+      flex-wrap: wrap;
+      position: sticky;
+      top: 0;
+      z-index: 20;
+    }
+    .header-left { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+    .agency-badge {
+      width: 38px;
+      height: 38px;
+      border-radius: 10px;
+      background: linear-gradient(135deg, #059669, #10b981);
+      color: #fff;
+      font-weight: 800;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 16px;
+    }
+    .agency-name { font-size: 17px; font-weight: 700; letter-spacing: -0.01em; }
+    .agency-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+    .header-right { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+
+    .container { max-width: 1280px; margin: 0 auto; padding: 24px 28px; }
+    .kpis {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      gap: 14px;
+      margin-bottom: 22px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px;
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+    }
+    .kpi-label { font-size: 12px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; }
+    .kpi-num { font-size: 28px; font-weight: 700; margin-top: 6px; letter-spacing: -0.02em; }
+
+    .tabs {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 18px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 10px;
+      flex-wrap: wrap;
+    }
+    .tab-btn {
+      background: transparent;
+      border: 1px solid transparent;
+      color: var(--muted);
+      padding: 8px 14px;
+      border-radius: 8px;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .tab-btn:hover { color: var(--text); background: var(--surface); }
+    .tab-btn.active { background: var(--surface); color: var(--emerald); border-color: var(--border); box-shadow: 0 1px 2px rgba(0,0,0,0.04); }
+
+    .btn {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 8px 14px;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      text-decoration: none;
+    }
+    .btn:hover { background: var(--surface-2); }
+    .btn.primary { background: var(--emerald); color: #fff; border-color: var(--emerald); }
+    .btn.primary:hover { filter: brightness(0.95); }
+    .btn.sm { padding: 5px 10px; font-size: 12px; }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: capitalize;
+    }
+    .pill.confirmed, .pill.qualified { background: var(--emerald-bg); color: var(--emerald); }
+    .pill.completed, .pill.blue { background: var(--blue-bg); color: var(--blue); }
+    .pill.rescheduled, .pill.nurture { background: var(--amber-bg); color: var(--amber); }
+    .pill.cancelled, .pill.unqualified { background: var(--red-bg); color: var(--red); }
+
+    .schedule-layout { display: grid; grid-template-columns: 1.6fr 1fr; gap: 18px; align-items: start; }
+    @media (max-width: 960px) { .schedule-layout { grid-template-columns: 1fr; } }
+
+    .filter-bar {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      flex-wrap: wrap;
+      margin-bottom: 14px;
+    }
+    .chip {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--muted);
+      padding: 6px 12px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .chip.active { background: var(--text); color: #fff; border-color: var(--text); }
+
+    .day-group { margin-bottom: 20px; }
+    .day-title {
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      margin-bottom: 10px;
+      padding-bottom: 6px;
+      border-bottom: 1px solid var(--border);
+    }
+    .visit-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-left: 4px solid var(--emerald);
+      border-radius: 10px;
+      padding: 14px 16px;
+      margin-bottom: 10px;
+      display: flex;
+      justify-content: space-between;
+      gap: 14px;
+      flex-wrap: wrap;
+    }
+    .visit-card.cancelled { border-left-color: var(--red); opacity: 0.7; }
+    .visit-card.completed { border-left-color: var(--blue); }
+    .visit-time { font-size: 15px; font-weight: 700; color: var(--text); }
+    .visit-project { font-size: 13px; font-weight: 600; color: var(--emerald); margin-top: 2px; }
+    .visit-prospect { font-size: 13px; margin-top: 6px; }
+    .visit-actions { display: flex; flex-direction: column; align-items: flex-end; gap: 8px; }
+
+    .slot-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 9px 12px;
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      margin-bottom: 7px;
+      font-size: 13px;
+      background: var(--surface-2);
+    }
+    .slot-row.booked { background: var(--emerald-bg); border-color: rgba(5, 150, 105, 0.25); }
+
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { padding: 11px 12px; text-align: left; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+
+    input, select, textarea {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 13px;
+      font-family: inherit;
+    }
+    label.field { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--muted); font-weight: 600; margin-bottom: 10px; }
+
+    .pane { display: none; }
+    .pane.active { display: block; }
+
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(15, 23, 42, 0.5);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      z-index: 100;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      max-width: 560px;
+      width: 100%;
+      max-height: 85vh;
+      overflow-y: auto;
+      padding: 22px;
+    }
+    .msg-bubble { padding: 10px 12px; border-radius: 10px; margin-bottom: 8px; font-size: 13px; }
+    .msg-caller { background: var(--blue-bg); }
+    .msg-agent { background: var(--emerald-bg); }
+    .msg-system { background: var(--amber-bg); font-size: 12px; }
+    .toast {
+      position: fixed;
+      bottom: 20px;
+      right: 20px;
+      background: var(--text);
+      color: #fff;
+      padding: 10px 16px;
+      border-radius: 10px;
+      font-size: 13px;
+      font-weight: 600;
+      display: none;
+      z-index: 200;
+    }
+    .muted { color: var(--muted); }
+  </style>
+</head>
+<body>
+  <header class="header">
+    <div class="header-left">
+      <div class="agency-badge" id="agencyLogo">D</div>
+      <div>
+        <div class="agency-name" id="agencyName">Loading...</div>
+        <div class="agency-sub" id="agencyMeta">Site Visit Schedule &amp; Lead Portal</div>
+      </div>
+    </div>
+    <div class="header-right">
+      <select id="clientSwitcher" onchange="window.location.href='/client/' + encodeURIComponent(this.value)"></select>
+      <a class="btn sm" href="/admin">Superadmin</a>
+      <button class="btn primary" onclick="openBookModal()">+ Book Site Visit</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <div class="kpis">
+      <div class="card">
+        <div class="kpi-label">Upcoming Confirmed</div>
+        <div class="kpi-num" id="statConfirmed">0</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">Completed Visits</div>
+        <div class="kpi-num" id="statCompleted">0</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">Qualified Leads</div>
+        <div class="kpi-num" id="statQualified">0</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">Inbound Calls</div>
+        <div class="kpi-num" id="statCalls">0</div>
+      </div>
+    </div>
+
+    <div class="tabs">
+      <button class="tab-btn active" data-pane="schedule">Site Visit Schedule</button>
+      <button class="tab-btn" data-pane="leads">Leads Pipeline</button>
+      <button class="tab-btn" data-pane="calls">Call Logs &amp; Transcripts</button>
+    </div>
+
+    <!-- SCHEDULE PANE -->
+    <section id="pane-schedule" class="pane active">
+      <div class="schedule-layout">
+        <div class="card">
+          <div class="filter-bar">
+            <button class="chip active" onclick="setDateMode('all', this)">All Visits</button>
+            <button class="chip" onclick="setDateMode('today', this)">Today</button>
+            <button class="chip" onclick="setDateMode('tomorrow', this)">Tomorrow</button>
+            <input type="date" id="datePickerFilter" onchange="setDateMode('custom', null)" />
+            <select id="projectFilter" onchange="renderSchedule()">
+              <option value="">All Projects</option>
+            </select>
+          </div>
+          <div id="scheduleAgenda"></div>
+        </div>
+
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;gap:8px;">
+            <strong style="font-size:15px;">Day Slot Timeline</strong>
+            <input type="date" id="timelineDate" onchange="renderDayTimeline()" />
+          </div>
+          <div id="dayTimeline"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- LEADS PANE -->
+    <section id="pane-leads" class="pane">
+      <div class="card" style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th>Prospect</th>
+              <th>Budget &amp; Type</th>
+              <th>Preferred Areas</th>
+              <th>Timeline</th>
+              <th>Notes</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody id="leadsBody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- CALLS PANE -->
+    <section id="pane-calls" class="pane">
+      <div class="card" style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th>Caller Number</th>
+              <th>Status</th>
+              <th>Started</th>
+              <th>Transcript</th>
+            </tr>
+          </thead>
+          <tbody id="callsBody"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <!-- Book Visit Modal -->
+  <div class="modal-backdrop" id="bookModal">
+    <div class="modal">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">
+        <h2 style="margin:0;font-size:18px;">Schedule Site Visit</h2>
+        <button class="btn sm" onclick="closeModal('bookModal')">Close</button>
+      </div>
+      <label class="field">Project
+        <select id="bkProject"></select>
+      </label>
+      <label class="field">Prospect Name
+        <input id="bkName" placeholder="e.g. Karthik Reddy" />
+      </label>
+      <label class="field">Prospect Phone
+        <input id="bkPhone" placeholder="+919876543210" />
+      </label>
+      <label class="field">Date &amp; Time
+        <input id="bkStart" type="datetime-local" />
+      </label>
+      <label class="field">Notes
+        <textarea id="bkNotes" rows="2" placeholder="Plot preference, pickup notes..."></textarea>
+      </label>
+      <div style="display:flex;justify-content:flex-end;gap:10px;margin-top:12px;">
+        <button class="btn" onclick="closeModal('bookModal')">Cancel</button>
+        <button class="btn primary" onclick="submitBooking()">Confirm Booking</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Transcript Modal -->
+  <div class="modal-backdrop" id="transcriptModal">
+    <div class="modal">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">
+        <h2 style="margin:0;font-size:18px;" id="trTitle">Call Transcript</h2>
+        <button class="btn sm" onclick="closeModal('transcriptModal')">Close</button>
+      </div>
+      <div id="trBody"></div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    const clientId = decodeURIComponent(window.location.pathname.split("/").filter(Boolean)[1] || "");
+    const state = { data: null, dateMode: "all" };
+
+    document.querySelectorAll(".tab-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
+        document.querySelectorAll(".pane").forEach((p) => p.classList.remove("active"));
+        btn.classList.add("active");
+        document.getElementById("pane-" + btn.dataset.pane).classList.add("active");
+      });
+    });
+
+    function esc(v) {
+      return String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+    }
+
+    function toast(msg) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.style.display = "block";
+      setTimeout(() => (el.style.display = "none"), 2600);
+    }
+
+    function todayYmd(offsetDays = 0) {
+      const d = new Date();
+      d.setDate(d.getDate() + offsetDays);
+      return d.toISOString().slice(0, 10);
+    }
+
+    function formatTime(iso) {
+      return new Date(iso).toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit", hour12: true });
+    }
+
+    function formatDayHeading(ymd) {
+      if (ymd === todayYmd(0)) return "Today · " + ymd;
+      if (ymd === todayYmd(1)) return "Tomorrow · " + ymd;
+      return new Date(ymd + "T00:00:00").toLocaleDateString("en-IN", { weekday: "long", day: "numeric", month: "short", year: "numeric" });
+    }
+
+    function formatInr(val) {
+      if (!val) return "—";
+      if (val >= 10000000) return "₹" + (val / 10000000).toFixed(2) + " Cr";
+      return "₹" + (val / 100000).toFixed(1) + " L";
+    }
+
+    async function api(url, opts = {}) {
+      const res = await fetch(url, { headers: { "Content-Type": "application/json" }, ...opts });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({ detail: res.statusText }));
+        throw new Error(err.detail || "Request failed");
+      }
+      return res.json();
+    }
+
+    async function loadDashboard() {
+      const data = await api(`/api/v1/clients/${encodeURIComponent(clientId)}/dashboard`);
+      state.data = data;
+
+      const ag = data.client.agency;
+      document.getElementById("agencyLogo").textContent = (ag.name || "C")[0].toUpperCase();
+      document.getElementById("agencyName").textContent = ag.name;
+      document.getElementById("agencyMeta").textContent = `${ag.city} · Hours ${ag.operating_hours.weekdays} · RM ${ag.failover_agent_name} (${ag.failover_agent_phone})`;
+
+      const sw = document.getElementById("clientSwitcher");
+      sw.innerHTML = data.all_clients.map((c) => `<option value="${esc(c.client_id)}" ${c.client_id === clientId ? "selected" : ""}>${esc(c.name)}</option>`).join("");
+
+      const projSel = document.getElementById("projectFilter");
+      const curProj = projSel.value;
+      const projects = data.client.inventory || [];
+      projSel.innerHTML = '<option value="">All Projects</option>' + projects.map((p) => `<option value="${esc(p.name)}">${esc(p.name)}</option>`).join("");
+      if (curProj) projSel.value = curProj;
+
+      document.getElementById("bkProject").innerHTML = projects.length
+        ? projects.map((p) => `<option value="${esc(p.name)}">${esc(p.name)}</option>`).join("")
+        : '<option value="General Site Visit">General Site Visit</option>';
+
+      document.getElementById("statConfirmed").textContent = data.stats.confirmed_bookings;
+      document.getElementById("statCompleted").textContent = data.stats.completed_bookings;
+      document.getElementById("statQualified").textContent = data.stats.qualified_leads;
+      document.getElementById("statCalls").textContent = data.stats.total_calls;
+
+      if (!document.getElementById("timelineDate").value) {
+        document.getElementById("timelineDate").value = todayYmd(0);
+      }
+
+      renderSchedule();
+      renderDayTimeline();
+      renderLeads();
+      renderCalls();
+    }
+
+    function setDateMode(mode, chipEl) {
+      state.dateMode = mode;
+      document.querySelectorAll(".chip").forEach((c) => c.classList.remove("active"));
+      if (chipEl) chipEl.classList.add("active");
+      if (mode === "today") document.getElementById("timelineDate").value = todayYmd(0);
+      if (mode === "tomorrow") document.getElementById("timelineDate").value = todayYmd(1);
+      if (mode === "custom" && document.getElementById("datePickerFilter").value) {
+        document.getElementById("timelineDate").value = document.getElementById("datePickerFilter").value;
+      }
+      renderSchedule();
+      renderDayTimeline();
+    }
+
+    function renderSchedule() {
+      const bookings = state.data.bookings || [];
+      const proj = document.getElementById("projectFilter").value;
+      const customYmd = document.getElementById("datePickerFilter").value;
+
+      const filtered = bookings.filter((b) => {
+        if (proj && b.project_name !== proj) return false;
+        const ymd = b.scheduled_start.slice(0, 10);
+        if (state.dateMode === "today") return ymd === todayYmd(0);
+        if (state.dateMode === "tomorrow") return ymd === todayYmd(1);
+        if (state.dateMode === "custom" && customYmd) return ymd === customYmd;
+        return true;
+      });
+
+      const agenda = document.getElementById("scheduleAgenda");
+      if (!filtered.length) {
+        agenda.innerHTML = '<div class="muted" style="padding:24px 0;text-align:center;">No site visits scheduled for this filter.</div>';
+        return;
+      }
+
+      const grouped = {};
+      for (const b of filtered) {
+        const ymd = b.scheduled_start.slice(0, 10);
+        (grouped[ymd] = grouped[ymd] || []).push(b);
+      }
+
+      agenda.innerHTML = Object.keys(grouped).sort().map((ymd) => `
+        <div class="day-group">
+          <div class="day-title">${esc(formatDayHeading(ymd))}</div>
+          ${grouped[ymd].map((b) => `
+            <div class="visit-card ${esc(b.confirmation_status)}">
+              <div>
+                <div class="visit-time">${esc(formatTime(b.scheduled_start))} – ${esc(formatTime(b.scheduled_end))}</div>
+                <div class="visit-project">${esc(b.project_name)}</div>
+                <div class="visit-prospect">
+                  <strong>${esc(b.prospect_name)}</strong>
+                  ${b.prospect_phone ? ` · <a href="tel:${esc(b.prospect_phone)}" style="color:var(--blue);text-decoration:none;">${esc(b.prospect_phone)}</a>` : ""}
+                </div>
+                ${b.notes ? `<div class="muted" style="font-size:12px;margin-top:4px;">${esc(b.notes)}</div>` : ""}
+                <div style="display:flex;gap:6px;margin-top:8px;flex-wrap:wrap;">
+                  <span class="pill ${esc(b.confirmation_status)}">${esc(b.confirmation_status)}</span>
+                  ${b.whatsapp_dispatched ? '<span class="pill blue">WhatsApp Sent</span>' : ""}
+                  ${b.sms_dispatched ? '<span class="pill blue">SMS Sent</span>' : ""}
+                </div>
+              </div>
+              <div class="visit-actions">
+                <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                  ${b.confirmation_status !== "completed" ? `<button class="btn sm" onclick="setBookingStatus('${esc(b.id)}','completed')">Complete</button>` : ""}
+                  ${b.confirmation_status !== "confirmed" ? `<button class="btn sm" onclick="setBookingStatus('${esc(b.id)}','confirmed')">Confirm</button>` : ""}
+                  ${b.confirmation_status !== "cancelled" ? `<button class="btn sm" onclick="setBookingStatus('${esc(b.id)}','cancelled')">Cancel</button>` : ""}
+                </div>
+              </div>
+            </div>
+          `).join("")}
+        </div>
+      `).join("");
+    }
+
+    function renderDayTimeline() {
+      const ymd = document.getElementById("timelineDate").value || todayYmd(0);
+      const integ = state.data.client.integrations;
+      const startHour = integ.slot_window_start_hour ?? 10;
+      const endHour = integ.slot_window_end_hour ?? 18;
+      const dur = integ.visit_duration_minutes ?? 45;
+
+      const dayBookings = (state.data.bookings || []).filter(
+        (b) => b.scheduled_start.slice(0, 10) === ymd && b.confirmation_status !== "cancelled"
+      );
+
+      const slots = [];
+      let curMins = startHour * 60;
+      const endMins = endHour * 60;
+      while (curMins + dur <= endMins) {
+        const hh = String(Math.floor(curMins / 60)).padStart(2, "0");
+        const mm = String(curMins % 60).padStart(2, "0");
+        const slotStart = new Date(`${ymd}T${hh}:${mm}:00`);
+        const slotEnd = new Date(slotStart.getTime() + dur * 60000);
+        const match = dayBookings.find((b) => {
+          const bs = new Date(b.scheduled_start).getTime();
+          const be = new Date(b.scheduled_end).getTime();
+          return bs < slotEnd.getTime() && be > slotStart.getTime();
+        });
+        slots.push({ hh, mm, label: slotStart.toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit", hour12: true }), match });
+        curMins += dur;
+      }
+
+      document.getElementById("dayTimeline").innerHTML = slots.map((s) => {
+        if (s.match) {
+          return `
+            <div class="slot-row booked">
+              <div><strong>${esc(s.label)}</strong> · ${esc(s.match.prospect_name)}</div>
+              <span class="pill confirmed">${esc(s.match.project_name)}</span>
+            </div>
+          `;
+        }
+        return `
+          <div class="slot-row">
+            <span class="muted">${esc(s.label)} · Open</span>
+            <button class="btn sm" onclick="openBookModal('${esc(ymd)}T${esc(s.hh)}:${esc(s.mm)}')">Book</button>
+          </div>
+        `;
+      }).join("");
+    }
+
+    function renderLeads() {
+      const leads = state.data.leads || [];
+      document.getElementById("leadsBody").innerHTML = leads.length ? leads.map((l) => `
+        <tr>
+          <td><strong>${esc(l.caller_name || "Unknown")}</strong><div class="muted">${esc(l.caller_phone)}</div></td>
+          <td>${esc(formatInr(l.budget_min_inr))} – ${esc(formatInr(l.budget_max_inr))}<div class="muted" style="font-size:12px;">${esc(l.asset_category || "—")}</div></td>
+          <td>${esc((l.preferred_locations || []).join(", ") || "—")}</td>
+          <td>${esc(l.acquisition_timeline || "—")}</td>
+          <td style="max-width:260px;">${esc(l.qualification_notes || "—")}</td>
+          <td>
+            <select onchange="setLeadStatus('${esc(l.id)}', this.value)">
+              ${["qualified", "nurture", "unqualified"].map((s) => `<option value="${s}" ${l.qualification_status === s ? "selected" : ""}>${s}</option>`).join("")}
+            </select>
+          </td>
+        </tr>
+      `).join("") : '<tr><td colspan="6" class="muted">No leads captured yet.</td></tr>';
+    }
+
+    function renderCalls() {
+      const calls = state.data.calls || [];
+      document.getElementById("callsBody").innerHTML = calls.length ? calls.map((c) => `
+        <tr>
+          <td><strong>${esc(c.caller_number || "Unknown")}</strong></td>
+          <td><span class="pill ${c.status === "active" ? "confirmed" : "blue"}">${esc(c.status)}</span></td>
+          <td>${esc(new Date(c.started_at).toLocaleString("en-IN"))}</td>
+          <td><button class="btn sm" onclick="openTranscript('${esc(c.id)}','${esc(c.caller_number || "Call")}')">View Transcript</button></td>
+        </tr>
+      `).join("") : '<tr><td colspan="4" class="muted">No call sessions yet.</td></tr>';
+    }
+
+    async function setBookingStatus(id, status) {
+      await api(`/api/v1/bookings/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ confirmation_status: status }) });
+      toast("Booking marked " + status);
+      await loadDashboard();
+    }
+
+    async function setLeadStatus(id, status) {
+      await api(`/api/v1/leads/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify({ qualification_status: status }) });
+      toast("Lead updated to " + status);
+      await loadDashboard();
+    }
+
+    function openBookModal(presetDt = "") {
+      document.getElementById("bkStart").value = presetDt || `${todayYmd(1)}T10:00`;
+      document.getElementById("bookModal").classList.add("open");
+    }
+
+    function closeModal(id) {
+      document.getElementById(id).classList.remove("open");
+    }
+
+    async function submitBooking() {
+      try {
+        await api("/api/v1/bookings", {
+          method: "POST",
+          body: JSON.stringify({
+            client_id: clientId,
+            project_name: document.getElementById("bkProject").value,
+            prospect_name: document.getElementById("bkName").value.trim(),
+            prospect_phone: document.getElementById("bkPhone").value.trim(),
+            scheduled_start: document.getElementById("bkStart").value,
+            notes: document.getElementById("bkNotes").value.trim(),
+          }),
+        });
+        closeModal("bookModal");
+        toast("Site visit scheduled!");
+        await loadDashboard();
+      } catch (e) {
+        toast("Error: " + e.message);
+      }
+    }
+
+    async function openTranscript(sessionId, title) {
+      const entries = await api(`/api/v1/calls/${encodeURIComponent(sessionId)}/transcript`);
+      document.getElementById("trTitle").textContent = "Transcript · " + title;
+      document.getElementById("trBody").innerHTML = entries.length ? entries.map((e) => `
+        <div class="msg-bubble ${e.speaker === "caller" ? "msg-caller" : e.speaker === "agent" ? "msg-agent" : "msg-system"}">
+          <div style="font-size:11px;font-weight:700;text-transform:uppercase;margin-bottom:3px;opacity:0.75;">${esc(e.speaker)} · ${esc(formatTime(e.created_at))}</div>
+          <div>${esc(e.content)}</div>
+        </div>
+      `).join("") : '<div class="muted">No transcript recorded for this session.</div>';
+      document.getElementById("transcriptModal").classList.add("open");
+    }
+
+    loadDashboard();
+    setInterval(loadDashboard, 15000);
+  </script>
+</body>
+</html>

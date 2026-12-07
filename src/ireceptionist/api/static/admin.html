@@ -1,0 +1,959 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>iReceptionist · Superadmin Control Plane</title>
+  <style>
+    :root {
+      --bg: #0b0e14;
+      --panel: #121722;
+      --panel-2: #171d2b;
+      --border: #232b3d;
+      --text: #e6ebf5;
+      --muted: #8b95ad;
+      --accent: #6ee7b7;
+      --accent-dim: rgba(110, 231, 183, 0.14);
+      --blue: #60a5fa;
+      --blue-dim: rgba(96, 165, 250, 0.14);
+      --amber: #fbbf24;
+      --amber-dim: rgba(251, 191, 36, 0.14);
+      --red: #f87171;
+      --red-dim: rgba(248, 113, 113, 0.14);
+      --radius: 12px;
+      --font: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--font);
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+    }
+    .sidebar {
+      width: 248px;
+      background: var(--panel);
+      border-right: 1px solid var(--border);
+      padding: 20px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      position: sticky;
+      top: 0;
+      height: 100vh;
+    }
+    .brand {
+      padding: 6px 10px 16px;
+      border-bottom: 1px solid var(--border);
+      margin-bottom: 10px;
+    }
+    .brand-title { font-weight: 700; font-size: 16px; letter-spacing: -0.01em; display: flex; align-items: center; gap: 8px; }
+    .brand-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 10px var(--accent); }
+    .brand-sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
+    .nav-btn {
+      background: transparent;
+      border: 1px solid transparent;
+      color: var(--muted);
+      padding: 10px 12px;
+      border-radius: 9px;
+      text-align: left;
+      font-size: 14px;
+      font-weight: 500;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      transition: all 0.15s ease;
+    }
+    .nav-btn:hover { background: var(--panel-2); color: var(--text); }
+    .nav-btn.active { background: var(--accent-dim); color: var(--accent); border-color: rgba(110, 231, 183, 0.25); }
+    .sidebar-foot {
+      margin-top: auto;
+      padding-top: 14px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .portal-link {
+      display: block;
+      text-decoration: none;
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 9px 12px;
+      border-radius: 9px;
+      font-size: 13px;
+      font-weight: 500;
+      text-align: center;
+    }
+    .portal-link:hover { border-color: var(--blue); color: var(--blue); }
+
+    .main {
+      flex: 1;
+      padding: 26px 32px;
+      max-width: 1360px;
+      width: 100%;
+    }
+    .topbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 16px;
+      margin-bottom: 24px;
+      flex-wrap: wrap;
+    }
+    .topbar h1 { margin: 0; font-size: 22px; font-weight: 700; letter-spacing: -0.02em; }
+    .topbar-meta { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .pill.green { background: var(--accent-dim); color: var(--accent); border-color: rgba(110, 231, 183, 0.25); }
+    .pill.blue { background: var(--blue-dim); color: var(--blue); border-color: rgba(96, 165, 250, 0.25); }
+    .pill.amber { background: var(--amber-dim); color: var(--amber); border-color: rgba(251, 191, 36, 0.25); }
+    .pill.red { background: var(--red-dim); color: var(--red); border-color: rgba(248, 113, 113, 0.25); }
+
+    .grid-4 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 14px;
+      margin-bottom: 22px;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px;
+    }
+    .kpi-label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+    .kpi-val { font-size: 28px; font-weight: 700; margin-top: 6px; letter-spacing: -0.02em; }
+    .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
+
+    .section-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 14px;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .section-head h2 { margin: 0; font-size: 16px; font-weight: 600; }
+
+    .btn {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 8px 14px;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .btn:hover { border-color: var(--muted); }
+    .btn.primary { background: var(--accent); color: #052e1e; border-color: var(--accent); }
+    .btn.primary:hover { filter: brightness(1.06); }
+    .btn.sm { padding: 5px 10px; font-size: 12px; }
+
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { padding: 11px 12px; text-align: left; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; }
+    tr:hover td { background: rgba(255,255,255,0.015); }
+
+    .split-2 { display: grid; grid-template-columns: 1.4fr 1fr; gap: 16px; }
+    @media (max-width: 980px) {
+      body { flex-direction: column; }
+      .sidebar { width: 100%; height: auto; position: static; flex-direction: row; flex-wrap: wrap; align-items: center; }
+      .brand { border-bottom: none; margin-bottom: 0; padding: 4px 8px; }
+      .sidebar-foot { margin-top: 0; border-top: none; padding-top: 0; margin-left: auto; flex-direction: row; }
+      .split-2 { grid-template-columns: 1fr; }
+    }
+
+    .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+    label.field { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--muted); font-weight: 500; }
+    input, select, textarea {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 13px;
+      font-family: inherit;
+    }
+    input:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent); }
+
+    .tab-pane { display: none; }
+    .tab-pane.active { display: block; }
+
+    .item-box {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px;
+      margin-bottom: 10px;
+    }
+
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.7);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      z-index: 100;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      max-width: 720px;
+      width: 100%;
+      max-height: 85vh;
+      overflow-y: auto;
+      padding: 22px;
+    }
+    .msg-bubble {
+      padding: 10px 12px;
+      border-radius: 10px;
+      margin-bottom: 8px;
+      font-size: 13px;
+      line-height: 1.45;
+    }
+    .msg-caller { background: var(--blue-dim); border: 1px solid rgba(96,165,250,0.22); }
+    .msg-agent { background: var(--accent-dim); border: 1px solid rgba(110,231,183,0.22); }
+    .msg-system { background: var(--amber-dim); border: 1px solid rgba(251,191,36,0.22); font-size: 12px; }
+    .toast {
+      position: fixed;
+      bottom: 20px;
+      right: 20px;
+      background: var(--panel-2);
+      border: 1px solid var(--accent);
+      color: var(--text);
+      padding: 10px 16px;
+      border-radius: 10px;
+      font-size: 13px;
+      font-weight: 500;
+      display: none;
+      z-index: 200;
+    }
+    .muted { color: var(--muted); }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-title"><span class="brand-dot"></span> iReceptionist</div>
+      <div class="brand-sub">Superadmin Control Plane</div>
+    </div>
+    <button class="nav-btn active" data-tab="overview">Overview &amp; Live Calls</button>
+    <button class="nav-btn" data-tab="clients">Clients &amp; Onboarding</button>
+    <button class="nav-btn" data-tab="config">AI &amp; Inventory Studio</button>
+    <button class="nav-btn" data-tab="schedules">All Leads &amp; Schedules</button>
+    <div class="sidebar-foot">
+      <a class="portal-link" id="activeClientPortalLink" href="/client">Open Client Schedule Portal →</a>
+    </div>
+  </aside>
+
+  <main class="main">
+    <div class="topbar">
+      <div>
+        <h1 id="pageTitle">Overview &amp; Live Calls</h1>
+        <div class="muted" id="subTitle" style="font-size:13px;margin-top:3px;">Monitor voice traffic, switch active clients, and manage AI pipelines.</div>
+      </div>
+      <div class="topbar-meta">
+        <span class="pill green" id="pillDid">DID: loading...</span>
+        <span class="pill blue" id="pillStack">Stack: loading...</span>
+        <span class="pill" id="pillStorage">DB: ...</span>
+        <button class="btn sm" onclick="refreshAll()">Refresh</button>
+      </div>
+    </div>
+
+    <!-- OVERVIEW TAB -->
+    <section id="tab-overview" class="tab-pane active">
+      <div class="grid-4">
+        <div class="card">
+          <div class="kpi-label">Active Client</div>
+          <div class="kpi-val" id="kpiActiveClient" style="font-size:20px;margin-top:10px;">—</div>
+          <div class="kpi-sub" id="kpiClientCount">0 clients configured</div>
+        </div>
+        <div class="card">
+          <div class="kpi-label">Inbound Calls</div>
+          <div class="kpi-val" id="kpiCalls">0</div>
+          <div class="kpi-sub" id="kpiActiveCalls">0 active right now</div>
+        </div>
+        <div class="card">
+          <div class="kpi-label">Qualified Leads</div>
+          <div class="kpi-val" id="kpiQualifiedLeads">0</div>
+          <div class="kpi-sub" id="kpiTotalLeads">0 total leads captured</div>
+        </div>
+        <div class="card">
+          <div class="kpi-label">Scheduled Visits</div>
+          <div class="kpi-val" id="kpiBookings">0</div>
+          <div class="kpi-sub" id="kpiConfirmedBookings">0 confirmed</div>
+        </div>
+      </div>
+
+      <div class="split-2">
+        <div class="card">
+          <div class="section-head">
+            <h2>Recent Call Sessions</h2>
+            <span class="muted" style="font-size:12px;">Click any call to view full transcript</span>
+          </div>
+          <div style="overflow-x:auto;">
+            <table>
+              <thead>
+                <tr>
+                  <th>Caller</th>
+                  <th>Client</th>
+                  <th>Status</th>
+                  <th>Started</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody id="callsTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="section-head">
+            <h2>Telephony &amp; Voice Pipeline</h2>
+          </div>
+          <div id="infraDetails" style="display:flex;flex-direction:column;gap:10px;font-size:13px;"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- CLIENTS TAB -->
+    <section id="tab-clients" class="tab-pane">
+      <div class="card">
+        <div class="section-head">
+          <h2>Tenant Clients</h2>
+          <button class="btn primary" onclick="openNewClientModal()">+ Add New Client</button>
+        </div>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>Client ID</th>
+                <th>Agency &amp; City</th>
+                <th>Voice Pipeline</th>
+                <th>Projects</th>
+                <th>Status</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="clientsTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- CONFIG STUDIO TAB -->
+    <section id="tab-config" class="tab-pane">
+      <div class="card" style="margin-bottom:16px;">
+        <div class="section-head">
+          <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
+            <h2>AI &amp; Inventory Studio</h2>
+            <select id="studioClientSelect" onchange="loadStudioClient(this.value)"></select>
+          </div>
+          <button class="btn primary" onclick="saveStudioConfig()">Save Client YAML</button>
+        </div>
+
+        <div class="form-grid" style="margin-bottom:16px;">
+          <label class="field">Agency Name <input id="cfgAgencyName" /></label>
+          <label class="field">City <input id="cfgCity" /></label>
+          <label class="field">Timezone <input id="cfgTimezone" /></label>
+          <label class="field">Vertical
+            <select id="cfgVertical">
+              <option value="real_estate">real_estate</option>
+              <option value="clinic">clinic</option>
+              <option value="service_firm">service_firm</option>
+            </select>
+          </label>
+          <label class="field">Weekday Hours <input id="cfgHoursWeekdays" /></label>
+          <label class="field">Weekend Hours <input id="cfgHoursWeekends" /></label>
+          <label class="field">RM / Escalation Name <input id="cfgRmName" /></label>
+          <label class="field">RM Phone <input id="cfgRmPhone" /></label>
+        </div>
+
+        <h3 style="font-size:14px;margin:18px 0 10px;">Voice Pipeline</h3>
+        <div class="form-grid" style="margin-bottom:16px;">
+          <label class="field">STT Provider
+            <select id="cfgSttProvider">
+              <option value="sarvam">sarvam</option>
+              <option value="deepgram">deepgram</option>
+              <option value="groq">groq</option>
+            </select>
+          </label>
+          <label class="field">STT Model <input id="cfgSttModel" /></label>
+          <label class="field">STT Language <input id="cfgSttLang" /></label>
+          <label class="field">LLM Provider
+            <select id="cfgLlmProvider">
+              <option value="sarvam">sarvam</option>
+              <option value="groq">groq</option>
+              <option value="openai">openai</option>
+            </select>
+          </label>
+          <label class="field">LLM Model <input id="cfgLlmModel" /></label>
+          <label class="field">TTS Provider
+            <select id="cfgTtsProvider">
+              <option value="sarvam">sarvam</option>
+              <option value="deepgram">deepgram</option>
+              <option value="cartesia">cartesia</option>
+              <option value="elevenlabs">elevenlabs</option>
+            </select>
+          </label>
+          <label class="field">TTS Model <input id="cfgTtsModel" /></label>
+          <label class="field">TTS Voice <input id="cfgTtsVoice" /></label>
+          <label class="field">TTS Language <input id="cfgTtsLang" /></label>
+        </div>
+
+        <h3 style="font-size:14px;margin:18px 0 10px;">Qualification &amp; Calendar</h3>
+        <div class="form-grid" style="margin-bottom:16px;">
+          <label class="field">Min Budget (INR) <input id="cfgMinBudget" type="number" /></label>
+          <label class="field">Target Localities (comma-separated) <input id="cfgLocalities" /></label>
+          <label class="field">Visit Duration (mins) <input id="cfgVisitDuration" type="number" /></label>
+          <label class="field">Google Calendar ID <input id="cfgCalendarId" /></label>
+        </div>
+
+        <div class="section-head" style="margin-top:20px;">
+          <h3 style="font-size:14px;margin:0;">Property Inventory</h3>
+          <button class="btn sm" onclick="addProjectRow()">+ Add Project</button>
+        </div>
+        <div id="inventoryEditor"></div>
+
+        <div class="section-head" style="margin-top:20px;">
+          <h3 style="font-size:14px;margin:0;">Approved FAQs</h3>
+          <button class="btn sm" onclick="addFaqRow()">+ Add FAQ</button>
+        </div>
+        <div id="faqEditor"></div>
+      </div>
+    </section>
+
+    <!-- ALL LEADS & SCHEDULES TAB -->
+    <section id="tab-schedules" class="tab-pane">
+      <div class="card" style="margin-bottom:16px;">
+        <div class="section-head">
+          <h2>All Site Visit Schedules</h2>
+          <select id="filterClientSchedule" onchange="renderGlobalTables()">
+            <option value="">All Clients</option>
+          </select>
+        </div>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>Date &amp; Time</th>
+                <th>Client</th>
+                <th>Project</th>
+                <th>Prospect</th>
+                <th>Confirmations</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody id="globalBookingsBody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="section-head">
+          <h2>All Captured Leads</h2>
+        </div>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>Prospect</th>
+                <th>Client</th>
+                <th>Budget &amp; Type</th>
+                <th>Localities</th>
+                <th>Timeline</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody id="globalLeadsBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Transcript Modal -->
+  <div class="modal-backdrop" id="transcriptModal">
+    <div class="modal">
+      <div class="section-head">
+        <div>
+          <h2 id="transcriptTitle">Call Transcript</h2>
+          <div class="muted" id="transcriptMeta" style="font-size:12px;margin-top:2px;"></div>
+        </div>
+        <button class="btn sm" onclick="closeModal('transcriptModal')">Close</button>
+      </div>
+      <div id="transcriptBody"></div>
+    </div>
+  </div>
+
+  <!-- New Client Modal -->
+  <div class="modal-backdrop" id="newClientModal">
+    <div class="modal">
+      <div class="section-head">
+        <h2>Onboard New Client</h2>
+        <button class="btn sm" onclick="closeModal('newClientModal')">Close</button>
+      </div>
+      <div class="form-grid" style="margin-bottom:16px;">
+        <label class="field">Client ID (slug, e.g. sunrise_builders) <input id="newClientId" placeholder="sunrise_builders" /></label>
+        <label class="field">Agency Name <input id="newAgencyName" placeholder="Sunrise Realty Group" /></label>
+        <label class="field">City <input id="newCity" value="Hyderabad" /></label>
+        <label class="field">RM Name <input id="newRmName" placeholder="Rahul Sharma" /></label>
+        <label class="field">RM Phone <input id="newRmPhone" placeholder="+919876543210" /></label>
+        <label class="field">Min Budget (INR) <input id="newMinBudget" type="number" value="4500000" /></label>
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:10px;">
+        <button class="btn" onclick="closeModal('newClientModal')">Cancel</button>
+        <button class="btn primary" onclick="createClient()">Create Client</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    const state = {
+      overview: null,
+      clients: [],
+      calls: [],
+      leads: [],
+      bookings: [],
+      studioConfig: null,
+    };
+
+    const titles = {
+      overview: ["Overview & Live Calls", "Monitor inbound calls, inspect transcripts, and check pipeline health."],
+      clients: ["Clients & Onboarding", "Switch the active receptionist tenant or onboard a new client."],
+      config: ["AI & Inventory Studio", "Edit agency hours, Sarvam/Groq voice pipeline, projects, and FAQs."],
+      schedules: ["All Leads & Schedules", "Cross-client site-visit calendar and lead qualification pipeline."],
+    };
+
+    document.querySelectorAll(".nav-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".nav-btn").forEach((b) => b.classList.remove("active"));
+        document.querySelectorAll(".tab-pane").forEach((p) => p.classList.remove("active"));
+        btn.classList.add("active");
+        const tab = btn.dataset.tab;
+        document.getElementById("tab-" + tab).classList.add("active");
+        document.getElementById("pageTitle").textContent = titles[tab][0];
+        document.getElementById("subTitle").textContent = titles[tab][1];
+      });
+    });
+
+    function esc(v) {
+      return String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+    }
+
+    function toast(msg) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.style.display = "block";
+      setTimeout(() => (el.style.display = "none"), 2800);
+    }
+
+    function formatDt(iso) {
+      if (!iso) return "—";
+      const d = new Date(iso);
+      return d.toLocaleString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit", hour12: true });
+    }
+
+    function formatInr(val) {
+      if (!val) return "—";
+      if (val >= 10000000) return "₹" + (val / 10000000).toFixed(2) + " Cr";
+      return "₹" + (val / 100000).toFixed(1) + " L";
+    }
+
+    async function api(url, opts = {}) {
+      const res = await fetch(url, {
+        headers: { "Content-Type": "application/json" },
+        ...opts,
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({ detail: res.statusText }));
+        throw new Error(err.detail || "Request failed");
+      }
+      return res.json();
+    }
+
+    async function refreshAll() {
+      try {
+        const [overview, clients, calls, leads, bookings] = await Promise.all([
+          api("/api/v1/admin/overview"),
+          api("/api/v1/clients"),
+          api("/api/v1/calls"),
+          api("/api/v1/leads"),
+          api("/api/v1/bookings?enriched=true"),
+        ]);
+        state.overview = overview;
+        state.clients = clients;
+        state.calls = calls;
+        state.leads = leads;
+        state.bookings = bookings;
+        renderOverview();
+        renderClients();
+        renderSelectors();
+        renderGlobalTables();
+        if (!state.studioConfig && clients.length) {
+          loadStudioClient(overview.active_client_id || clients[0].client_id);
+        }
+      } catch (e) {
+        toast("Refresh error: " + e.message);
+      }
+    }
+
+    function renderOverview() {
+      const o = state.overview;
+      document.getElementById("pillDid").textContent = "DID: " + (o.telephony.did_number || "unset");
+      document.getElementById("pillStack").textContent = `${o.active_pipeline.stt_provider || "?"} · ${o.active_pipeline.llm_model || "?"} · ${o.active_pipeline.tts_model || "?"}`;
+      document.getElementById("pillStorage").textContent = "DB: " + o.storage_backend;
+      document.getElementById("activeClientPortalLink").href = "/client/" + encodeURIComponent(o.active_client_id);
+
+      document.getElementById("kpiActiveClient").textContent = o.active_client_id;
+      document.getElementById("kpiClientCount").textContent = `${o.counts.clients} client profile(s)`;
+      document.getElementById("kpiCalls").textContent = o.counts.calls;
+      document.getElementById("kpiActiveCalls").textContent = `${o.counts.active_calls} active right now`;
+      document.getElementById("kpiQualifiedLeads").textContent = o.counts.qualified_leads;
+      document.getElementById("kpiTotalLeads").textContent = `${o.counts.leads} total leads`;
+      document.getElementById("kpiBookings").textContent = o.counts.bookings;
+      document.getElementById("kpiConfirmedBookings").textContent = `${o.counts.confirmed_bookings} confirmed`;
+
+      const tbody = document.getElementById("callsTableBody");
+      if (!state.calls.length) {
+        tbody.innerHTML = '<tr><td colspan="5" class="muted">No calls logged yet. Call your DID or test an inbound call.</td></tr>';
+      } else {
+        tbody.innerHTML = state.calls.slice(0, 15).map((c) => `
+          <tr>
+            <td class="mono">${esc(c.caller_number || "Unknown")}</td>
+            <td>${esc(c.client_id)}</td>
+            <td><span class="pill ${c.status === "active" ? "green" : ""}">${esc(c.status)}</span></td>
+            <td>${esc(formatDt(c.started_at))}</td>
+            <td><button class="btn sm" onclick="openTranscript('${esc(c.id)}','${esc(c.caller_number || c.room_name)}')">Transcript</button></td>
+          </tr>
+        `).join("");
+      }
+
+      document.getElementById("infraDetails").innerHTML = `
+        <div><span class="muted">LiveKit URL:</span> <span class="mono">${esc(o.telephony.livekit_url || "—")}</span></div>
+        <div><span class="muted">SIP Trunk URI:</span> <span class="mono">${esc(o.telephony.sip_trunk_uri || "—")}</span></div>
+        <div><span class="muted">Telephony:</span> ${esc(o.telephony.provider)} (${esc(o.telephony.did_number || "—")})</div>
+        <div><span class="muted">STT:</span> ${esc(o.active_pipeline.stt_provider)} (${esc(o.active_pipeline.stt_model)}, ${esc(o.active_pipeline.stt_language)})</div>
+        <div><span class="muted">LLM:</span> ${esc(o.active_pipeline.llm_provider)} (${esc(o.active_pipeline.llm_model)})</div>
+        <div><span class="muted">TTS:</span> ${esc(o.active_pipeline.tts_provider)} (${esc(o.active_pipeline.tts_model)} · ${esc(o.active_pipeline.tts_voice)})</div>
+      `;
+    }
+
+    function renderClients() {
+      const tbody = document.getElementById("clientsTableBody");
+      tbody.innerHTML = state.overview.clients.map((c) => `
+        <tr>
+          <td class="mono">${esc(c.client_id)}</td>
+          <td><strong>${esc(c.name)}</strong><div class="muted" style="font-size:12px;">${esc(c.city)} · ${esc(c.vertical)}</div></td>
+          <td style="font-size:12px;">${esc(c.voice_pipeline.stt_provider)} / ${esc(c.voice_pipeline.llm_model)} / ${esc(c.voice_pipeline.tts_voice)}</td>
+          <td>${c.projects_count}</td>
+          <td>${c.is_active ? '<span class="pill green">Active</span>' : '<span class="pill">Standby</span>'}</td>
+          <td style="display:flex;gap:6px;flex-wrap:wrap;">
+            ${c.is_active ? "" : `<button class="btn sm primary" onclick="activateClient('${esc(c.client_id)}')">Set Active</button>`}
+            <button class="btn sm" onclick="editClientInStudio('${esc(c.client_id)}')">Edit Config</button>
+            <a class="btn sm" style="text-decoration:none;" href="/client/${encodeURIComponent(c.client_id)}">Client Portal →</a>
+          </td>
+        </tr>
+      `).join("");
+    }
+
+    function renderSelectors() {
+      const studioSel = document.getElementById("studioClientSelect");
+      const filterSel = document.getElementById("filterClientSchedule");
+      const curStudio = studioSel.value;
+      const curFilter = filterSel.value;
+      studioSel.innerHTML = state.clients.map((c) => `<option value="${esc(c.client_id)}">${esc(c.agency.name)} (${esc(c.client_id)})</option>`).join("");
+      filterSel.innerHTML = '<option value="">All Clients</option>' + state.clients.map((c) => `<option value="${esc(c.client_id)}">${esc(c.agency.name)}</option>`).join("");
+      if (curStudio) studioSel.value = curStudio;
+      if (curFilter) filterSel.value = curFilter;
+    }
+
+    function renderGlobalTables() {
+      const filter = document.getElementById("filterClientSchedule").value;
+      const bookings = filter ? state.bookings.filter((b) => b.client_id === filter) : state.bookings;
+      const leads = filter ? state.leads.filter((l) => l.client_id === filter) : state.leads;
+
+      const bBody = document.getElementById("globalBookingsBody");
+      bBody.innerHTML = bookings.length ? bookings.map((b) => `
+        <tr>
+          <td><strong>${esc(formatDt(b.scheduled_start))}</strong></td>
+          <td class="mono">${esc(b.client_id)}</td>
+          <td>${esc(b.project_name)}</td>
+          <td><strong>${esc(b.prospect_name)}</strong><div class="muted mono">${esc(b.prospect_phone)}</div></td>
+          <td>${b.whatsapp_dispatched ? '<span class="pill green">WA</span>' : ''} ${b.sms_dispatched ? '<span class="pill blue">SMS</span>' : ''}</td>
+          <td>
+            <select onchange="updateBooking('${esc(b.id)}', this.value)">
+              ${["confirmed", "completed", "rescheduled", "cancelled"].map((s) => `<option value="${s}" ${b.confirmation_status === s ? "selected" : ""}>${s}</option>`).join("")}
+            </select>
+          </td>
+        </tr>
+      `).join("") : '<tr><td colspan="6" class="muted">No scheduled site visits yet.</td></tr>';
+
+      const lBody = document.getElementById("globalLeadsBody");
+      lBody.innerHTML = leads.length ? leads.map((l) => `
+        <tr>
+          <td><strong>${esc(l.caller_name || "Unknown")}</strong><div class="muted mono">${esc(l.caller_phone)}</div></td>
+          <td class="mono">${esc(l.client_id)}</td>
+          <td>${esc(formatInr(l.budget_min_inr))} – ${esc(formatInr(l.budget_max_inr))}<div class="muted" style="font-size:12px;">${esc(l.asset_category || "—")}</div></td>
+          <td>${esc((l.preferred_locations || []).join(", ") || "—")}</td>
+          <td>${esc(l.acquisition_timeline || "—")}</td>
+          <td>
+            <select onchange="updateLead('${esc(l.id)}', this.value)">
+              ${["qualified", "nurture", "unqualified"].map((s) => `<option value="${s}" ${l.qualification_status === s ? "selected" : ""}>${s}</option>`).join("")}
+            </select>
+          </td>
+        </tr>
+      `).join("") : '<tr><td colspan="6" class="muted">No leads recorded yet.</td></tr>';
+    }
+
+    async function activateClient(clientId) {
+      await api("/api/v1/admin/active-client", { method: "POST", body: JSON.stringify({ client_id: clientId }) });
+      toast("Active client switched to " + clientId);
+      await refreshAll();
+    }
+
+    function editClientInStudio(clientId) {
+      document.querySelector('[data-tab="config"]').click();
+      loadStudioClient(clientId);
+    }
+
+    async function loadStudioClient(clientId) {
+      const cfg = await api(`/api/v1/clients/${encodeURIComponent(clientId)}/config`);
+      state.studioConfig = cfg;
+      document.getElementById("studioClientSelect").value = clientId;
+      document.getElementById("cfgAgencyName").value = cfg.agency.name;
+      document.getElementById("cfgCity").value = cfg.agency.city;
+      document.getElementById("cfgTimezone").value = cfg.agency.timezone;
+      document.getElementById("cfgVertical").value = cfg.vertical;
+      document.getElementById("cfgHoursWeekdays").value = cfg.agency.operating_hours.weekdays;
+      document.getElementById("cfgHoursWeekends").value = cfg.agency.operating_hours.weekends;
+      document.getElementById("cfgRmName").value = cfg.agency.failover_agent_name;
+      document.getElementById("cfgRmPhone").value = cfg.agency.failover_agent_phone;
+
+      document.getElementById("cfgSttProvider").value = cfg.voice_pipeline.stt_provider;
+      document.getElementById("cfgSttModel").value = cfg.voice_pipeline.stt_model;
+      document.getElementById("cfgSttLang").value = cfg.voice_pipeline.stt_language;
+      document.getElementById("cfgLlmProvider").value = cfg.voice_pipeline.llm_provider;
+      document.getElementById("cfgLlmModel").value = cfg.voice_pipeline.llm_model;
+      document.getElementById("cfgTtsProvider").value = cfg.voice_pipeline.tts_provider;
+      document.getElementById("cfgTtsModel").value = cfg.voice_pipeline.tts_model;
+      document.getElementById("cfgTtsVoice").value = cfg.voice_pipeline.tts_voice;
+      document.getElementById("cfgTtsLang").value = cfg.voice_pipeline.tts_language;
+
+      document.getElementById("cfgMinBudget").value = cfg.qualification.min_budget_inr;
+      document.getElementById("cfgLocalities").value = (cfg.qualification.target_localities || []).join(", ");
+      document.getElementById("cfgVisitDuration").value = cfg.integrations.visit_duration_minutes;
+      document.getElementById("cfgCalendarId").value = cfg.integrations.google_calendar_id;
+
+      renderInventoryEditor();
+      renderFaqEditor();
+    }
+
+    function renderInventoryEditor() {
+      const box = document.getElementById("inventoryEditor");
+      const items = state.studioConfig.inventory || [];
+      box.innerHTML = items.map((p, i) => `
+        <div class="item-box">
+          <div class="form-grid">
+            <label class="field">Project ID <input value="${esc(p.project_id)}" onchange="state.studioConfig.inventory[${i}].project_id=this.value" /></label>
+            <label class="field">Name <input value="${esc(p.name)}" onchange="state.studioConfig.inventory[${i}].name=this.value" /></label>
+            <label class="field">Category <input value="${esc(p.asset_category)}" onchange="state.studioConfig.inventory[${i}].asset_category=this.value" /></label>
+            <label class="field">Locality <input value="${esc(p.locality)}" onchange="state.studioConfig.inventory[${i}].locality=this.value" /></label>
+            <label class="field">Area Range <input value="${esc(p.area_range_sqft)}" onchange="state.studioConfig.inventory[${i}].area_range_sqft=this.value" /></label>
+            <label class="field">Price Band <input value="${esc(p.price_band_inr)}" onchange="state.studioConfig.inventory[${i}].price_band_inr=this.value" /></label>
+          </div>
+          <div style="display:flex;gap:10px;align-items:end;margin-top:8px;">
+            <label class="field" style="flex:1;">Highlights (semicolon-separated)
+              <input value="${esc((p.highlights || []).join('; '))}" onchange="state.studioConfig.inventory[${i}].highlights=this.value.split(';').map(x=>x.trim()).filter(Boolean)" />
+            </label>
+            <button class="btn sm" onclick="state.studioConfig.inventory.splice(${i},1);renderInventoryEditor()">Remove</button>
+          </div>
+        </div>
+      `).join("");
+    }
+
+    function addProjectRow() {
+      state.studioConfig.inventory.push({
+        project_id: "new-project-" + (state.studioConfig.inventory.length + 1),
+        name: "New Project",
+        asset_category: "open_plots",
+        locality: "Mokila",
+        area_range_sqft: "1800 - 3000 sq ft",
+        price_band_inr: "₹50 Lakhs - ₹90 Lakhs",
+        highlights: ["HMDA & RERA approved"],
+      });
+      renderInventoryEditor();
+    }
+
+    function renderFaqEditor() {
+      const box = document.getElementById("faqEditor");
+      const items = state.studioConfig.faqs || [];
+      box.innerHTML = items.map((f, i) => `
+        <div class="item-box">
+          <div class="form-grid">
+            <label class="field">Question <input value="${esc(f.question)}" onchange="state.studioConfig.faqs[${i}].question=this.value" /></label>
+            <label class="field">Answer <input value="${esc(f.answer)}" onchange="state.studioConfig.faqs[${i}].answer=this.value" /></label>
+          </div>
+          <div style="margin-top:8px;text-align:right;">
+            <button class="btn sm" onclick="state.studioConfig.faqs.splice(${i},1);renderFaqEditor()">Remove</button>
+          </div>
+        </div>
+      `).join("");
+    }
+
+    function addFaqRow() {
+      state.studioConfig.faqs.push({ question: "New question?", answer: "Answer here." });
+      renderFaqEditor();
+    }
+
+    async function saveStudioConfig() {
+      const cfg = state.studioConfig;
+      cfg.vertical = document.getElementById("cfgVertical").value;
+      cfg.agency.name = document.getElementById("cfgAgencyName").value.trim();
+      cfg.agency.city = document.getElementById("cfgCity").value.trim();
+      cfg.agency.timezone = document.getElementById("cfgTimezone").value.trim();
+      cfg.agency.operating_hours.weekdays = document.getElementById("cfgHoursWeekdays").value.trim();
+      cfg.agency.operating_hours.weekends = document.getElementById("cfgHoursWeekends").value.trim();
+      cfg.agency.failover_agent_name = document.getElementById("cfgRmName").value.trim();
+      cfg.agency.failover_agent_phone = document.getElementById("cfgRmPhone").value.trim();
+
+      cfg.voice_pipeline.stt_provider = document.getElementById("cfgSttProvider").value;
+      cfg.voice_pipeline.stt_model = document.getElementById("cfgSttModel").value.trim();
+      cfg.voice_pipeline.stt_language = document.getElementById("cfgSttLang").value.trim();
+      cfg.voice_pipeline.llm_provider = document.getElementById("cfgLlmProvider").value;
+      cfg.voice_pipeline.llm_model = document.getElementById("cfgLlmModel").value.trim();
+      cfg.voice_pipeline.tts_provider = document.getElementById("cfgTtsProvider").value;
+      cfg.voice_pipeline.tts_model = document.getElementById("cfgTtsModel").value.trim();
+      cfg.voice_pipeline.tts_voice = document.getElementById("cfgTtsVoice").value.trim();
+      cfg.voice_pipeline.tts_language = document.getElementById("cfgTtsLang").value.trim();
+
+      cfg.qualification.min_budget_inr = Number(document.getElementById("cfgMinBudget").value || 0);
+      cfg.qualification.target_localities = document.getElementById("cfgLocalities").value.split(",").map((s) => s.trim()).filter(Boolean);
+      cfg.integrations.visit_duration_minutes = Number(document.getElementById("cfgVisitDuration").value || 45);
+      cfg.integrations.google_calendar_id = document.getElementById("cfgCalendarId").value.trim() || "primary";
+
+      await api(`/api/v1/clients/${encodeURIComponent(cfg.client_id)}/config`, {
+        method: "PUT",
+        body: JSON.stringify(cfg),
+      });
+      toast("Saved YAML for " + cfg.client_id);
+      await refreshAll();
+    }
+
+    async function updateBooking(id, status) {
+      await api(`/api/v1/bookings/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ confirmation_status: status }),
+      });
+      toast("Visit marked " + status);
+      await refreshAll();
+    }
+
+    async function updateLead(id, status) {
+      await api(`/api/v1/leads/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        body: JSON.stringify({ qualification_status: status }),
+      });
+      toast("Lead updated to " + status);
+      await refreshAll();
+    }
+
+    async function openTranscript(sessionId, title) {
+      const entries = await api(`/api/v1/calls/${encodeURIComponent(sessionId)}/transcript`);
+      document.getElementById("transcriptTitle").textContent = "Call · " + title;
+      document.getElementById("transcriptMeta").textContent = `${entries.length} message(s)`;
+      const body = document.getElementById("transcriptBody");
+      body.innerHTML = entries.length ? entries.map((e) => `
+        <div class="msg-bubble ${e.speaker === "caller" ? "msg-caller" : e.speaker === "agent" ? "msg-agent" : "msg-system"}">
+          <div style="font-size:11px;font-weight:700;text-transform:uppercase;margin-bottom:3px;opacity:0.8;">${esc(e.speaker)} · ${esc(formatDt(e.created_at))}</div>
+          <div>${esc(e.content)}</div>
+        </div>
+      `).join("") : '<div class="muted">No transcript entries recorded for this session.</div>';
+      document.getElementById("transcriptModal").classList.add("open");
+    }
+
+    function openNewClientModal() {
+      document.getElementById("newClientModal").classList.add("open");
+    }
+
+    function closeModal(id) {
+      document.getElementById(id).classList.remove("open");
+    }
+
+    async function createClient() {
+      const clientId = document.getElementById("newClientId").value.trim().toLowerCase();
+      const payload = {
+        version: "1.0",
+        client_id: clientId,
+        vertical: "real_estate",
+        agency: {
+          name: document.getElementById("newAgencyName").value.trim(),
+          city: document.getElementById("newCity").value.trim() || "Hyderabad",
+          timezone: "Asia/Kolkata",
+          failover_agent_name: document.getElementById("newRmName").value.trim() || "Senior RM",
+          failover_agent_phone: document.getElementById("newRmPhone").value.trim() || "+919876543210",
+        },
+        voice_pipeline: {
+          stt_provider: "sarvam",
+          stt_model: "saaras:v4",
+          stt_language: "unknown",
+          llm_provider: "sarvam",
+          llm_model: "sarvam-105b-conversations",
+          tts_provider: "sarvam",
+          tts_model: "bulbul:v4-flash",
+          tts_voice: "simran_en_conversation",
+          tts_language: "en-IN",
+          min_interruption_duration: 0.35,
+          allow_interruptions: true,
+        },
+        qualification: {
+          min_budget_inr: Number(document.getElementById("newMinBudget").value || 4500000),
+          target_localities: ["Kokapet", "Mokila"],
+          supported_asset_categories: ["open_plots", "gated_villas", "high_rise_apartments"],
+          supported_timelines: ["immediate_0_3_months", "short_term_3_6_months"],
+        },
+        inventory: [],
+        faqs: [],
+      };
+      try {
+        await api("/api/v1/clients", { method: "POST", body: JSON.stringify(payload) });
+        closeModal("newClientModal");
+        toast("Created client " + clientId);
+        await refreshAll();
+        editClientInStudio(clientId);
+      } catch (e) {
+        toast("Error: " + e.message);
+      }
+    }
+
+    refreshAll();
+    setInterval(refreshAll, 15000);
+  </script>
+</body>
+</html>

@@ -1,0 +1,628 @@
+"""Usage metering, tenant subscription plans, and quota enforcement storage."""
+
+from __future__ import annotations
+
+import json
+import math
+import sqlite3
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any, Literal
+
+import psycopg
+from psycopg.rows import dict_row
+
+PlanCode = Literal["pilot", "starter", "growth", "enterprise"]
+BillingCycle = Literal["monthly", "annual"]
+SubscriptionStatus = Literal["trialing", "active", "past_due", "paused", "cancelled"]
+OveragePolicy = Literal["auto_overage", "failover_cap"]
+MetricType = Literal["voice_minute", "whatsapp_msg", "sms_msg", "did_addon"]
+
+PLAN_CATALOG: dict[str, dict[str, Any]] = {
+    "pilot": {
+        "name": "14-Day Guided Pilot",
+        "monthly_price_inr": 999,
+        "annual_monthly_inr": 999,
+        "included_voice_minutes": 100,
+        "included_notifications": 50,
+        "overage_rate_inr": 14.0,
+        "whatsapp_overage_inr": 0.50,
+        "sms_overage_inr": 0.35,
+    },
+    "starter": {
+        "name": "Starter",
+        "monthly_price_inr": 4999,
+        "annual_monthly_inr": 3999,
+        "included_voice_minutes": 400,
+        "included_notifications": 150,
+        "overage_rate_inr": 14.0,
+        "whatsapp_overage_inr": 0.50,
+        "sms_overage_inr": 0.35,
+    },
+    "growth": {
+        "name": "Growth",
+        "monthly_price_inr": 12999,
+        "annual_monthly_inr": 10399,
+        "included_voice_minutes": 1500,
+        "included_notifications": 1000,
+        "overage_rate_inr": 11.0,
+        "whatsapp_overage_inr": 0.40,
+        "sms_overage_inr": 0.30,
+    },
+    "enterprise": {
+        "name": "Enterprise",
+        "monthly_price_inr": 29999,
+        "annual_monthly_inr": 23999,
+        "included_voice_minutes": 4500,
+        "included_notifications": 5000,
+        "overage_rate_inr": 9.0,
+        "whatsapp_overage_inr": 0.30,
+        "sms_overage_inr": 0.25,
+    },
+}
+
+_ESTIMATED_COGS_PER_MIN_INR = 2.80
+
+_SQLITE_BILLING_DDL = """
+PRAGMA journal_mode=WAL;
+CREATE TABLE IF NOT EXISTS tenant_subscriptions (
+    client_id TEXT PRIMARY KEY,
+    plan_code TEXT NOT NULL DEFAULT 'growth',
+    billing_cycle TEXT NOT NULL DEFAULT 'monthly',
+    status TEXT NOT NULL DEFAULT 'trialing',
+    included_voice_minutes INTEGER NOT NULL DEFAULT 1500,
+    included_notifications INTEGER NOT NULL DEFAULT 1000,
+    overage_policy TEXT NOT NULL DEFAULT 'auto_overage',
+    razorpay_customer_id TEXT NOT NULL DEFAULT '',
+    razorpay_subscription_id TEXT NOT NULL DEFAULT '',
+    gstin TEXT NOT NULL DEFAULT '',
+    billing_email TEXT NOT NULL DEFAULT '',
+    current_period_start TEXT NOT NULL,
+    current_period_end TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS usage_ledger (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    client_id TEXT NOT NULL,
+    metric_type TEXT NOT NULL,
+    quantity REAL NOT NULL,
+    unit_rate_inr REAL NOT NULL DEFAULT 0,
+    amount_inr REAL NOT NULL DEFAULT 0,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    metadata TEXT NOT NULL DEFAULT '{}',
+    recorded_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_usage_ledger_client_time
+    ON usage_ledger (client_id, recorded_at DESC);
+"""
+
+
+def _parse_dt(value: Any) -> datetime:
+    if isinstance(value, datetime):
+        return value if value.tzinfo else value.replace(tzinfo=UTC)
+    dt = datetime.fromisoformat(str(value))
+    return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
+
+
+@dataclass
+class SubscriptionRecord:
+    client_id: str
+    plan_code: PlanCode = "growth"
+    billing_cycle: BillingCycle = "monthly"
+    status: SubscriptionStatus = "trialing"
+    included_voice_minutes: int = 1500
+    included_notifications: int = 1000
+    overage_policy: OveragePolicy = "auto_overage"
+    razorpay_customer_id: str = ""
+    razorpay_subscription_id: str = ""
+    gstin: str = ""
+    billing_email: str = ""
+    current_period_start: datetime = field(default_factory=lambda: datetime.now(UTC))
+    current_period_end: datetime = field(
+        default_factory=lambda: datetime.now(UTC) + timedelta(days=30)
+    )
+    updated_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+
+
+@dataclass
+class UsageEventRecord:
+    id: int
+    client_id: str
+    metric_type: MetricType
+    quantity: float
+    unit_rate_inr: float
+    amount_inr: float
+    idempotency_key: str
+    metadata: dict[str, Any] = field(default_factory=dict)
+    recorded_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+
+
+class BillingStorage:
+    """Persists tenant subscriptions and idempotent usage ledger events."""
+
+    def __init__(self, database_url: str = "", sqlite_path: str = "") -> None:
+        self._database_url = database_url.strip()
+        self._sqlite_path = "" if self._database_url else sqlite_path.strip()
+        self._subs: dict[str, SubscriptionRecord] = {}
+        self._events: list[UsageEventRecord] = []
+        self._seen_keys: set[str] = set()
+        self._next_id = 1
+
+    @property
+    def is_postgres_enabled(self) -> bool:
+        return bool(self._database_url)
+
+    @property
+    def is_sqlite_enabled(self) -> bool:
+        return bool(self._sqlite_path)
+
+    def _sqlite_conn(self) -> sqlite3.Connection:
+        db_file = Path(self._sqlite_path)
+        db_file.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(db_file), check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.executescript(_SQLITE_BILLING_DDL)
+        return conn
+
+    @staticmethod
+    def _row_to_sub(r: Any) -> SubscriptionRecord:
+        return SubscriptionRecord(
+            client_id=r["client_id"],
+            plan_code=r["plan_code"],
+            billing_cycle=r["billing_cycle"],
+            status=r["status"],
+            included_voice_minutes=int(r["included_voice_minutes"]),
+            included_notifications=int(r["included_notifications"]),
+            overage_policy=r["overage_policy"],
+            razorpay_customer_id=r["razorpay_customer_id"] or "",
+            razorpay_subscription_id=r["razorpay_subscription_id"] or "",
+            gstin=r["gstin"] or "",
+            billing_email=r["billing_email"] or "",
+            current_period_start=_parse_dt(r["current_period_start"]),
+            current_period_end=_parse_dt(r["current_period_end"]),
+            updated_at=_parse_dt(r["updated_at"]),
+        )
+
+    @staticmethod
+    def _row_to_event(r: Any, *, is_sqlite: bool = False) -> UsageEventRecord:
+        meta = json.loads(r["metadata"] or "{}") if is_sqlite else (r["metadata"] or {})
+        return UsageEventRecord(
+            id=int(r["id"]),
+            client_id=r["client_id"],
+            metric_type=r["metric_type"],
+            quantity=float(r["quantity"]),
+            unit_rate_inr=float(r["unit_rate_inr"]),
+            amount_inr=float(r["amount_inr"]),
+            idempotency_key=r["idempotency_key"],
+            metadata=meta,
+            recorded_at=_parse_dt(r["recorded_at"]),
+        )
+
+    def get_or_create_subscription(
+        self,
+        client_id: str,
+        *,
+        default_plan: PlanCode = "growth",
+        billing_email: str = "",
+    ) -> SubscriptionRecord:
+        plan = PLAN_CATALOG[default_plan]
+        now = datetime.now(UTC)
+        period_end = now + timedelta(days=30)
+
+        if self.is_postgres_enabled:
+            with (
+                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                conn.cursor() as cur,
+            ):
+                cur.execute(
+                    "SELECT * FROM tenant_subscriptions WHERE client_id = %s",
+                    (client_id,),
+                )
+                r = cur.fetchone()
+                if r:
+                    return self._row_to_sub(r)
+                cur.execute(
+                    """
+                    INSERT INTO tenant_subscriptions (
+                        client_id, plan_code, billing_cycle, status,
+                        included_voice_minutes, included_notifications, billing_email,
+                        current_period_start, current_period_end
+                    ) VALUES (%s, %s, 'monthly', 'trialing', %s, %s, %s, %s, %s)
+                    ON CONFLICT (client_id) DO NOTHING
+                    """,
+                    (
+                        client_id,
+                        default_plan,
+                        plan["included_voice_minutes"],
+                        plan["included_notifications"],
+                        billing_email,
+                        now,
+                        period_end,
+                    ),
+                )
+                conn.commit()
+                cur.execute(
+                    "SELECT * FROM tenant_subscriptions WHERE client_id = %s",
+                    (client_id,),
+                )
+                return self._row_to_sub(cur.fetchone())
+
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                r = conn.execute(
+                    "SELECT * FROM tenant_subscriptions WHERE client_id = ?",
+                    (client_id,),
+                ).fetchone()
+                if r:
+                    return self._row_to_sub(r)
+                conn.execute(
+                    """
+                    INSERT OR IGNORE INTO tenant_subscriptions (
+                        client_id, plan_code, billing_cycle, status,
+                        included_voice_minutes, included_notifications, billing_email,
+                        current_period_start, current_period_end, updated_at
+                    ) VALUES (?, ?, 'monthly', 'trialing', ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        client_id,
+                        default_plan,
+                        plan["included_voice_minutes"],
+                        plan["included_notifications"],
+                        billing_email,
+                        now.isoformat(),
+                        period_end.isoformat(),
+                        now.isoformat(),
+                    ),
+                )
+                conn.commit()
+                r = conn.execute(
+                    "SELECT * FROM tenant_subscriptions WHERE client_id = ?",
+                    (client_id,),
+                ).fetchone()
+                return self._row_to_sub(r)
+
+        if client_id not in self._subs:
+            self._subs[client_id] = SubscriptionRecord(
+                client_id=client_id,
+                plan_code=default_plan,
+                included_voice_minutes=plan["included_voice_minutes"],
+                included_notifications=plan["included_notifications"],
+                billing_email=billing_email,
+                current_period_start=now,
+                current_period_end=period_end,
+                updated_at=now,
+            )
+        return self._subs[client_id]
+
+    def update_subscription(
+        self,
+        client_id: str,
+        *,
+        plan_code: PlanCode | None = None,
+        billing_cycle: BillingCycle | None = None,
+        status: SubscriptionStatus | None = None,
+        overage_policy: OveragePolicy | None = None,
+        gstin: str | None = None,
+        billing_email: str | None = None,
+    ) -> SubscriptionRecord:
+        sub = self.get_or_create_subscription(client_id)
+        next_plan = plan_code or sub.plan_code
+        spec = PLAN_CATALOG[next_plan]
+        next_cycle = billing_cycle or sub.billing_cycle
+        next_status = status or sub.status
+        next_policy = overage_policy or sub.overage_policy
+        next_gstin = gstin.strip().upper() if gstin is not None else sub.gstin
+        next_email = billing_email.strip().lower() if billing_email is not None else sub.billing_email
+        inc_mins = spec["included_voice_minutes"] if plan_code else sub.included_voice_minutes
+        inc_notifs = spec["included_notifications"] if plan_code else sub.included_notifications
+        now = datetime.now(UTC)
+
+        if self.is_postgres_enabled:
+            with (
+                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                conn.cursor() as cur,
+            ):
+                cur.execute(
+                    """
+                    UPDATE tenant_subscriptions
+                    SET plan_code = %s, billing_cycle = %s, status = %s,
+                        included_voice_minutes = %s, included_notifications = %s,
+                        overage_policy = %s, gstin = %s, billing_email = %s, updated_at = %s
+                    WHERE client_id = %s
+                    RETURNING *
+                    """,
+                    (
+                        next_plan,
+                        next_cycle,
+                        next_status,
+                        inc_mins,
+                        inc_notifs,
+                        next_policy,
+                        next_gstin,
+                        next_email,
+                        now,
+                        client_id,
+                    ),
+                )
+                r = cur.fetchone()
+                conn.commit()
+                return self._row_to_sub(r)
+
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                conn.execute(
+                    """
+                    UPDATE tenant_subscriptions
+                    SET plan_code = ?, billing_cycle = ?, status = ?,
+                        included_voice_minutes = ?, included_notifications = ?,
+                        overage_policy = ?, gstin = ?, billing_email = ?, updated_at = ?
+                    WHERE client_id = ?
+                    """,
+                    (
+                        next_plan,
+                        next_cycle,
+                        next_status,
+                        inc_mins,
+                        inc_notifs,
+                        next_policy,
+                        next_gstin,
+                        next_email,
+                        now.isoformat(),
+                        client_id,
+                    ),
+                )
+                conn.commit()
+                r = conn.execute(
+                    "SELECT * FROM tenant_subscriptions WHERE client_id = ?", (client_id,)
+                ).fetchone()
+                return self._row_to_sub(r)
+
+        sub.plan_code = next_plan
+        sub.billing_cycle = next_cycle
+        sub.status = next_status
+        sub.included_voice_minutes = inc_mins
+        sub.included_notifications = inc_notifs
+        sub.overage_policy = next_policy
+        sub.gstin = next_gstin
+        sub.billing_email = next_email
+        sub.updated_at = now
+        return sub
+
+    def list_usage_events(self, client_id: str, limit: int = 50) -> list[UsageEventRecord]:
+        if self.is_postgres_enabled:
+            with (
+                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                conn.cursor() as cur,
+            ):
+                cur.execute(
+                    "SELECT * FROM usage_ledger WHERE client_id = %s ORDER BY id DESC LIMIT %s",
+                    (client_id, limit),
+                )
+                return [self._row_to_event(r) for r in cur.fetchall()]
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                rows = conn.execute(
+                    "SELECT * FROM usage_ledger WHERE client_id = ? ORDER BY id DESC LIMIT ?",
+                    (client_id, limit),
+                ).fetchall()
+                return [self._row_to_event(r, is_sqlite=True) for r in rows]
+        matching = [e for e in self._events if e.client_id == client_id]
+        return list(reversed(matching[-limit:]))
+
+    def _period_totals(
+        self, client_id: str, period_start: datetime, period_end: datetime
+    ) -> tuple[float, float, float, float]:
+        events = [
+            e
+            for e in self.list_usage_events(client_id, limit=5000)
+            if period_start <= e.recorded_at <= period_end
+        ]
+        voice_mins = sum(e.quantity for e in events if e.metric_type == "voice_minute")
+        wa_msgs = sum(e.quantity for e in events if e.metric_type == "whatsapp_msg")
+        sms_msgs = sum(e.quantity for e in events if e.metric_type == "sms_msg")
+        overage_inr = sum(e.amount_inr for e in events)
+        return voice_mins, wa_msgs, sms_msgs, overage_inr
+
+    def record_usage_event(
+        self,
+        *,
+        client_id: str,
+        metric_type: MetricType,
+        quantity: float,
+        idempotency_key: str,
+        metadata: dict[str, Any] | None = None,
+    ) -> UsageEventRecord | None:
+        """Record an idempotent usage ledger event; computes overage automatically."""
+        if quantity <= 0:
+            return None
+        sub = self.get_or_create_subscription(client_id)
+        spec = PLAN_CATALOG[sub.plan_code]
+        used_mins, wa_msgs, sms_msgs, _ = self._period_totals(
+            client_id, sub.current_period_start, sub.current_period_end
+        )
+
+        unit_rate = 0.0
+        billable_overage_qty = 0.0
+        if metric_type == "voice_minute":
+            unit_rate = float(spec["overage_rate_inr"])
+            remaining = max(0.0, float(sub.included_voice_minutes) - used_mins)
+            billable_overage_qty = max(0.0, quantity - remaining)
+        elif metric_type in ("whatsapp_msg", "sms_msg"):
+            unit_rate = float(
+                spec["whatsapp_overage_inr"] if metric_type == "whatsapp_msg" else spec["sms_overage_inr"]
+            )
+            remaining = max(0.0, float(sub.included_notifications) - (wa_msgs + sms_msgs))
+            billable_overage_qty = max(0.0, quantity - remaining)
+
+        amount_inr = round(billable_overage_qty * unit_rate, 2)
+        now = datetime.now(UTC)
+        meta = metadata or {}
+
+        if self.is_postgres_enabled:
+            with (
+                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                conn.cursor() as cur,
+            ):
+                cur.execute(
+                    """
+                    INSERT INTO usage_ledger (
+                        client_id, metric_type, quantity, unit_rate_inr, amount_inr, idempotency_key, metadata, recorded_at
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s)
+                    ON CONFLICT (idempotency_key) DO NOTHING
+                    RETURNING *
+                    """,
+                    (
+                        client_id,
+                        metric_type,
+                        quantity,
+                        unit_rate if amount_inr > 0 else 0.0,
+                        amount_inr,
+                        idempotency_key,
+                        json.dumps(meta),
+                        now,
+                    ),
+                )
+                r = cur.fetchone()
+                conn.commit()
+                return self._row_to_event(r) if r else None
+
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                cur = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO usage_ledger (
+                        client_id, metric_type, quantity, unit_rate_inr, amount_inr, idempotency_key, metadata, recorded_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        client_id,
+                        metric_type,
+                        quantity,
+                        unit_rate if amount_inr > 0 else 0.0,
+                        amount_inr,
+                        idempotency_key,
+                        json.dumps(meta),
+                        now.isoformat(),
+                    ),
+                )
+                conn.commit()
+                if cur.rowcount == 0:
+                    return None
+                r = conn.execute(
+                    "SELECT * FROM usage_ledger WHERE idempotency_key = ?", (idempotency_key,)
+                ).fetchone()
+                return self._row_to_event(r, is_sqlite=True) if r else None
+
+        if idempotency_key in self._seen_keys:
+            return None
+        self._seen_keys.add(idempotency_key)
+        rec = UsageEventRecord(
+            id=self._next_id,
+            client_id=client_id,
+            metric_type=metric_type,
+            quantity=quantity,
+            unit_rate_inr=unit_rate if amount_inr > 0 else 0.0,
+            amount_inr=amount_inr,
+            idempotency_key=idempotency_key,
+            metadata=meta,
+            recorded_at=now,
+        )
+        self._next_id += 1
+        self._events.append(rec)
+        return rec
+
+    def record_call_duration(
+        self, *, client_id: str, call_session_id: str, duration_seconds: int
+    ) -> UsageEventRecord | None:
+        billable_minutes = max(1, math.ceil(max(1, duration_seconds) / 60))
+        return self.record_usage_event(
+            client_id=client_id,
+            metric_type="voice_minute",
+            quantity=float(billable_minutes),
+            idempotency_key=f"voice:{call_session_id}",
+            metadata={"duration_seconds": duration_seconds, "call_session_id": call_session_id},
+        )
+
+    def get_client_usage_summary(self, client_id: str) -> dict[str, Any]:
+        sub = self.get_or_create_subscription(client_id)
+        spec = PLAN_CATALOG[sub.plan_code]
+        voice_mins, wa_msgs, sms_msgs, overage_inr = self._period_totals(
+            client_id, sub.current_period_start, sub.current_period_end
+        )
+        notifs_used = int(wa_msgs + sms_msgs)
+        inc_mins = max(1, sub.included_voice_minutes)
+        inc_notifs = max(1, sub.included_notifications)
+        minutes_pct = round((voice_mins / inc_mins) * 100, 1)
+        notifications_pct = round((notifs_used / inc_notifs) * 100, 1)
+
+        if sub.status in ("paused", "cancelled") or (
+            sub.overage_policy == "failover_cap" and voice_mins >= sub.included_voice_minutes
+        ):
+            quota_alert = "failover_cap_reached"
+        elif voice_mins > sub.included_voice_minutes or notifs_used > sub.included_notifications:
+            quota_alert = "overage_active"
+        elif minutes_pct >= 80 or notifications_pct >= 80:
+            quota_alert = "warning_80"
+        else:
+            quota_alert = "ok"
+
+        base_price = (
+            spec["annual_monthly_inr"] if sub.billing_cycle == "annual" else spec["monthly_price_inr"]
+        )
+        estimated_cogs = round(voice_mins * _ESTIMATED_COGS_PER_MIN_INR, 2)
+        total_revenue = round(base_price + overage_inr, 2)
+
+        return {
+            "client_id": client_id,
+            "subscription": {
+                "plan_code": sub.plan_code,
+                "plan_name": spec["name"],
+                "billing_cycle": sub.billing_cycle,
+                "status": sub.status,
+                "monthly_price_inr": base_price,
+                "overage_rate_inr": spec["overage_rate_inr"],
+                "included_voice_minutes": sub.included_voice_minutes,
+                "included_notifications": sub.included_notifications,
+                "overage_policy": sub.overage_policy,
+                "gstin": sub.gstin,
+                "billing_email": sub.billing_email,
+                "current_period_start": sub.current_period_start.isoformat(),
+                "current_period_end": sub.current_period_end.isoformat(),
+            },
+            "usage": {
+                "voice_minutes_used": int(voice_mins),
+                "minutes_pct": minutes_pct,
+                "overage_minutes": max(0, int(voice_mins) - sub.included_voice_minutes),
+                "whatsapp_sent": int(wa_msgs),
+                "sms_sent": int(sms_msgs),
+                "notifications_used": notifs_used,
+                "notifications_pct": notifications_pct,
+                "overage_inr": round(overage_inr, 2),
+                "estimated_cogs_inr": estimated_cogs,
+                "estimated_gross_margin_pct": (
+                    round(((total_revenue - estimated_cogs) / total_revenue) * 100, 1)
+                    if total_revenue > 0
+                    else 0.0
+                ),
+                "quota_alert": quota_alert,
+                "should_failover": quota_alert == "failover_cap_reached",
+            },
+            "plan_catalog": PLAN_CATALOG,
+            "recent_events": [
+                {
+                    "id": e.id,
+                    "metric_type": e.metric_type,
+                    "quantity": e.quantity,
+                    "unit_rate_inr": e.unit_rate_inr,
+                    "amount_inr": e.amount_inr,
+                    "recorded_at": e.recorded_at.isoformat(),
+                    "metadata": e.metadata,
+                }
+                for e in self.list_usage_events(client_id, limit=25)
+            ],
+        }
+
+    def should_failover_inbound(self, client_id: str) -> bool:
+        summary = self.get_client_usage_summary(client_id)
+        return bool(summary["usage"]["should_failover"])

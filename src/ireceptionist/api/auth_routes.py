@@ -1,0 +1,805 @@
+"""Authentication, RBAC dependencies, Google SSO, team invites, and onboarding endpoints."""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from functools import lru_cache
+from typing import Annotated, Any, Literal
+from urllib.parse import urlencode
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi.responses import RedirectResponse
+from pydantic import BaseModel, Field
+
+from ireceptionist.config import (
+    ClientConfig,
+    ClientConfigNotFoundError,
+    load_client_config,
+    save_client_config,
+)
+from ireceptionist.config.schema import (
+    AgencyProfile,
+    FAQItem,
+    OperatingHours,
+    PropertyListing,
+    QualificationRules,
+    VoicePipelineProfile,
+)
+from ireceptionist.integrations.auth_storage import (
+    AuthStorage,
+    ClientRole,
+    MembershipRecord,
+    UserRecord,
+    verify_password,
+)
+from ireceptionist.integrations.google_oauth import (
+    build_google_login_url,
+    create_signed_state,
+    exchange_login_code,
+    is_google_oauth_configured,
+    verify_signed_state,
+)
+from ireceptionist.settings import AppSettings, get_settings
+
+SettingsDep = Annotated[AppSettings, Depends(get_settings)]
+
+_BOOKING_VERTICAL_DEFAULTS: dict[str, dict[str, Any]] = {
+    "real_estate": {
+        "project_name": "Signature Residence Phase 1",
+        "asset_category": "open_plots",
+        "locality": "Central Corridor",
+        "area": "1800 - 3000 sq ft",
+        "price": "₹55 Lakhs - ₹1.1 Cr",
+        "highlights": ["RERA approved project", "Dedicated RM site visit"],
+        "faq_q": "Are site visits open on weekends?",
+        "faq_a": "Yes, visits are available seven days a week with prior booking.",
+    },
+    "clinic": {
+        "project_name": "General & Specialist Consultation",
+        "asset_category": "consultation",
+        "locality": "Main Branch",
+        "area": "30 min consultation",
+        "price": "₹600 - ₹1,200",
+        "highlights": ["Senior specialist review", "Digital prescription & follow-up"],
+        "faq_q": "Can I reschedule an appointment if my plan changes?",
+        "faq_a": "Yes, callers receive a self-serve booking link to reschedule anytime.",
+    },
+    "service_firm": {
+        "project_name": "Discovery & Advisory Session",
+        "asset_category": "consultation",
+        "locality": "Head Office / Online",
+        "area": "45 min discovery",
+        "price": "₹2,500 consultation",
+        "highlights": ["Dedicated account manager", "Custom proposal within 24 hours"],
+        "faq_q": "Do you offer virtual consultations?",
+        "faq_a": "Yes, both in-office and video consultations can be booked directly.",
+    },
+}
+
+
+@lru_cache(maxsize=4)
+def _cached_auth_storage(database_url: str, sqlite_path: str) -> AuthStorage:
+    return AuthStorage(database_url=database_url, sqlite_path=sqlite_path)
+
+
+def get_auth_storage(settings: SettingsDep) -> AuthStorage:
+    sqlite_path = "" if settings.app_env == "test" else str(settings.sqlite_db_path)
+    store = _cached_auth_storage(settings.database_url, sqlite_path)
+    if settings.bootstrap_superadmin_email and settings.bootstrap_superadmin_password:
+        store.ensure_bootstrap_superadmin(
+            settings.bootstrap_superadmin_email, settings.bootstrap_superadmin_password
+        )
+    return store
+
+
+get_auth_storage.cache_clear = _cached_auth_storage.cache_clear  # type: ignore[attr-defined]
+AuthStorageDep = Annotated[AuthStorage, Depends(get_auth_storage)]
+
+
+@dataclass
+class SessionContext:
+    user: UserRecord | None
+    memberships: list[MembershipRecord]
+    raw_token: str = ""
+
+
+def _extract_raw_token(request: Request, settings: AppSettings) -> str:
+    cookie_val = request.cookies.get(settings.auth_cookie_name, "").strip()
+    if cookie_val:
+        return cookie_val
+    auth_header = request.headers.get("Authorization", "")
+    if auth_header.lower().startswith("bearer "):
+        return auth_header[7:].strip()
+    return ""
+
+
+def get_session_context(
+    request: Request,
+    settings: SettingsDep,
+    auth_store: AuthStorageDep,
+) -> SessionContext:
+    raw = _extract_raw_token(request, settings)
+    if not raw:
+        return SessionContext(user=None, memberships=[], raw_token="")
+    resolved = auth_store.get_session_context(raw)
+    if resolved is None:
+        return SessionContext(user=None, memberships=[], raw_token="")
+    user, _, memberships = resolved
+    return SessionContext(user=user, memberships=memberships, raw_token=raw)
+
+
+SessionCtxDep = Annotated[SessionContext, Depends(get_session_context)]
+
+
+def _set_session_cookie(response: Response, raw_token: str, settings: AppSettings) -> None:
+    response.set_cookie(
+        key=settings.auth_cookie_name,
+        value=raw_token,
+        httponly=True,
+        samesite="lax",
+        secure=settings.app_env == "production",
+        max_age=settings.auth_session_ttl_hours * 3600,
+        path="/",
+    )
+
+
+def _serialize_user(user: UserRecord, memberships: list[MembershipRecord]) -> dict[str, Any]:
+    return {
+        "id": user.id,
+        "email": user.email,
+        "full_name": user.full_name,
+        "phone": user.phone,
+        "global_role": user.global_role,
+        "memberships": [{"client_id": m.client_id, "role": m.role} for m in memberships],
+        "default_client_id": memberships[0].client_id if memberships else None,
+    }
+
+
+def _slugify_client_id(agency_name: str, configs_dir: Any) -> str:
+    base = re.sub(r"[^a-z0-9]+", "_", agency_name.lower()).strip("_")[:42] or "client"
+    if len(base) < 2:
+        base = f"client_{base}"
+    candidate = base
+    suffix = 2
+    while (configs_dir / f"{candidate}.yaml").is_file():
+        candidate = f"{base[:38]}_{suffix}"
+        suffix += 1
+    return candidate
+
+
+def require_authenticated_user(
+    settings: SettingsDep,
+    ctx: SessionCtxDep,
+) -> SessionContext:
+    if settings.auth_mode.lower() != "enforced":
+        return ctx
+    if ctx.user is None:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+    return ctx
+
+
+def require_superadmin(
+    settings: SettingsDep,
+    ctx: SessionCtxDep,
+) -> SessionContext:
+    if settings.auth_mode.lower() != "enforced":
+        return ctx
+    if ctx.user is None:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+    if ctx.user.global_role != "superadmin":
+        raise HTTPException(status_code=403, detail="Superadmin access required.")
+    return ctx
+
+
+def require_client_access(
+    client_id: str,
+    settings: SettingsDep,
+    ctx: SessionCtxDep,
+) -> SessionContext:
+    if settings.auth_mode.lower() != "enforced":
+        return ctx
+    if ctx.user is None:
+        raise HTTPException(status_code=401, detail="Sign in required to access this workspace.")
+    if ctx.user.global_role == "superadmin":
+        return ctx
+    if any(m.client_id == client_id for m in ctx.memberships):
+        return ctx
+    raise HTTPException(status_code=403, detail=f"You do not have access to workspace '{client_id}'.")
+
+
+def _require_client_admin(client_id: str, settings: SettingsDep, ctx: SessionContext) -> None:
+    if settings.auth_mode.lower() != "enforced":
+        return
+    require_client_access(client_id, settings, ctx)
+    assert ctx.user is not None
+    if ctx.user.global_role == "superadmin":
+        return
+    role = next((m.role for m in ctx.memberships if m.client_id == client_id), None)
+    if role not in ("client_owner", "client_manager"):
+        raise HTTPException(
+            status_code=403,
+            detail="Only workspace owners or managers can perform this action.",
+        )
+
+
+class LoginRequest(BaseModel):
+    email: str = Field(min_length=3)
+    password: str = Field(min_length=1)
+
+
+class SignupRequest(BaseModel):
+    full_name: str = Field(min_length=2, max_length=120)
+    email: str = Field(min_length=3, max_length=160)
+    phone: str = Field(default="+91", max_length=32)
+    password: str = Field(min_length=8, max_length=128)
+    agency_name: str = Field(min_length=2, max_length=120)
+    vertical: Literal["real_estate", "clinic", "service_firm"] = "real_estate"
+    city: str = Field(default="Hyderabad", min_length=2, max_length=80)
+
+
+class AccountUpdateRequest(BaseModel):
+    full_name: str | None = Field(default=None, min_length=2, max_length=120)
+    phone: str | None = Field(default=None, max_length=32)
+    current_password: str | None = None
+    new_password: str | None = Field(default=None, min_length=8, max_length=128)
+
+
+class InviteCreateRequest(BaseModel):
+    email: str = Field(min_length=3)
+    role: ClientRole = "rm_coordinator"
+
+
+class InviteAcceptRequest(BaseModel):
+    full_name: str = Field(min_length=2, max_length=120)
+    phone: str = Field(default="+91", max_length=32)
+    password: str = Field(min_length=8, max_length=128)
+
+
+class OnboardingCompleteRequest(BaseModel):
+    agency_name: str = Field(min_length=2, max_length=120)
+    city: str = Field(min_length=2, max_length=80)
+    timezone: str = "Asia/Kolkata"
+    vertical: Literal["real_estate", "clinic", "service_firm"] = "real_estate"
+    weekdays: str = "09:00-20:00"
+    weekends: str = "09:30-19:00"
+    failover_agent_name: str = Field(min_length=2, max_length=100)
+    failover_agent_phone: str = Field(default="+919000000000", max_length=32)
+    agent_email: str = ""
+    stt_language: str = "en-IN"
+    tts_voice: str = "priya"
+    min_budget_inr: int = Field(default=0, ge=0)
+    target_localities: list[str] = Field(default_factory=list)
+    visit_duration_minutes: int = Field(default=45, ge=15, le=180)
+    slot_window_start_hour: int = Field(default=10, ge=0, le=23)
+    slot_window_end_hour: int = Field(default=18, ge=1, le=23)
+    whatsapp_enabled: bool = True
+    sms_enabled: bool = True
+    inventory: list[PropertyListing] = Field(default_factory=list)
+    faqs: list[FAQItem] = Field(default_factory=list)
+
+
+def _create_starter_client_config(
+    *,
+    client_id: str,
+    agency_name: str,
+    city: str,
+    vertical: Literal["real_estate", "clinic", "service_firm"],
+    owner_name: str,
+    owner_phone: str,
+    owner_email: str,
+) -> ClientConfig:
+    defaults = _BOOKING_VERTICAL_DEFAULTS[vertical]
+    safe_phone = owner_phone.strip()
+    if len(safe_phone) < 5:
+        safe_phone = "+919000000000"
+    return ClientConfig(
+        version="1.0",
+        client_id=client_id,
+        vertical=vertical,
+        agency=AgencyProfile(
+            name=agency_name.strip(),
+            city=city.strip(),
+            timezone="Asia/Kolkata",
+            operating_hours=OperatingHours(),
+            failover_agent_name=owner_name.strip(),
+            failover_agent_phone=safe_phone,
+            agent_email=owner_email.strip().lower(),
+        ),
+        voice_pipeline=VoicePipelineProfile(),
+        qualification=QualificationRules(
+            min_budget_inr=1000000 if vertical == "real_estate" else 0,
+            target_localities=[city.strip()],
+            supported_asset_categories=[defaults["asset_category"]],
+            supported_timelines=["Immediate", "1-3 months"],
+        ),
+        inventory=[
+            PropertyListing(
+                project_id=f"{client_id}-item-1",
+                name=defaults["project_name"],
+                asset_category=defaults["asset_category"],
+                locality=city.strip(),
+                area_range_sqft=defaults["area"],
+                price_band_inr=defaults["price"],
+                highlights=defaults["highlights"],
+            )
+        ],
+        faqs=[FAQItem(question=defaults["faq_q"], answer=defaults["faq_a"])],
+    )
+
+
+router = APIRouter()
+
+
+@router.get("/api/v1/public/clients/{client_id}")
+def get_public_client_config(client_id: str, settings: SettingsDep) -> dict[str, Any]:
+    """Sanitized tenant configuration safe for unauthenticated /book and /demo pages."""
+    try:
+        cfg = load_client_config(client_id, settings.client_configs_dir)
+    except ClientConfigNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {
+        "version": cfg.version,
+        "client_id": cfg.client_id,
+        "vertical": cfg.vertical,
+        "agency": {
+            "name": cfg.agency.name,
+            "city": cfg.agency.city,
+            "timezone": cfg.agency.timezone,
+            "operating_hours": cfg.agency.operating_hours.model_dump(),
+            "failover_agent_name": cfg.agency.failover_agent_name,
+            "failover_agent_phone": cfg.agency.failover_agent_phone,
+        },
+        "voice_pipeline": {
+            "stt_language": cfg.voice_pipeline.stt_language,
+            "tts_voice": cfg.voice_pipeline.tts_voice,
+            "tts_language": cfg.voice_pipeline.tts_language,
+        },
+        "qualification": cfg.qualification.model_dump(),
+        "inventory": [item.model_dump() for item in cfg.inventory],
+        "faqs": [faq.model_dump() for faq in cfg.faqs],
+        "integrations": {
+            "visit_duration_minutes": cfg.integrations.visit_duration_minutes,
+            "slot_window_start_hour": cfg.integrations.slot_window_start_hour,
+            "slot_window_end_hour": cfg.integrations.slot_window_end_hour,
+            "whatsapp_enabled": cfg.integrations.whatsapp_enabled,
+            "sms_enabled": cfg.integrations.sms_enabled,
+        },
+    }
+
+
+@router.get("/api/v1/auth/me")
+def auth_me(settings: SettingsDep, ctx: SessionCtxDep) -> dict[str, Any]:
+    return {
+        "auth_mode": settings.auth_mode.lower(),
+        "authenticated": ctx.user is not None,
+        "oauth_configured": is_google_oauth_configured(settings),
+        "user": _serialize_user(ctx.user, ctx.memberships) if ctx.user else None,
+    }
+
+
+@router.post("/api/v1/auth/signup", status_code=201)
+def auth_signup(
+    payload: SignupRequest,
+    request: Request,
+    response: Response,
+    settings: SettingsDep,
+    auth_store: AuthStorageDep,
+) -> dict[str, Any]:
+    if auth_store.get_user_by_email(payload.email):
+        raise HTTPException(status_code=409, detail="An account with this email already exists.")
+
+    client_id = _slugify_client_id(payload.agency_name, settings.client_configs_dir)
+    cfg = _create_starter_client_config(
+        client_id=client_id,
+        agency_name=payload.agency_name,
+        city=payload.city,
+        vertical=payload.vertical,
+        owner_name=payload.full_name,
+        owner_phone=payload.phone,
+        owner_email=payload.email,
+    )
+    save_client_config(cfg, settings.client_configs_dir)
+
+    user = auth_store.create_user(
+        email=payload.email,
+        password=payload.password,
+        full_name=payload.full_name,
+        phone=payload.phone,
+        global_role="user",
+    )
+    membership = auth_store.upsert_membership(
+        user_id=user.id, client_id=client_id, role="client_owner"
+    )
+    raw_token, _ = auth_store.create_session(
+        user_id=user.id,
+        ttl_hours=settings.auth_session_ttl_hours,
+        user_agent=request.headers.get("User-Agent", ""),
+    )
+    _set_session_cookie(response, raw_token, settings)
+    return {
+        "user": _serialize_user(user, [membership]),
+        "client_id": client_id,
+        "redirect_to": f"/onboarding?client_id={client_id}",
+    }
+
+
+@router.post("/api/v1/auth/login")
+def auth_login(
+    payload: LoginRequest,
+    request: Request,
+    response: Response,
+    settings: SettingsDep,
+    auth_store: AuthStorageDep,
+) -> dict[str, Any]:
+    user = auth_store.get_user_by_email(payload.email)
+    if user is None or not verify_password(payload.password, user.password_hash):
+        raise HTTPException(status_code=401, detail="Invalid email or password.")
+    if not user.is_active:
+        raise HTTPException(status_code=403, detail="This account has been deactivated.")
+
+    memberships = auth_store.list_memberships_for_user(user.id)
+    raw_token, _ = auth_store.create_session(
+        user_id=user.id,
+        ttl_hours=settings.auth_session_ttl_hours,
+        user_agent=request.headers.get("User-Agent", ""),
+    )
+    _set_session_cookie(response, raw_token, settings)
+    return {
+        "user": _serialize_user(user, memberships),
+        "redirect_to": (
+            "/admin"
+            if user.global_role == "superadmin"
+            else (f"/client/{memberships[0].client_id}" if memberships else "/onboarding")
+        ),
+    }
+
+
+@router.post("/api/v1/auth/logout")
+def auth_logout(
+    request: Request,
+    response: Response,
+    settings: SettingsDep,
+    auth_store: AuthStorageDep,
+) -> dict[str, bool]:
+    raw = _extract_raw_token(request, settings)
+    if raw:
+        auth_store.revoke_session(raw)
+    response.delete_cookie(key=settings.auth_cookie_name, path="/")
+    return {"logged_out": True}
+
+
+@router.patch("/api/v1/auth/account")
+def update_account(
+    payload: AccountUpdateRequest,
+    settings: SettingsDep,
+    auth_store: AuthStorageDep,
+    ctx: SessionCtxDep,
+) -> dict[str, Any]:
+    if ctx.user is None:
+        raise HTTPException(status_code=401, detail="Sign in required to update your profile.")
+    if payload.new_password:
+        if ctx.user.password_hash and not verify_password(
+            payload.current_password or "", ctx.user.password_hash
+        ):
+            raise HTTPException(status_code=400, detail="Current password is incorrect.")
+        auth_store.update_password(ctx.user.id, payload.new_password)
+    updated = auth_store.update_user_profile(
+        ctx.user.id, full_name=payload.full_name, phone=payload.phone
+    )
+    assert updated is not None
+    return {"user": _serialize_user(updated, ctx.memberships)}
+
+
+@router.post("/api/v1/auth/sessions/revoke-others")
+def revoke_other_sessions(
+    request: Request,
+    response: Response,
+    settings: SettingsDep,
+    auth_store: AuthStorageDep,
+    ctx: SessionCtxDep,
+) -> dict[str, bool]:
+    if ctx.user is None:
+        raise HTTPException(status_code=401, detail="Sign in required.")
+    auth_store.revoke_all_user_sessions(ctx.user.id)
+    new_token, _ = auth_store.create_session(
+        user_id=ctx.user.id,
+        ttl_hours=settings.auth_session_ttl_hours,
+        user_agent=request.headers.get("User-Agent", ""),
+    )
+    _set_session_cookie(response, new_token, settings)
+    return {"revoked": True}
+
+
+@router.get("/api/v1/auth/google/start", response_model=None)
+def google_sso_start(
+    request: Request,
+    settings: SettingsDep,
+    mode: str = Query(default="redirect"),
+    next_path: str = Query(default="/client/darion_demo_realty"),
+) -> dict[str, Any] | RedirectResponse:
+    safe_next = (
+        next_path
+        if next_path.startswith("/") and not next_path.startswith("//")
+        else "/client/darion_demo_realty"
+    )
+    if not is_google_oauth_configured(settings):
+        if mode == "json":
+            return {
+                "oauth_configured": False,
+                "auth_url": None,
+                "detail": "Google Sign-In requires GOOGLE_OAUTH_CLIENT_ID and GOOGLE_OAUTH_CLIENT_SECRET in .env.",
+            }
+        qs = urlencode({"auth_error": "Google Sign-In is not configured on this server yet."})
+        return RedirectResponse(url=f"/login?{qs}", status_code=302)
+
+    redirect_uri = str(request.url_for("google_sso_callback"))
+    state = create_signed_state(client_id="_sso", return_to=safe_next, settings=settings)
+    auth_url = build_google_login_url(
+        client_id=settings.google_oauth_client_id.strip(),
+        redirect_uri=redirect_uri,
+        state=state,
+    )
+    if mode == "json":
+        return {"oauth_configured": True, "auth_url": auth_url}
+    return RedirectResponse(url=auth_url, status_code=302)
+
+
+@router.get("/api/v1/auth/google/callback", name="google_sso_callback")
+async def google_sso_callback(
+    request: Request,
+    settings: SettingsDep,
+    auth_store: AuthStorageDep,
+    code: str = Query(default=""),
+    state: str = Query(default=""),
+    error: str = Query(default=""),
+) -> RedirectResponse:
+    if error or not code or not state:
+        qs = urlencode({"auth_error": f"Google sign-in was cancelled or incomplete ({error or 'missing code'})."})
+        return RedirectResponse(url=f"/login?{qs}", status_code=302)
+
+    try:
+        _, return_to = verify_signed_state(state, settings)
+        redirect_uri = str(request.url_for("google_sso_callback"))
+        info = await exchange_login_code(code=code, redirect_uri=redirect_uri, settings=settings)
+    except Exception as exc:
+        qs = urlencode({"auth_error": str(exc)})
+        return RedirectResponse(url=f"/login?{qs}", status_code=302)
+
+    email = info.get("email", "")
+    if not email:
+        qs = urlencode({"auth_error": "Google account did not share an email address."})
+        return RedirectResponse(url=f"/login?{qs}", status_code=302)
+
+    user = auth_store.get_user_by_email(email)
+    if user is None:
+        slug = _slugify_client_id(info.get("name") or email.split("@")[0], settings.client_configs_dir)
+        cfg = _create_starter_client_config(
+            client_id=slug,
+            agency_name=f"{info.get('name') or email.split('@')[0]} Workspace",
+            city="Hyderabad",
+            vertical="real_estate",
+            owner_name=info.get("name") or email.split("@")[0],
+            owner_phone="+919000000000",
+            owner_email=email,
+        )
+        save_client_config(cfg, settings.client_configs_dir)
+        user = auth_store.create_user(
+            email=email,
+            full_name=info.get("name") or email.split("@")[0],
+            google_sub=info.get("sub") or None,
+        )
+        auth_store.upsert_membership(user_id=user.id, client_id=slug, role="client_owner")
+        target = f"/onboarding?client_id={slug}"
+    else:
+        if info.get("sub"):
+            auth_store.link_google_sub(user.id, info["sub"])
+        memberships = auth_store.list_memberships_for_user(user.id)
+        if return_to not in ("/", "/login", "/signup"):
+            target = return_to
+        elif user.global_role == "superadmin":
+            target = "/admin"
+        elif memberships:
+            target = f"/client/{memberships[0].client_id}"
+        else:
+            target = "/onboarding"
+
+    raw_token, _ = auth_store.create_session(
+        user_id=user.id,
+        ttl_hours=settings.auth_session_ttl_hours,
+        user_agent=request.headers.get("User-Agent", ""),
+    )
+    resp = RedirectResponse(url=target, status_code=302)
+    _set_session_cookie(resp, raw_token, settings)
+    return resp
+
+
+@router.get("/api/v1/clients/{client_id}/members")
+def list_client_members(
+    client_id: str,
+    settings: SettingsDep,
+    auth_store: AuthStorageDep,
+    ctx: SessionCtxDep,
+) -> list[dict[str, Any]]:
+    require_client_access(client_id, settings, ctx)
+    return auth_store.list_members_for_client(client_id)
+
+
+@router.post("/api/v1/clients/{client_id}/invites", status_code=201)
+def create_team_invite(
+    client_id: str,
+    payload: InviteCreateRequest,
+    settings: SettingsDep,
+    auth_store: AuthStorageDep,
+    ctx: SessionCtxDep,
+) -> dict[str, Any]:
+    _require_client_admin(client_id, settings, ctx)
+    try:
+        load_client_config(client_id, settings.client_configs_dir)
+    except ClientConfigNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    existing_user = auth_store.get_user_by_email(payload.email)
+    if existing_user:
+        m = auth_store.upsert_membership(
+            user_id=existing_user.id, client_id=client_id, role=payload.role
+        )
+        return {
+            "mode": "added_existing_user",
+            "membership_id": m.id,
+            "email": existing_user.email,
+            "role": m.role,
+        }
+
+    invite = auth_store.create_invite(
+        client_id=client_id,
+        email=payload.email,
+        role=payload.role,
+        invited_by_user_id=ctx.user.id if ctx.user else None,
+    )
+    return {
+        "mode": "invite_created",
+        "token": invite.token,
+        "invite_url": f"/invite/{invite.token}",
+        "email": invite.email,
+        "role": invite.role,
+        "expires_at": invite.expires_at.isoformat(),
+    }
+
+
+@router.get("/api/v1/auth/invites/{token}")
+def get_invite_info(token: str, settings: SettingsDep, auth_store: AuthStorageDep) -> dict[str, Any]:
+    invite = auth_store.get_invite(token)
+    if invite is None or invite.accepted_at is not None or invite.expires_at <= datetime.now(UTC):
+        raise HTTPException(status_code=404, detail="Invite link is invalid or has expired.")
+    agency_name = invite.client_id
+    try:
+        agency_name = load_client_config(invite.client_id, settings.client_configs_dir).agency.name
+    except ClientConfigNotFoundError:
+        pass
+    return {
+        "client_id": invite.client_id,
+        "agency_name": agency_name,
+        "email": invite.email,
+        "role": invite.role,
+        "expires_at": invite.expires_at.isoformat(),
+    }
+
+
+@router.post("/api/v1/auth/invites/{token}/accept", status_code=201)
+def accept_team_invite(
+    token: str,
+    payload: InviteAcceptRequest,
+    request: Request,
+    response: Response,
+    settings: SettingsDep,
+    auth_store: AuthStorageDep,
+) -> dict[str, Any]:
+    invite = auth_store.get_invite(token)
+    if invite is None or invite.accepted_at is not None or invite.expires_at <= datetime.now(UTC):
+        raise HTTPException(status_code=404, detail="Invite link is invalid or has expired.")
+
+    user = auth_store.get_user_by_email(invite.email)
+    if user is None:
+        user = auth_store.create_user(
+            email=invite.email,
+            password=payload.password,
+            full_name=payload.full_name,
+            phone=payload.phone,
+        )
+    membership = auth_store.upsert_membership(
+        user_id=user.id, client_id=invite.client_id, role=invite.role
+    )
+    auth_store.mark_invite_accepted(token)
+    raw_token, _ = auth_store.create_session(
+        user_id=user.id,
+        ttl_hours=settings.auth_session_ttl_hours,
+        user_agent=request.headers.get("User-Agent", ""),
+    )
+    _set_session_cookie(response, raw_token, settings)
+    return {
+        "user": _serialize_user(user, [membership]),
+        "redirect_to": f"/client/{invite.client_id}",
+    }
+
+
+@router.post("/api/v1/clients/{client_id}/onboarding/complete")
+def complete_client_onboarding(
+    client_id: str,
+    payload: OnboardingCompleteRequest,
+    settings: SettingsDep,
+    ctx: SessionCtxDep,
+) -> dict[str, Any]:
+    _require_client_admin(client_id, settings, ctx)
+    if payload.slot_window_end_hour <= payload.slot_window_start_hour:
+        raise HTTPException(
+            status_code=422,
+            detail="Closing hour must be greater than opening hour.",
+        )
+    try:
+        existing = load_client_config(client_id, settings.client_configs_dir)
+    except ClientConfigNotFoundError:
+        existing = _create_starter_client_config(
+            client_id=client_id,
+            agency_name=payload.agency_name,
+            city=payload.city,
+            vertical=payload.vertical,
+            owner_name=payload.failover_agent_name,
+            owner_phone=payload.failover_agent_phone,
+            owner_email=payload.agent_email,
+        )
+
+    safe_failover_phone = payload.failover_agent_phone.strip()
+    if len(safe_failover_phone) < 5:
+        safe_failover_phone = existing.agency.failover_agent_phone or "+919000000000"
+
+    updated = existing.model_copy(
+        update={
+            "vertical": payload.vertical,
+            "agency": existing.agency.model_copy(
+                update={
+                    "name": payload.agency_name.strip(),
+                    "city": payload.city.strip(),
+                    "timezone": payload.timezone.strip() or "Asia/Kolkata",
+                    "operating_hours": OperatingHours(
+                        weekdays=payload.weekdays.strip(), weekends=payload.weekends.strip()
+                    ),
+                    "failover_agent_name": payload.failover_agent_name.strip(),
+                    "failover_agent_phone": safe_failover_phone,
+                    "agent_email": payload.agent_email.strip(),
+                }
+            ),
+            "voice_pipeline": existing.voice_pipeline.model_copy(
+                update={
+                    "stt_language": payload.stt_language,
+                    "tts_language": payload.stt_language,
+                    "tts_voice": payload.tts_voice,
+                }
+            ),
+            "qualification": existing.qualification.model_copy(
+                update={
+                    "min_budget_inr": payload.min_budget_inr,
+                    "target_localities": [loc.strip() for loc in payload.target_localities if loc.strip()],
+                }
+            ),
+            "inventory": payload.inventory or existing.inventory,
+            "faqs": payload.faqs or existing.faqs,
+            "integrations": existing.integrations.model_copy(
+                update={
+                    "visit_duration_minutes": payload.visit_duration_minutes,
+                    "slot_window_start_hour": payload.slot_window_start_hour,
+                    "slot_window_end_hour": payload.slot_window_end_hour,
+                    "whatsapp_enabled": payload.whatsapp_enabled,
+                    "sms_enabled": payload.sms_enabled,
+                }
+            ),
+        }
+    )
+    save_client_config(updated, settings.client_configs_dir)
+    return {
+        "client_id": updated.client_id,
+        "status": "live",
+        "config": updated.model_dump(),
+        "redirect_to": f"/client/{updated.client_id}",
+    }

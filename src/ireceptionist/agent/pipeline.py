@@ -1,0 +1,163 @@
+"""AI speech pipeline factory (STT, LLM, TTS, VAD) driven by ClientConfig."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from livekit.agents import llm as lk_llm
+from livekit.plugins import cartesia, deepgram, elevenlabs, groq, openai, sarvam, silero
+
+from ireceptionist.config.schema import VoicePipelineProfile
+from ireceptionist.settings import AppSettings
+
+
+def build_stt(
+    profile: VoicePipelineProfile,
+    settings: AppSettings,
+    *,
+    keyterms: list[str] | None = None,
+) -> Any:
+    provider = profile.stt_provider
+    if provider == "deepgram":
+        kwargs: dict[str, Any] = {
+            "model": profile.stt_model or "nova-2",
+            "language": profile.stt_language or "en-IN",
+            "smart_format": True,
+            "interim_results": True,
+        }
+        if settings.deepgram_api_key:
+            kwargs["api_key"] = settings.deepgram_api_key
+        return deepgram.STT(**kwargs)
+
+    if provider == "groq":
+        kwargs = {
+            "model": profile.stt_model or "whisper-large-v3-turbo",
+            "language": (profile.stt_language or "en").split("-")[0],
+        }
+        if settings.groq_api_key:
+            kwargs["api_key"] = settings.groq_api_key
+        return groq.STT(**kwargs)
+
+    if provider == "sarvam":
+        kwargs = {
+            "model": profile.stt_model or "saaras:v4",
+            "language": profile.stt_language or "unknown",
+            "flush_signal": True,
+            "high_vad_sensitivity": True,
+        }
+        if keyterms:
+            kwargs["keyterms"] = keyterms
+        if settings.sarvam_api_key:
+            kwargs["api_key"] = settings.sarvam_api_key
+        return sarvam.STT(**kwargs)
+
+    raise ValueError(f"Unsupported STT provider: {provider}")
+
+
+def _build_groq_instance(model: str, api_key: str) -> groq.LLM:
+    kwargs: dict[str, Any] = {
+        "model": model,
+        "temperature": 0.45,
+        "max_completion_tokens": 220,
+        "max_retries": 0,
+    }
+    if model.startswith("openai/gpt-oss"):
+        kwargs["reasoning_effort"] = "low"
+    if api_key:
+        kwargs["api_key"] = api_key
+    return groq.LLM(**kwargs)
+
+
+def build_llm(profile: VoicePipelineProfile, settings: AppSettings) -> Any:
+    provider = profile.llm_provider
+    if provider == "sarvam":
+        model = profile.llm_model or settings.sarvam_llm_model
+        return openai.LLM(
+            model=model,
+            base_url="https://api.sarvam.ai/v1",
+            api_key=settings.sarvam_api_key,
+            temperature=0.5,
+            max_completion_tokens=160,
+        )
+
+    if provider == "groq":
+        primary = profile.llm_model or settings.groq_model
+        # Each Groq model has an independent TPM bucket; fast-failover prevents 20s 429 stalls.
+        candidates = list(
+            dict.fromkeys([primary, "openai/gpt-oss-20b", "openai/gpt-oss-120b"])
+        )
+        instances = [_build_groq_instance(m, settings.groq_api_key) for m in candidates]
+        return lk_llm.FallbackAdapter(
+            instances,
+            attempt_timeout=6.0,
+            first_token_timeout=3.5,
+        )
+
+    if provider == "openai":
+        kwargs = {
+            "model": profile.llm_model or settings.openai_model,
+            "temperature": 0.45,
+            "max_completion_tokens": 220,
+        }
+        if settings.openai_api_key:
+            kwargs["api_key"] = settings.openai_api_key
+        return openai.LLM(**kwargs)
+
+    raise ValueError(f"Unsupported LLM provider: {provider}")
+
+
+def build_tts(profile: VoicePipelineProfile, settings: AppSettings) -> Any:
+    provider = profile.tts_provider
+    if provider == "sarvam":
+        model = profile.tts_model or "bulbul:v4-flash"
+        kwargs: dict[str, Any] = {
+            "model": model,
+            "target_language_code": profile.tts_language or "en-IN",
+            "speaker": profile.tts_voice or (
+                "simran_en_conversation" if model == "bulbul:v4-flash" else "priya"
+            ),
+            "pace": 1.02,
+        }
+        if model == "bulbul:v4-flash":
+            kwargs.update(
+                {
+                    "output_audio_codec": "linear16",
+                    "speech_sample_rate": 16000,
+                    "min_buffer_size": 30,
+                    "max_chunk_length": 120,
+                    "enable_preprocessing": True,
+                }
+            )
+        if settings.sarvam_api_key:
+            kwargs["api_key"] = settings.sarvam_api_key
+        return sarvam.TTS(**kwargs)
+
+    if provider == "cartesia":
+        kwargs = {
+            "voice": profile.tts_voice,
+            "language": (profile.tts_language or "en").split("-")[0],
+        }
+        if settings.cartesia_api_key:
+            kwargs["api_key"] = settings.cartesia_api_key
+        return cartesia.TTS(**kwargs)
+
+    if provider == "elevenlabs":
+        kwargs = {
+            "voice_id": profile.tts_voice,
+            "language": (profile.tts_language or "en").split("-")[0],
+        }
+        if settings.eleven_api_key:
+            kwargs["api_key"] = settings.eleven_api_key
+        return elevenlabs.TTS(**kwargs)
+
+    if provider == "deepgram":
+        kwargs = {"model": profile.tts_voice or "aura-2-andromeda-en"}
+        if settings.deepgram_api_key:
+            kwargs["api_key"] = settings.deepgram_api_key
+        return deepgram.TTS(**kwargs)
+
+    raise ValueError(f"Unsupported TTS provider: {provider}")
+
+
+def build_vad() -> silero.VAD:
+    return silero.VAD.load()

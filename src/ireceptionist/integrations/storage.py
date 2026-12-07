@@ -1,0 +1,1007 @@
+"""PostgreSQL / Supabase repository with SQLite and in-memory fallbacks."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Literal
+from uuid import uuid4
+
+import psycopg
+from psycopg.rows import dict_row
+
+QualificationStatus = Literal["qualified", "nurture", "unqualified"]
+
+_SQLITE_SCHEMA = """
+PRAGMA journal_mode=WAL;
+CREATE TABLE IF NOT EXISTS call_sessions (
+    id TEXT PRIMARY KEY,
+    client_id TEXT NOT NULL,
+    room_name TEXT NOT NULL UNIQUE,
+    caller_number TEXT NOT NULL DEFAULT '',
+    called_did TEXT NOT NULL DEFAULT '',
+    telephony_provider TEXT NOT NULL DEFAULT 'livekit_sip',
+    status TEXT NOT NULL DEFAULT 'active',
+    started_at TEXT NOT NULL,
+    ended_at TEXT,
+    metadata TEXT NOT NULL DEFAULT '{}'
+);
+CREATE TABLE IF NOT EXISTS call_transcripts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    call_session_id TEXT NOT NULL,
+    speaker TEXT NOT NULL,
+    content TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    metadata TEXT NOT NULL DEFAULT '{}'
+);
+CREATE TABLE IF NOT EXISTS qualified_leads (
+    id TEXT PRIMARY KEY,
+    call_session_id TEXT,
+    client_id TEXT NOT NULL,
+    caller_name TEXT NOT NULL DEFAULT '',
+    caller_phone TEXT NOT NULL,
+    budget_min_inr INTEGER,
+    budget_max_inr INTEGER,
+    preferred_locations TEXT NOT NULL DEFAULT '[]',
+    asset_category TEXT NOT NULL DEFAULT '',
+    acquisition_timeline TEXT NOT NULL DEFAULT '',
+    qualification_status TEXT NOT NULL,
+    qualification_notes TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS site_visit_bookings (
+    id TEXT PRIMARY KEY,
+    lead_id TEXT,
+    call_session_id TEXT,
+    client_id TEXT NOT NULL,
+    project_name TEXT NOT NULL,
+    scheduled_start TEXT NOT NULL,
+    scheduled_end TEXT NOT NULL,
+    calendar_event_id TEXT NOT NULL DEFAULT '',
+    confirmation_status TEXT NOT NULL DEFAULT 'confirmed',
+    whatsapp_dispatched INTEGER NOT NULL DEFAULT 0,
+    sms_dispatched INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+"""
+
+
+def _parse_dt(value: Any) -> datetime:
+    if isinstance(value, datetime):
+        return value
+    return datetime.fromisoformat(str(value))
+
+
+@dataclass
+class CallSessionRecord:
+    id: str
+    client_id: str
+    room_name: str
+    caller_number: str
+    called_did: str
+    telephony_provider: str = "livekit_sip"
+    status: str = "active"
+    started_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    ended_at: datetime | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class TranscriptEntry:
+    call_session_id: str
+    speaker: Literal["caller", "agent", "system", "tool"]
+    content: str
+    created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class LeadRecord:
+    id: str
+    client_id: str
+    caller_name: str
+    caller_phone: str
+    budget_min_inr: int | None
+    budget_max_inr: int | None
+    preferred_locations: list[str]
+    asset_category: str
+    acquisition_timeline: str
+    qualification_status: QualificationStatus
+    qualification_notes: str = ""
+    call_session_id: str | None = None
+    created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+
+
+@dataclass
+class SiteVisitBookingRecord:
+    id: str
+    client_id: str
+    project_name: str
+    scheduled_start: datetime
+    scheduled_end: datetime
+    calendar_event_id: str
+    lead_id: str | None = None
+    call_session_id: str | None = None
+    confirmation_status: str = "confirmed"
+    whatsapp_dispatched: bool = False
+    sms_dispatched: bool = False
+    created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+
+
+class CallStorage:
+    """Persists call sessions, transcripts, qualified leads, and site visit bookings."""
+
+    def __init__(self, database_url: str = "", sqlite_path: str = "") -> None:
+        self._database_url = database_url.strip()
+        self._sqlite_path = "" if self._database_url else sqlite_path.strip()
+        self._sessions: dict[str, CallSessionRecord] = {}
+        self._transcripts: list[TranscriptEntry] = []
+        self._leads: dict[str, LeadRecord] = {}
+        self._bookings: dict[str, SiteVisitBookingRecord] = {}
+
+        if self._sqlite_path:
+            Path(self._sqlite_path).parent.mkdir(parents=True, exist_ok=True)
+            with self._sqlite_conn() as conn:
+                conn.executescript(_SQLITE_SCHEMA)
+
+    @property
+    def is_postgres_enabled(self) -> bool:
+        return bool(self._database_url)
+
+    @property
+    def is_sqlite_enabled(self) -> bool:
+        return bool(self._sqlite_path)
+
+    @property
+    def backend_name(self) -> str:
+        if self.is_postgres_enabled:
+            return "postgresql"
+        if self.is_sqlite_enabled:
+            return "sqlite"
+        return "memory"
+
+    def _sqlite_conn(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self._sqlite_path, timeout=10.0)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def create_call_session(
+        self,
+        *,
+        client_id: str,
+        room_name: str,
+        caller_number: str = "",
+        called_did: str = "",
+        telephony_provider: str = "livekit_sip",
+        metadata: dict[str, Any] | None = None,
+    ) -> CallSessionRecord:
+        session_id = str(uuid4())
+        now = datetime.now(UTC)
+        meta = metadata or {}
+
+        if self.is_postgres_enabled:
+            with psycopg.connect(self._database_url, row_factory=dict_row) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO call_sessions (
+                            id, client_id, room_name, caller_number, called_did,
+                            telephony_provider, status, started_at, metadata
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s, 'active', %s, %s::jsonb)
+                        ON CONFLICT (room_name) DO UPDATE
+                        SET caller_number = EXCLUDED.caller_number
+                        RETURNING id::text AS id, started_at
+                        """,
+                        (
+                            session_id,
+                            client_id,
+                            room_name,
+                            caller_number,
+                            called_did,
+                            telephony_provider,
+                            now,
+                            json.dumps(meta),
+                        ),
+                    )
+                    row = cur.fetchone()
+                    if row:
+                        session_id = row["id"]
+                        now = row["started_at"]
+                conn.commit()
+        elif self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                existing = conn.execute(
+                    "SELECT id, started_at FROM call_sessions WHERE room_name = ?",
+                    (room_name,),
+                ).fetchone()
+                if existing:
+                    session_id = existing["id"]
+                    now = _parse_dt(existing["started_at"])
+                    conn.execute(
+                        "UPDATE call_sessions SET caller_number = ? WHERE id = ?",
+                        (caller_number, session_id),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        INSERT INTO call_sessions (
+                            id, client_id, room_name, caller_number, called_did,
+                            telephony_provider, status, started_at, metadata
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?)
+                        """,
+                        (
+                            session_id,
+                            client_id,
+                            room_name,
+                            caller_number,
+                            called_did,
+                            telephony_provider,
+                            now.isoformat(),
+                            json.dumps(meta),
+                        ),
+                    )
+                conn.commit()
+
+        record = CallSessionRecord(
+            id=session_id,
+            client_id=client_id,
+            room_name=room_name,
+            caller_number=caller_number,
+            called_did=called_did,
+            telephony_provider=telephony_provider,
+            started_at=now,
+            metadata=meta,
+        )
+        self._sessions[session_id] = record
+        return record
+
+    def complete_call_session(
+        self, call_session_id: str, status: str = "completed"
+    ) -> int:
+        now = datetime.now(UTC)
+        duration_seconds = 0
+        if self.is_postgres_enabled:
+            with psycopg.connect(self._database_url) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        UPDATE call_sessions
+                        SET status = %s,
+                            ended_at = %s,
+                            duration_seconds = GREATEST(
+                                0,
+                                EXTRACT(EPOCH FROM (%s - started_at))::INTEGER
+                            )
+                        WHERE id = %s::uuid
+                        RETURNING COALESCE(duration_seconds, 0)
+                        """,
+                        (status, now, now, call_session_id),
+                    )
+                    row = cur.fetchone()
+                    if row:
+                        duration_seconds = int(row[0] or 0)
+                conn.commit()
+        elif self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                row = conn.execute(
+                    "SELECT started_at FROM call_sessions WHERE id = ?",
+                    (call_session_id,),
+                ).fetchone()
+                if row:
+                    started_at = _parse_dt(row["started_at"])
+                    duration_seconds = max(0, int((now - started_at).total_seconds()))
+                conn.execute(
+                    "UPDATE call_sessions SET status = ?, ended_at = ? WHERE id = ?",
+                    (status, now.isoformat(), call_session_id),
+                )
+                conn.commit()
+
+        if call_session_id in self._sessions:
+            rec = self._sessions[call_session_id]
+            rec.status = status
+            rec.ended_at = now
+            duration_seconds = max(duration_seconds, max(0, int((now - rec.started_at).total_seconds())))
+        return duration_seconds
+
+    def append_transcript(
+        self,
+        *,
+        call_session_id: str,
+        speaker: Literal["caller", "agent", "system", "tool"],
+        content: str,
+        metadata: dict[str, Any] | None = None,
+    ) -> TranscriptEntry:
+        now = datetime.now(UTC)
+        meta = metadata or {}
+        if self.is_postgres_enabled:
+            with psycopg.connect(self._database_url) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO call_transcripts (call_session_id, speaker, content, created_at, metadata)
+                        VALUES (%s::uuid, %s, %s, %s, %s::jsonb)
+                        """,
+                        (call_session_id, speaker, content, now, json.dumps(meta)),
+                    )
+                conn.commit()
+        elif self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO call_transcripts (call_session_id, speaker, content, created_at, metadata)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (call_session_id, speaker, content, now.isoformat(), json.dumps(meta)),
+                )
+                conn.commit()
+
+        entry = TranscriptEntry(
+            call_session_id=call_session_id,
+            speaker=speaker,
+            content=content,
+            created_at=now,
+            metadata=meta,
+        )
+        self._transcripts.append(entry)
+        return entry
+
+    def save_lead(
+        self,
+        *,
+        client_id: str,
+        caller_name: str,
+        caller_phone: str,
+        budget_min_inr: int | None,
+        budget_max_inr: int | None,
+        preferred_locations: list[str],
+        asset_category: str,
+        acquisition_timeline: str,
+        qualification_status: QualificationStatus,
+        qualification_notes: str = "",
+        call_session_id: str | None = None,
+    ) -> LeadRecord:
+        lead_id = str(uuid4())
+        now = datetime.now(UTC)
+
+        if self.is_postgres_enabled:
+            with psycopg.connect(self._database_url) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO qualified_leads (
+                            id, call_session_id, client_id, caller_name, caller_phone,
+                            budget_min_inr, budget_max_inr, preferred_locations,
+                            asset_category, acquisition_timeline, qualification_status,
+                            qualification_notes, created_at, updated_at
+                        )
+                        VALUES (
+                            %s::uuid, %s::uuid, %s, %s, %s,
+                            %s, %s, %s,
+                            %s, %s, %s,
+                            %s, %s, %s
+                        )
+                        """,
+                        (
+                            lead_id,
+                            call_session_id,
+                            client_id,
+                            caller_name,
+                            caller_phone,
+                            budget_min_inr,
+                            budget_max_inr,
+                            preferred_locations,
+                            asset_category,
+                            acquisition_timeline,
+                            qualification_status,
+                            qualification_notes,
+                            now,
+                            now,
+                        ),
+                    )
+                conn.commit()
+        elif self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO qualified_leads (
+                        id, call_session_id, client_id, caller_name, caller_phone,
+                        budget_min_inr, budget_max_inr, preferred_locations,
+                        asset_category, acquisition_timeline, qualification_status,
+                        qualification_notes, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        lead_id,
+                        call_session_id,
+                        client_id,
+                        caller_name,
+                        caller_phone,
+                        budget_min_inr,
+                        budget_max_inr,
+                        json.dumps(preferred_locations),
+                        asset_category,
+                        acquisition_timeline,
+                        qualification_status,
+                        qualification_notes,
+                        now.isoformat(),
+                        now.isoformat(),
+                    ),
+                )
+                conn.commit()
+
+        record = LeadRecord(
+            id=lead_id,
+            client_id=client_id,
+            caller_name=caller_name,
+            caller_phone=caller_phone,
+            budget_min_inr=budget_min_inr,
+            budget_max_inr=budget_max_inr,
+            preferred_locations=preferred_locations,
+            asset_category=asset_category,
+            acquisition_timeline=acquisition_timeline,
+            qualification_status=qualification_status,
+            qualification_notes=qualification_notes,
+            call_session_id=call_session_id,
+            created_at=now,
+        )
+        self._leads[lead_id] = record
+        return record
+
+    def save_booking(
+        self,
+        *,
+        client_id: str,
+        project_name: str,
+        scheduled_start: datetime,
+        scheduled_end: datetime,
+        calendar_event_id: str,
+        lead_id: str | None = None,
+        call_session_id: str | None = None,
+        whatsapp_dispatched: bool = False,
+        sms_dispatched: bool = False,
+    ) -> SiteVisitBookingRecord:
+        booking_id = str(uuid4())
+        now = datetime.now(UTC)
+
+        if self.is_postgres_enabled:
+            with psycopg.connect(self._database_url) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        INSERT INTO site_visit_bookings (
+                            id, lead_id, call_session_id, client_id, project_name,
+                            scheduled_start, scheduled_end, calendar_event_id,
+                            confirmation_status, whatsapp_dispatched, sms_dispatched, created_at
+                        )
+                        VALUES (%s::uuid, %s::uuid, %s::uuid, %s, %s, %s, %s, %s, 'confirmed', %s, %s, %s)
+                        """,
+                        (
+                            booking_id,
+                            lead_id,
+                            call_session_id,
+                            client_id,
+                            project_name,
+                            scheduled_start,
+                            scheduled_end,
+                            calendar_event_id,
+                            whatsapp_dispatched,
+                            sms_dispatched,
+                            now,
+                        ),
+                    )
+                conn.commit()
+        elif self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO site_visit_bookings (
+                        id, lead_id, call_session_id, client_id, project_name,
+                        scheduled_start, scheduled_end, calendar_event_id,
+                        confirmation_status, whatsapp_dispatched, sms_dispatched, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'confirmed', ?, ?, ?)
+                    """,
+                    (
+                        booking_id,
+                        lead_id,
+                        call_session_id,
+                        client_id,
+                        project_name,
+                        scheduled_start.isoformat(),
+                        scheduled_end.isoformat(),
+                        calendar_event_id,
+                        int(whatsapp_dispatched),
+                        int(sms_dispatched),
+                        now.isoformat(),
+                    ),
+                )
+                conn.commit()
+
+        record = SiteVisitBookingRecord(
+            id=booking_id,
+            client_id=client_id,
+            project_name=project_name,
+            scheduled_start=scheduled_start,
+            scheduled_end=scheduled_end,
+            calendar_event_id=calendar_event_id,
+            lead_id=lead_id,
+            call_session_id=call_session_id,
+            whatsapp_dispatched=whatsapp_dispatched,
+            sms_dispatched=sms_dispatched,
+            created_at=now,
+        )
+        self._bookings[booking_id] = record
+        return record
+
+    def list_call_sessions(
+        self, client_id: str | None = None
+    ) -> list[CallSessionRecord]:
+        if self.is_postgres_enabled:
+            with (
+                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                conn.cursor() as cur,
+            ):
+                if client_id:
+                    cur.execute(
+                        "SELECT * FROM call_sessions WHERE client_id = %s ORDER BY started_at DESC LIMIT 100",
+                        (client_id,),
+                    )
+                else:
+                    cur.execute(
+                        "SELECT * FROM call_sessions ORDER BY started_at DESC LIMIT 100"
+                    )
+                return [
+                    CallSessionRecord(
+                        id=str(r["id"]),
+                        client_id=r["client_id"],
+                        room_name=r["room_name"],
+                        caller_number=r["caller_number"],
+                        called_did=r["called_did"],
+                        telephony_provider=r["telephony_provider"],
+                        status=r["status"],
+                        started_at=r["started_at"],
+                        ended_at=r["ended_at"],
+                        metadata=r["metadata"] or {},
+                    )
+                    for r in cur.fetchall()
+                ]
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                if client_id:
+                    rows = conn.execute(
+                        "SELECT * FROM call_sessions WHERE client_id = ? ORDER BY started_at DESC LIMIT 100",
+                        (client_id,),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT * FROM call_sessions ORDER BY started_at DESC LIMIT 100"
+                    ).fetchall()
+                return [
+                    CallSessionRecord(
+                        id=r["id"],
+                        client_id=r["client_id"],
+                        room_name=r["room_name"],
+                        caller_number=r["caller_number"],
+                        called_did=r["called_did"],
+                        telephony_provider=r["telephony_provider"],
+                        status=r["status"],
+                        started_at=_parse_dt(r["started_at"]),
+                        ended_at=_parse_dt(r["ended_at"]) if r["ended_at"] else None,
+                        metadata=json.loads(r["metadata"] or "{}"),
+                    )
+                    for r in rows
+                ]
+
+        sessions = list(self._sessions.values())
+        if client_id:
+            sessions = [s for s in sessions if s.client_id == client_id]
+        return sorted(sessions, key=lambda item: item.started_at, reverse=True)
+
+    def list_leads(self, client_id: str | None = None) -> list[LeadRecord]:
+        if self.is_postgres_enabled:
+            with (
+                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                conn.cursor() as cur,
+            ):
+                if client_id:
+                    cur.execute(
+                        "SELECT * FROM qualified_leads WHERE client_id = %s ORDER BY created_at DESC LIMIT 100",
+                        (client_id,),
+                    )
+                else:
+                    cur.execute(
+                        "SELECT * FROM qualified_leads ORDER BY created_at DESC LIMIT 100"
+                    )
+                return [
+                    LeadRecord(
+                        id=str(r["id"]),
+                        client_id=r["client_id"],
+                        caller_name=r["caller_name"],
+                        caller_phone=r["caller_phone"],
+                        budget_min_inr=r["budget_min_inr"],
+                        budget_max_inr=r["budget_max_inr"],
+                        preferred_locations=list(r["preferred_locations"] or []),
+                        asset_category=r["asset_category"],
+                        acquisition_timeline=r["acquisition_timeline"],
+                        qualification_status=r["qualification_status"],
+                        qualification_notes=r["qualification_notes"],
+                        call_session_id=str(r["call_session_id"])
+                        if r["call_session_id"]
+                        else None,
+                        created_at=r["created_at"],
+                    )
+                    for r in cur.fetchall()
+                ]
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                if client_id:
+                    rows = conn.execute(
+                        "SELECT * FROM qualified_leads WHERE client_id = ? ORDER BY created_at DESC LIMIT 100",
+                        (client_id,),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT * FROM qualified_leads ORDER BY created_at DESC LIMIT 100"
+                    ).fetchall()
+                return [
+                    LeadRecord(
+                        id=r["id"],
+                        client_id=r["client_id"],
+                        caller_name=r["caller_name"],
+                        caller_phone=r["caller_phone"],
+                        budget_min_inr=r["budget_min_inr"],
+                        budget_max_inr=r["budget_max_inr"],
+                        preferred_locations=json.loads(r["preferred_locations"] or "[]"),
+                        asset_category=r["asset_category"],
+                        acquisition_timeline=r["acquisition_timeline"],
+                        qualification_status=r["qualification_status"],
+                        qualification_notes=r["qualification_notes"],
+                        call_session_id=r["call_session_id"],
+                        created_at=_parse_dt(r["created_at"]),
+                    )
+                    for r in rows
+                ]
+
+        leads = list(self._leads.values())
+        if client_id:
+            leads = [lead for lead in leads if lead.client_id == client_id]
+        return sorted(leads, key=lambda item: item.created_at, reverse=True)
+
+    def list_bookings(
+        self, client_id: str | None = None
+    ) -> list[SiteVisitBookingRecord]:
+        if self.is_postgres_enabled:
+            with (
+                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                conn.cursor() as cur,
+            ):
+                if client_id:
+                    cur.execute(
+                        "SELECT * FROM site_visit_bookings WHERE client_id = %s ORDER BY scheduled_start ASC LIMIT 100",
+                        (client_id,),
+                    )
+                else:
+                    cur.execute(
+                        "SELECT * FROM site_visit_bookings ORDER BY scheduled_start ASC LIMIT 100"
+                    )
+                return [
+                    SiteVisitBookingRecord(
+                        id=str(r["id"]),
+                        client_id=r["client_id"],
+                        project_name=r["project_name"],
+                        scheduled_start=r["scheduled_start"],
+                        scheduled_end=r["scheduled_end"],
+                        calendar_event_id=r["calendar_event_id"],
+                        lead_id=str(r["lead_id"]) if r["lead_id"] else None,
+                        call_session_id=str(r["call_session_id"])
+                        if r["call_session_id"]
+                        else None,
+                        confirmation_status=r["confirmation_status"],
+                        whatsapp_dispatched=r["whatsapp_dispatched"],
+                        sms_dispatched=r["sms_dispatched"],
+                        created_at=r["created_at"],
+                    )
+                    for r in cur.fetchall()
+                ]
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                if client_id:
+                    rows = conn.execute(
+                        "SELECT * FROM site_visit_bookings WHERE client_id = ? ORDER BY scheduled_start ASC LIMIT 100",
+                        (client_id,),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT * FROM site_visit_bookings ORDER BY scheduled_start ASC LIMIT 100"
+                    ).fetchall()
+                return [
+                    SiteVisitBookingRecord(
+                        id=r["id"],
+                        client_id=r["client_id"],
+                        project_name=r["project_name"],
+                        scheduled_start=_parse_dt(r["scheduled_start"]),
+                        scheduled_end=_parse_dt(r["scheduled_end"]),
+                        calendar_event_id=r["calendar_event_id"],
+                        lead_id=r["lead_id"],
+                        call_session_id=r["call_session_id"],
+                        confirmation_status=r["confirmation_status"],
+                        whatsapp_dispatched=bool(r["whatsapp_dispatched"]),
+                        sms_dispatched=bool(r["sms_dispatched"]),
+                        created_at=_parse_dt(r["created_at"]),
+                    )
+                    for r in rows
+                ]
+
+        bookings = list(self._bookings.values())
+        if client_id:
+            bookings = [
+                booking for booking in bookings if booking.client_id == client_id
+            ]
+        return sorted(bookings, key=lambda item: item.scheduled_start)
+
+    def get_transcript(self, call_session_id: str) -> list[TranscriptEntry]:
+        if self.is_postgres_enabled:
+            with (
+                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                conn.cursor() as cur,
+            ):
+                cur.execute(
+                    """
+                    SELECT call_session_id::text, speaker, content, created_at, metadata
+                    FROM call_transcripts
+                    WHERE call_session_id = %s::uuid
+                    ORDER BY id ASC
+                    """,
+                    (call_session_id,),
+                )
+                return [
+                    TranscriptEntry(
+                        call_session_id=r["call_session_id"],
+                        speaker=r["speaker"],
+                        content=r["content"],
+                        created_at=r["created_at"],
+                        metadata=r["metadata"] or {},
+                    )
+                    for r in cur.fetchall()
+                ]
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT call_session_id, speaker, content, created_at, metadata
+                    FROM call_transcripts
+                    WHERE call_session_id = ?
+                    ORDER BY id ASC
+                    """,
+                    (call_session_id,),
+                ).fetchall()
+                return [
+                    TranscriptEntry(
+                        call_session_id=r["call_session_id"],
+                        speaker=r["speaker"],
+                        content=r["content"],
+                        created_at=_parse_dt(r["created_at"]),
+                        metadata=json.loads(r["metadata"] or "{}"),
+                    )
+                    for r in rows
+                ]
+        return [t for t in self._transcripts if t.call_session_id == call_session_id]
+
+    @staticmethod
+    def _row_to_booking(r: Any, *, is_sqlite: bool = False) -> SiteVisitBookingRecord:
+        return SiteVisitBookingRecord(
+            id=r["id"] if is_sqlite else str(r["id"]),
+            client_id=r["client_id"],
+            project_name=r["project_name"],
+            scheduled_start=_parse_dt(r["scheduled_start"]) if is_sqlite else r["scheduled_start"],
+            scheduled_end=_parse_dt(r["scheduled_end"]) if is_sqlite else r["scheduled_end"],
+            calendar_event_id=r["calendar_event_id"],
+            lead_id=r["lead_id"] if is_sqlite else (str(r["lead_id"]) if r["lead_id"] else None),
+            call_session_id=(
+                r["call_session_id"]
+                if is_sqlite
+                else (str(r["call_session_id"]) if r["call_session_id"] else None)
+            ),
+            confirmation_status=r["confirmation_status"],
+            whatsapp_dispatched=bool(r["whatsapp_dispatched"]) if is_sqlite else r["whatsapp_dispatched"],
+            sms_dispatched=bool(r["sms_dispatched"]) if is_sqlite else r["sms_dispatched"],
+            created_at=_parse_dt(r["created_at"]) if is_sqlite else r["created_at"],
+        )
+
+    def get_booking(self, booking_id: str) -> SiteVisitBookingRecord | None:
+        if self.is_postgres_enabled:
+            with (
+                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                conn.cursor() as cur,
+            ):
+                cur.execute("SELECT * FROM site_visit_bookings WHERE id = %s::uuid", (booking_id,))
+                r = cur.fetchone()
+                return self._row_to_booking(r) if r else None
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                r = conn.execute(
+                    "SELECT * FROM site_visit_bookings WHERE id = ?", (booking_id,)
+                ).fetchone()
+                return self._row_to_booking(r, is_sqlite=True) if r else None
+        return self._bookings.get(booking_id)
+
+    def update_booking_status(
+        self, booking_id: str, confirmation_status: str
+    ) -> SiteVisitBookingRecord | None:
+        if self.is_postgres_enabled:
+            with (
+                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                conn.cursor() as cur,
+            ):
+                cur.execute(
+                    "UPDATE site_visit_bookings SET confirmation_status = %s WHERE id = %s::uuid RETURNING *",
+                    (confirmation_status, booking_id),
+                )
+                r = cur.fetchone()
+                conn.commit()
+                return self._row_to_booking(r) if r else None
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                cur = conn.execute(
+                    "UPDATE site_visit_bookings SET confirmation_status = ? WHERE id = ?",
+                    (confirmation_status, booking_id),
+                )
+                conn.commit()
+                if cur.rowcount == 0:
+                    return None
+                r = conn.execute(
+                    "SELECT * FROM site_visit_bookings WHERE id = ?", (booking_id,)
+                ).fetchone()
+                return self._row_to_booking(r, is_sqlite=True) if r else None
+        if booking_id in self._bookings:
+            self._bookings[booking_id].confirmation_status = confirmation_status
+            return self._bookings[booking_id]
+        return None
+
+    def reschedule_booking(
+        self,
+        booking_id: str,
+        scheduled_start: datetime,
+        scheduled_end: datetime,
+        confirmation_status: str = "rescheduled",
+    ) -> SiteVisitBookingRecord | None:
+        if self.is_postgres_enabled:
+            with (
+                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                conn.cursor() as cur,
+            ):
+                cur.execute(
+                    """
+                    UPDATE site_visit_bookings
+                    SET scheduled_start = %s, scheduled_end = %s, confirmation_status = %s
+                    WHERE id = %s::uuid RETURNING *
+                    """,
+                    (scheduled_start, scheduled_end, confirmation_status, booking_id),
+                )
+                r = cur.fetchone()
+                conn.commit()
+                return self._row_to_booking(r) if r else None
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                cur = conn.execute(
+                    """
+                    UPDATE site_visit_bookings
+                    SET scheduled_start = ?, scheduled_end = ?, confirmation_status = ?
+                    WHERE id = ?
+                    """,
+                    (scheduled_start.isoformat(), scheduled_end.isoformat(), confirmation_status, booking_id),
+                )
+                conn.commit()
+                if cur.rowcount == 0:
+                    return None
+                r = conn.execute(
+                    "SELECT * FROM site_visit_bookings WHERE id = ?", (booking_id,)
+                ).fetchone()
+                return self._row_to_booking(r, is_sqlite=True) if r else None
+        if booking_id in self._bookings:
+            rec = self._bookings[booking_id]
+            rec.scheduled_start = scheduled_start
+            rec.scheduled_end = scheduled_end
+            rec.confirmation_status = confirmation_status
+            return rec
+        return None
+
+    def update_lead_status(
+        self,
+        lead_id: str,
+        qualification_status: QualificationStatus,
+        notes: str | None = None,
+    ) -> LeadRecord | None:
+        now = datetime.now(UTC)
+        if self.is_postgres_enabled:
+            with (
+                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                conn.cursor() as cur,
+            ):
+                if notes is not None:
+                    cur.execute(
+                        """
+                        UPDATE qualified_leads
+                        SET qualification_status = %s, qualification_notes = %s, updated_at = %s
+                        WHERE id = %s::uuid RETURNING *
+                        """,
+                        (qualification_status, notes, now, lead_id),
+                    )
+                else:
+                    cur.execute(
+                        """
+                        UPDATE qualified_leads
+                        SET qualification_status = %s, updated_at = %s
+                        WHERE id = %s::uuid RETURNING *
+                        """,
+                        (qualification_status, now, lead_id),
+                    )
+                r = cur.fetchone()
+                conn.commit()
+                if not r:
+                    return None
+                return LeadRecord(
+                    id=str(r["id"]),
+                    client_id=r["client_id"],
+                    caller_name=r["caller_name"],
+                    caller_phone=r["caller_phone"],
+                    budget_min_inr=r["budget_min_inr"],
+                    budget_max_inr=r["budget_max_inr"],
+                    preferred_locations=list(r["preferred_locations"] or []),
+                    asset_category=r["asset_category"],
+                    acquisition_timeline=r["acquisition_timeline"],
+                    qualification_status=r["qualification_status"],
+                    qualification_notes=r["qualification_notes"],
+                    call_session_id=str(r["call_session_id"])
+                    if r["call_session_id"]
+                    else None,
+                    created_at=r["created_at"],
+                )
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                if notes is not None:
+                    cur = conn.execute(
+                        "UPDATE qualified_leads SET qualification_status = ?, qualification_notes = ?, updated_at = ? WHERE id = ?",
+                        (qualification_status, notes, now.isoformat(), lead_id),
+                    )
+                else:
+                    cur = conn.execute(
+                        "UPDATE qualified_leads SET qualification_status = ?, updated_at = ? WHERE id = ?",
+                        (qualification_status, now.isoformat(), lead_id),
+                    )
+                conn.commit()
+                if cur.rowcount == 0:
+                    return None
+                r = conn.execute(
+                    "SELECT * FROM qualified_leads WHERE id = ?", (lead_id,)
+                ).fetchone()
+                if not r:
+                    return None
+                return LeadRecord(
+                    id=r["id"],
+                    client_id=r["client_id"],
+                    caller_name=r["caller_name"],
+                    caller_phone=r["caller_phone"],
+                    budget_min_inr=r["budget_min_inr"],
+                    budget_max_inr=r["budget_max_inr"],
+                    preferred_locations=json.loads(r["preferred_locations"] or "[]"),
+                    asset_category=r["asset_category"],
+                    acquisition_timeline=r["acquisition_timeline"],
+                    qualification_status=r["qualification_status"],
+                    qualification_notes=r["qualification_notes"],
+                    call_session_id=r["call_session_id"],
+                    created_at=_parse_dt(r["created_at"]),
+                )
+        if lead_id in self._leads:
+            self._leads[lead_id].qualification_status = qualification_status
+            if notes is not None:
+                self._leads[lead_id].qualification_notes = notes
+            return self._leads[lead_id]
+        return None

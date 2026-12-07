@@ -1,0 +1,13 @@
+.git/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.env
+data/
+secrets/
+sarvam-ui/node_modules/
+sarvam-ui/dist/
+*.log
+.DS_Store
