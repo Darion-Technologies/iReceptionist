@@ -17,29 +17,21 @@ export function Footer() {
               </p>
             </div>
 
-            <div className="flex items-center gap-3">
-              <div className="w-16 h-16 rounded-xl bg-sr-grey-50 flex items-center justify-center p-2">
-                <img
-                  src="/cdn-assets/misc/sec-iso.png"
-                  alt="Security & Audit Ready"
-                  className="w-full h-full object-contain"
-                />
-              </div>
-              <div className="w-16 h-16 rounded-xl bg-sr-grey-50 flex items-center justify-center p-2">
-                <img
-                  src="/cdn-assets/pages/content-agents/security-soc2.png"
-                  alt="DPDP & Tenant Isolation"
-                  className="w-full h-full object-contain"
-                />
-              </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="px-2.5 py-1.5 rounded-lg bg-sr-indigo-50 border border-sr-indigo-100 font-matter-semi-mono text-[10px] uppercase tracking-wider text-sr-indigo-700">
+                DPDP Controls
+              </span>
+              <span className="px-2.5 py-1.5 rounded-lg bg-emerald-50 border border-emerald-200 font-matter-semi-mono text-[10px] uppercase tracking-wider text-emerald-800">
+                Tenant Isolated
+              </span>
             </div>
 
             <div className="border border-st p-3.5 flex flex-col gap-2.5 rounded-lg">
               <p className="text-tx-tertiary text-xs leading-[1.45]">
-                © 2026 Darion Group. All rights reserved.
+                © 2026 Darion Technologies. All rights reserved.
               </p>
               <p className="text-tx-tertiary text-xs leading-[1.45]">
-                24/7 AI Voice Receptionist built on LiveKit Agents, FastAPI, Plivo/Exotel &amp; Sarvam AI.
+                Autonomous Customer Operations built on LiveKit Agents, FastAPI, PostgreSQL &amp; Plivo/Exotel.
               </p>
             </div>
           </div>
@@ -68,7 +60,7 @@ export function Footer() {
         </div>
       </div>
 
-      {/* Masked brand art footer wordmark */}
+      {/* Original gradient footer wordmark */}
       <div className="mt-14 md:mt-20 w-full flex justify-center">
         <svg
           viewBox="0 0 1200 165"
@@ -77,29 +69,24 @@ export function Footer() {
           aria-label="iReceptionist"
         >
           <defs>
-            <mask id="ireceptionist-footer-mask">
-              <rect width="1200" height="165" fill="#000" />
-              <text
-                x="600"
-                y="148"
-                textAnchor="middle"
-                fill="#fff"
-                fontFamily="Matter, Inter, sans-serif"
-                fontWeight="600"
-                fontSize="154"
-                letterSpacing="-5"
-              >
-                ireceptionist
-              </text>
-            </mask>
+            <linearGradient id="ireceptionist-footer-grad" x1="0" y1="0" x2="1200" y2="165" gradientUnits="userSpaceOnUse">
+              <stop offset="0%" stopColor="#1b224f" />
+              <stop offset="50%" stopColor="#5162f6" />
+              <stop offset="100%" stopColor="#94a8fb" />
+            </linearGradient>
           </defs>
-          <image
-            href="/cdn-assets/solutions/indian-art-mask.mp4/ik-thumbnail.jpg"
-            width="1200"
-            height="165"
-            preserveAspectRatio="xMidYMid slice"
-            mask="url(#ireceptionist-footer-mask)"
-          />
+          <text
+            x="600"
+            y="144"
+            textAnchor="middle"
+            fill="url(#ireceptionist-footer-grad)"
+            fontFamily="Matter, Inter, sans-serif"
+            fontWeight="600"
+            fontSize="150"
+            letterSpacing="-5"
+          >
+            ireceptionist
+          </text>
         </svg>
       </div>
     </footer>

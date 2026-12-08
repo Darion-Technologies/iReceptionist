@@ -8,7 +8,7 @@ export function TestimonialSection() {
       <div className="flex flex-col gap-10 md:gap-12">
         <div className="flex flex-col items-center text-center gap-4">
           <h2 className="font-season-mix font-medium leading-[1.2] tracking-[-0.02em] text-tx text-[28px] md:text-[36px]">
-            In production for high-intent calls
+            Reference Architecture Showcase
           </h2>
         </div>
 
@@ -16,33 +16,31 @@ export function TestimonialSection() {
           <div className="flex w-full min-h-48 min-w-[240px] flex-col gap-6 rounded-[32px] border border-st bg-white p-6 md:p-10">
             <div className="flex min-w-0 flex-col gap-5 items-center text-center md:items-start md:text-left">
               <span className="font-matter-semi-mono text-xs uppercase tracking-wider px-3 py-1 rounded-full bg-sr-indigo-50 text-sr-indigo-800 border border-sr-indigo-200 mx-auto md:mx-0">
-                Sample Tenant · darion_demo_realty
+                Internal Reference Tenant · darion_demo_realty (Sample Data)
               </span>
               <p className="type-heading-3 font-matter font-normal leading-[160%] text-tx text-pretty">
-                Every inbound prospect calling about Mokila open plots, Tellapur villas, or Kokapet residences gets
-                answered in seconds — in English, Telugu, or Hindi — qualified against INR budget and timeline rules,
-                booked straight onto our Google Calendar, and confirmed on WhatsApp before hanging up.
+                Configured for Mokila open plots, Tellapur villas, and Kokapet apartments: answers inbound enquiries in
+                English, Telugu, or Hindi, validates INR budget and timeline rules, reserves slots atomically, and
+                dispatches confirmation receipts.
               </p>
             </div>
 
             <div className="mt-auto flex flex-col gap-4 md:flex-row md:items-center md:justify-between pt-2">
               <div className="flex min-w-0 items-center gap-4">
-                <img
-                  src="/cdn-assets/products/voice-agents/logos/testimonial-profiel.png"
-                  alt="Signature Estates RM"
-                  className="size-12 shrink-0 rounded-full object-cover"
-                />
+                <div className="size-12 shrink-0 rounded-full bg-sr-indigo-50 border border-sr-indigo-200 flex items-center justify-center font-matter font-semibold text-sm text-sr-indigo-800">
+                  DT
+                </div>
                 <div className="flex min-w-0 flex-col gap-0.5">
-                  <p className="font-matter font-medium text-base text-tx leading-normal">Pavan Darivemula</p>
+                  <p className="font-matter font-medium text-base text-tx leading-normal">Darion Signature Estates</p>
                   <p className="type-supporting font-matter font-normal leading-normal text-tx-tertiary">
-                    Failover Relationship Manager · Signature Estates (Hyderabad)
+                    Reference Demonstration Workspace · Hyderabad
                   </p>
                 </div>
               </div>
 
               <SmartLink href="/client/darion_demo_realty">
                 <GlowButton variant="secondary" className="w-full md:w-auto">
-                  View Live Schedule Portal
+                  View Reference Schedule Portal
                 </GlowButton>
               </SmartLink>
             </div>
@@ -66,19 +64,27 @@ export function ResearchSection() {
       </div>
 
       <div className="items-start gap-8 md:gap-10 lg:gap-12 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 w-full">
-        {BLOG_POSTS.map((post) => (
+        {BLOG_POSTS.map((post, idx) => (
           <a
             key={post.title}
             href={post.href}
             className="group flex h-full flex-col gap-4 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sr-indigo-600"
           >
-            <div className="aspect-video w-full shrink-0 overflow-hidden rounded-lg border border-st-secondary transition-colors duration-200 group-hover:border-st relative">
-              <img
-                src={post.image}
-                alt={post.title}
-                loading="lazy"
-                className="h-full w-full object-cover transition-transform duration-500 group-hover:scale-[1.02]"
-              />
+            <div
+              className="aspect-video w-full shrink-0 overflow-hidden rounded-lg border border-st-secondary transition-colors duration-200 group-hover:border-st relative p-5 flex flex-col justify-between"
+              style={{
+                background:
+                  idx === 0
+                    ? 'linear-gradient(135deg, #eef2ff 0%, #dbe4ff 100%)'
+                    : idx === 1
+                    ? 'linear-gradient(135deg, #ecfdf5 0%, #d1fae5 100%)'
+                    : 'linear-gradient(135deg, #fff7ed 0%, #ffedd5 100%)',
+              }}
+            >
+              <span className="font-matter-semi-mono text-[11px] uppercase tracking-wider text-tx-secondary">
+                {post.category}
+              </span>
+              <p className="font-matter text-sm text-tx-secondary leading-snug">{post.caption}</p>
             </div>
             <div className="flex flex-col gap-2 min-w-0">
               <div className="font-matter font-normal text-[13px] leading-[1.55] flex items-center gap-2 text-tx-tertiary">

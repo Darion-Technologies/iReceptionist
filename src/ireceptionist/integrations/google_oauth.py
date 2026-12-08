@@ -6,6 +6,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
 import secrets
 import time
@@ -16,6 +17,8 @@ from urllib.parse import urlencode
 import httpx
 
 from ireceptionist.settings import AppSettings
+
+_LOGGER = logging.getLogger(__name__)
 
 GOOGLE_AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
 GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
@@ -53,14 +56,38 @@ def _state_secret(settings: AppSettings) -> str:
     return _EPHEMERAL_DEV_STATE_SECRET
 
 
-def create_signed_state(client_id: str, return_to: str, settings: AppSettings) -> str:
+def generate_pkce_pair() -> tuple[str, str]:
+    """Generate an RFC 7636 S256 `(code_verifier, code_challenge)` pair."""
+    verifier = secrets.token_urlsafe(48)
+    digest = hashlib.sha256(verifier.encode("ascii")).digest()
+    challenge = base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+    return verifier, challenge
+
+
+def _pkce_xor(data: bytes, secret: str, ts: int) -> bytes:
+    mask_seed = hashlib.sha256(f"pkce:{secret}:{ts}".encode()).digest()
+    stream = (mask_seed * ((len(data) // len(mask_seed)) + 1))[: len(data)]
+    return bytes(a ^ b for a, b in zip(data, stream, strict=True))
+
+
+def create_signed_state(
+    client_id: str,
+    return_to: str,
+    settings: AppSettings,
+    *,
+    pkce_verifier: str = "",
+) -> str:
     """Create a short-lived HMAC-signed OAuth state token bound to a client tenant."""
     safe_return = return_to if return_to.startswith("/") else f"/client/{client_id}"
-    payload = {
+    ts = int(time.time())
+    payload: dict[str, Any] = {
         "client_id": client_id,
         "return_to": safe_return,
-        "ts": int(time.time()),
+        "ts": ts,
     }
+    if pkce_verifier:
+        masked = _pkce_xor(pkce_verifier.encode("ascii"), _state_secret(settings), ts)
+        payload["cv"] = base64.urlsafe_b64encode(masked).decode("ascii").rstrip("=")
     raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     b64 = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
     sig = hmac.new(
@@ -71,8 +98,8 @@ def create_signed_state(client_id: str, return_to: str, settings: AppSettings) -
     return f"{b64}.{sig}"
 
 
-def verify_signed_state(state: str, settings: AppSettings) -> tuple[str, str]:
-    """Validate an OAuth state token and return `(client_id, return_to)`."""
+def verify_signed_state_with_pkce(state: str, settings: AppSettings) -> tuple[str, str, str]:
+    """Validate an OAuth state token and return `(client_id, return_to, pkce_verifier)`."""
     if "." not in state:
         raise ValueError("Malformed OAuth state parameter.")
     b64, sig = state.split(".", 1)
@@ -86,7 +113,7 @@ def verify_signed_state(state: str, settings: AppSettings) -> tuple[str, str]:
     padded = b64 + "=" * (-len(b64) % 4)
     try:
         payload = json.loads(base64.urlsafe_b64decode(padded).decode("utf-8"))
-    except Exception as exc:
+    except (ValueError, json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise ValueError("Corrupted OAuth state payload.") from exc
 
     ts = int(payload.get("ts", 0))
@@ -98,6 +125,18 @@ def verify_signed_state(state: str, settings: AppSettings) -> tuple[str, str]:
     return_to = str(payload.get("return_to", f"/client/{client_id}"))
     if not return_to.startswith("/"):
         return_to = f"/client/{client_id}"
+    pkce_verifier = ""
+    raw_cv = str(payload.get("cv", "")).strip()
+    if raw_cv:
+        cv_padded = raw_cv + "=" * (-len(raw_cv) % 4)
+        masked = base64.urlsafe_b64decode(cv_padded)
+        pkce_verifier = _pkce_xor(masked, _state_secret(settings), ts).decode("ascii")
+    return client_id, return_to, pkce_verifier
+
+
+def verify_signed_state(state: str, settings: AppSettings) -> tuple[str, str]:
+    """Validate an OAuth state token and return `(client_id, return_to)`."""
+    client_id, return_to, _ = verify_signed_state_with_pkce(state, settings)
     return client_id, return_to
 
 
@@ -107,6 +146,7 @@ def build_google_auth_url(
     redirect_uri: str,
     state: str,
     login_hint: str = "",
+    code_challenge: str = "",
 ) -> str:
     """Build Google's OAuth 2.0 consent URL requesting offline refresh tokens."""
     params: dict[str, str] = {
@@ -121,6 +161,9 @@ def build_google_auth_url(
     }
     if login_hint and "@" in login_hint:
         params["login_hint"] = login_hint
+    if code_challenge:
+        params["code_challenge"] = code_challenge
+        params["code_challenge_method"] = "S256"
     return f"{GOOGLE_AUTH_URL}?{urlencode(params)}"
 
 
@@ -129,6 +172,7 @@ def build_google_login_url(
     client_id: str,
     redirect_uri: str,
     state: str,
+    code_challenge: str = "",
 ) -> str:
     """Build lightweight Google OAuth SSO URL (`openid email profile`)."""
     params: dict[str, str] = {
@@ -139,6 +183,9 @@ def build_google_login_url(
         "prompt": "select_account",
         "state": state,
     }
+    if code_challenge:
+        params["code_challenge"] = code_challenge
+        params["code_challenge_method"] = "S256"
     return f"{GOOGLE_AUTH_URL}?{urlencode(params)}"
 
 
@@ -147,19 +194,20 @@ async def exchange_login_code(
     code: str,
     redirect_uri: str,
     settings: AppSettings,
+    code_verifier: str = "",
 ) -> dict[str, str]:
     """Exchange Google SSO code for user email, name, and stable subject ID."""
+    form_data = {
+        "code": code,
+        "client_id": settings.google_oauth_client_id.strip(),
+        "client_secret": settings.google_oauth_client_secret.strip(),
+        "redirect_uri": redirect_uri,
+        "grant_type": "authorization_code",
+    }
+    if code_verifier:
+        form_data["code_verifier"] = code_verifier
     async with httpx.AsyncClient(timeout=15.0) as client:
-        token_resp = await client.post(
-            GOOGLE_TOKEN_URL,
-            data={
-                "code": code,
-                "client_id": settings.google_oauth_client_id.strip(),
-                "client_secret": settings.google_oauth_client_secret.strip(),
-                "redirect_uri": redirect_uri,
-                "grant_type": "authorization_code",
-            },
-        )
+        token_resp = await client.post(GOOGLE_TOKEN_URL, data=form_data)
         token_resp.raise_for_status()
         access_token = str(token_resp.json().get("access_token", ""))
         user_resp = await client.get(
@@ -180,18 +228,22 @@ async def exchange_code_for_credentials(
     code: str,
     redirect_uri: str,
     settings: AppSettings,
+    code_verifier: str = "",
 ) -> tuple[dict[str, Any], str]:
     """Exchange an OAuth authorization code for authorized-user JSON and email."""
+    form_data = {
+        "code": code,
+        "client_id": settings.google_oauth_client_id.strip(),
+        "client_secret": settings.google_oauth_client_secret.strip(),
+        "redirect_uri": redirect_uri,
+        "grant_type": "authorization_code",
+    }
+    if code_verifier:
+        form_data["code_verifier"] = code_verifier
     async with httpx.AsyncClient(timeout=15.0) as client:
         token_resp = await client.post(
             GOOGLE_TOKEN_URL,
-            data={
-                "code": code,
-                "client_id": settings.google_oauth_client_id.strip(),
-                "client_secret": settings.google_oauth_client_secret.strip(),
-                "redirect_uri": redirect_uri,
-                "grant_type": "authorization_code",
-            },
+            data=form_data,
         )
         token_resp.raise_for_status()
         tokens = token_resp.json()
@@ -204,15 +256,15 @@ async def exchange_code_for_credentials(
                 user_resp = await client.get(GOOGLE_USERINFO_URL, headers=headers)
                 if user_resp.status_code == 200:
                     email = str(user_resp.json().get("email", "")).strip()
-            except Exception:
-                pass
+            except (httpx.HTTPError, ValueError):
+                _LOGGER.debug("Skipping Google userinfo email lookup", exc_info=True)
             if not email:
                 try:
                     cal_resp = await client.get(GOOGLE_PRIMARY_CAL_URL, headers=headers)
                     if cal_resp.status_code == 200:
                         email = str(cal_resp.json().get("id", "")).strip()
-                except Exception:
-                    pass
+                except (httpx.HTTPError, ValueError):
+                    _LOGGER.debug("Skipping Google primary calendar email lookup", exc_info=True)
 
     scopes_raw = str(tokens.get("scope", GOOGLE_CALENDAR_SCOPES)).split()
     creds_payload: dict[str, Any] = {
@@ -252,5 +304,5 @@ def read_connected_google_email(creds_file: str) -> str:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         return str(data.get("connected_email") or data.get("client_email") or "").strip()
-    except Exception:
+    except (OSError, json.JSONDecodeError, ValueError, TypeError):
         return ""

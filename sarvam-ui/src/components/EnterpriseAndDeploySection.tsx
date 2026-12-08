@@ -140,24 +140,47 @@ export function EnterpriseSection({ onOpenModal }: EnterpriseProps) {
 
 const DEPLOY_FEATURES = [
   {
-    id: 'sarvam-cloud',
+    id: 'ireceptionist-cloud',
     title: '24/7 Cloud Reception',
     description: 'Always-on voice answering with instant scaling for peak weekends',
-    image: '/cdn-assets/products/voice-agents/built-for/built-for-01.png',
+    glyph: 'cloud',
   },
   {
     id: 'private-cloud',
     title: 'Private Data Isolation',
     description: 'Each client keeps isolated schedules, caller logs, and calendar access',
-    image: '/cdn-assets/products/voice-agents/built-for/built-for-02.png',
+    glyph: 'shield',
   },
   {
     id: 'on-premises',
     title: 'Dedicated Line Setup',
     description: 'Forward your existing helpline number or launch a new one in minutes',
-    image: '/cdn-assets/products/voice-agents/built-for/built-for-03.png',
+    glyph: 'phone',
   },
 ];
+
+function DeployGlyph({ glyph }: { glyph: string }) {
+  if (glyph === 'shield') {
+    return (
+      <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+        <path d="M12 2L4 5.5V11.5C4 16.9 7.4 21.8 12 23C16.6 21.8 20 16.9 20 11.5V5.5L12 2Z" />
+        <path d="M9 12l2 2 4-4" strokeLinecap="round" strokeLinejoin="round" />
+      </svg>
+    );
+  }
+  if (glyph === 'phone') {
+    return (
+      <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+        <path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.79 19.79 0 0 1 2.12 4.18 2 2 0 0 1 4.11 2h3a2 2 0 0 1 2 1.72c.127.96.361 1.903.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.907.339 1.85.573 2.81.7A2 2 0 0 1 22 16.92z" />
+      </svg>
+    );
+  }
+  return (
+    <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8">
+      <path d="M18 10h-1.26A8 8 0 1 0 9 20h9a5 5 0 0 0 0-10z" />
+    </svg>
+  );
+}
 
 export function DeployAnywhereSection() {
   return (
@@ -177,8 +200,8 @@ export function DeployAnywhereSection() {
               key={feat.id}
               className="flex flex-row items-center gap-5 bg-white p-3 md:p-4 border border-st-secondary rounded-[26px] w-full overflow-hidden hover:border-st transition-colors"
             >
-              <div className="flex justify-center items-center w-20 h-20 shrink-0 overflow-hidden">
-                <img src={feat.image} alt={feat.title} className="max-h-20 max-w-20 w-auto h-auto object-contain" />
+              <div className="flex justify-center items-center w-16 h-16 shrink-0 rounded-2xl bg-sr-indigo-50 text-sr-indigo-700 border border-sr-indigo-100">
+                <DeployGlyph glyph={feat.glyph} />
               </div>
               <div className="flex flex-col gap-1.5 w-full">
                 <h3 className="font-matter font-medium text-tx-secondary text-[18px] leading-[1.3]">

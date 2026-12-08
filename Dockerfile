@@ -30,7 +30,11 @@ COPY configs ./configs
 COPY migrations ./migrations
 COPY --from=frontend-builder /frontend/dist ./sarvam-ui/dist
 
-RUN mkdir -p /app/data /app/secrets/google_oauth
+RUN groupadd --system appgroup && useradd --system --gid appgroup --create-home appuser \
+    && mkdir -p /app/data /app/secrets/google_oauth \
+    && chown -R appuser:appgroup /app
+
+USER appuser
 
 EXPOSE 8000
 

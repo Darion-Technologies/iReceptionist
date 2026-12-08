@@ -74,9 +74,9 @@ def test_usage_metering_overage_and_failover_cap(tmp_path: Path) -> None:
     assert bk.status_code == 201
 
     u1 = client.get(f"/api/v1/clients/{cid}/usage").json()
-    assert u1["usage"]["whatsapp_sent"] == 1
-    assert u1["usage"]["sms_sent"] == 1
-    assert u1["usage"]["notifications_used"] == 2
+    assert u1["usage"]["whatsapp_sent"] == 2
+    assert u1["usage"]["sms_sent"] == 2
+    assert u1["usage"]["notifications_used"] == 4
 
     # Record 85 minutes (85%) -> warning_80; duplicate idempotency key does NOT double count
     c1 = client.post(

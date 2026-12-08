@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+
+jobs:
+  backend:
+    name: Backend Lint, Unit & PostgreSQL Integration
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: ireceptionist
+          POSTGRES_PASSWORD: ci_test_password
+          POSTGRES_DB: ireceptionist_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U ireceptionist -d ireceptionist_ci"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    env:
+      DATABASE_URL: postgresql://ireceptionist:ci_test_password@127.0.0.1:5432/ireceptionist_ci
+      PGPASSWORD: ci_test_password
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python & install locked dependencies
+        run: uv sync --frozen --extra dev
+
+      - name: Install PostgreSQL client tools
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client
+
+      - name: Apply SQL migrations 001-005
+        run: |
+          for f in migrations/0*.sql; do
+            echo "Applying $f"
+            psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f "$f"
+          done
+
+      - name: Run Ruff lint checks
+        run: uv run ruff check src tests
+
+      - name: Run Pytest suite (with live PostgreSQL RLS & pooled storage)
+        run: uv run pytest -v
+
+      - name: Verify pg_dump and pg_restore integrity
+        run: uv run python scripts/backup_restore_verify.py
+
+  frontend:
+    name: Frontend Typecheck & Vite Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: sarvam-ui
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: sarvam-ui/package-lock.json
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: npm run build
+
+  container:
+    name: Docker API Image Build
+    runs-on: ubuntu-latest
+    needs: [backend, frontend]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build API image
+        run: docker compose build api

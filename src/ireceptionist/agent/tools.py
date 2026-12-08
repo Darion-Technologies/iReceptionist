@@ -16,9 +16,16 @@ from zoneinfo import ZoneInfo
 from livekit.agents import RunContext, function_tool
 
 from ireceptionist.api.auth_routes import create_visit_manage_token
+from ireceptionist.api.billing_routes import meter_booking_notifications
 from ireceptionist.config.loader import format_inr_lakhs
 from ireceptionist.config.schema import ClientConfig
-from ireceptionist.integrations import CalendarService, CallStorage, MessagingDispatcher
+from ireceptionist.integrations import (
+    BookingConflictError,
+    CalendarService,
+    CallStorage,
+    MessagingDispatcher,
+    SimulatedCalendarError,
+)
 from ireceptionist.integrations.billing_storage import BillingStorage
 from ireceptionist.integrations.storage import QualificationStatus, is_placeholder_value
 from ireceptionist.settings import AppSettings
@@ -68,16 +75,34 @@ def evaluate_qualification(
     budget_max_inr: int | None,
     preferred_locations: list[str],
     acquisition_timeline: str,
+    budget_min_inr: int | None = None,
 ) -> tuple[QualificationStatus, str]:
     """Deterministically score a lead against the client's qualification bounds."""
     reasons: list[str] = []
     min_budget = config.qualification.min_budget_inr
+    effective_budget = budget_max_inr if budget_max_inr is not None else budget_min_inr
 
-    if budget_max_inr is not None and budget_max_inr < min_budget:
+    if (
+        effective_budget is None
+        and not [loc for loc in preferred_locations if loc.strip()]
+        and not acquisition_timeline.strip()
+    ):
+        return (
+            "nurture",
+            "Qualification incomplete: budget, preferred location, and timeline not yet captured.",
+        )
+
+    if effective_budget is not None and effective_budget < min_budget:
         reasons.append(
-            f"Budget {format_inr_lakhs(budget_max_inr)} is below threshold {format_inr_lakhs(min_budget)}."
+            f"Budget {format_inr_lakhs(effective_budget)} is below threshold {format_inr_lakhs(min_budget)}."
         )
         return "unqualified", " ".join(reasons)
+
+    if min_budget > 0 and effective_budget is None:
+        return (
+            "nurture",
+            f"Budget not yet confirmed against minimum threshold {format_inr_lakhs(min_budget)}.",
+        )
 
     targets_lower = {loc.lower() for loc in config.qualification.target_localities}
     matched_locations = [
@@ -170,6 +195,7 @@ class ReceptionistToolset:
             status, eval_reason = evaluate_qualification(
                 config=config,
                 budget_max_inr=budget_max_inr,
+                budget_min_inr=budget_min_inr,
                 preferred_locations=locations,
                 acquisition_timeline=acquisition_timeline,
             )
@@ -268,16 +294,6 @@ class ReceptionistToolset:
                 start_dt = start_dt.replace(tzinfo=tz)
             end_dt = start_dt + timedelta(minutes=config.integrations.visit_duration_minutes)
 
-            for existing_b in storage.list_bookings(client_id=config.client_id):
-                if existing_b.confirmation_status == "cancelled":
-                    continue
-                b_start = existing_b.scheduled_start.astimezone(tz)
-                b_end = existing_b.scheduled_end.astimezone(tz)
-                if b_start < end_dt and b_end > start_dt:
-                    return json.dumps(
-                        {"error": "Requested slot is already booked for this agency."}
-                    )
-
             raw_name = "" if is_placeholder_value(prospect_name) else prospect_name.strip()
             raw_phone = "" if is_placeholder_value(prospect_phone) else prospect_phone.strip()
             final_name = raw_name or state.caller_name or "Prospective Buyer"
@@ -291,6 +307,14 @@ class ReceptionistToolset:
                 and not is_placeholder_value(final_name)
                 and final_phone
             ):
+                auto_status: QualificationStatus = (
+                    "qualified" if config.qualification.min_budget_inr == 0 else "nurture"
+                )
+                auto_note = (
+                    f"Booked site visit for {project_name}."
+                    if auto_status == "qualified"
+                    else f"Booked site visit for {project_name}; budget qualification pending."
+                )
                 saved_lead = storage.save_lead(
                     client_id=config.client_id,
                     caller_name=final_name,
@@ -300,12 +324,33 @@ class ReceptionistToolset:
                     preferred_locations=[],
                     asset_category="",
                     acquisition_timeline="",
-                    qualification_status="qualified",
-                    qualification_notes=f"Booked site visit for {project_name}.",
+                    qualification_status=auto_status,
+                    qualification_notes=auto_note,
                     call_session_id=state.call_session_id,
                 )
                 state.last_lead_id = saved_lead.id
 
+            booking_id = str(uuid4())
+            try:
+                booking = storage.reserve_booking(
+                    client_id=config.client_id,
+                    project_name=project_name,
+                    scheduled_start=start_dt,
+                    scheduled_end=end_dt,
+                    calendar_event_id="",
+                    lead_id=state.last_lead_id,
+                    call_session_id=state.call_session_id,
+                    confirmation_status="synchronization_pending",
+                    booking_id=booking_id,
+                )
+            except BookingConflictError as exc:
+                return json.dumps({"error": str(exc)})
+
+            is_prod = app_env.lower() == "production"
+            cal_event_id = ""
+            cal_html_link = ""
+            final_status = "confirmed"
+            cal_start = start_dt
             try:
                 async with _tool_filler(ctx, _BOOKING_FILLERS):
                     cal_result = await asyncio.to_thread(
@@ -317,19 +362,33 @@ class ReceptionistToolset:
                         duration_minutes=config.integrations.visit_duration_minutes,
                         calendar_id=config.integrations.google_calendar_id,
                         notes=notes,
+                        allow_dry_run=not is_prod,
                     )
+                cal_event_id = cal_result.event_id
+                cal_html_link = cal_result.html_link
+                cal_start = cal_result.start
+            except SimulatedCalendarError:
+                final_status = "reconciliation_required"
             except ValueError as exc:
+                storage.update_booking_status(booking.id, "cancelled")
                 return json.dumps({"error": str(exc)})
+            except Exception:  # noqa: BLE001 - calendar SDK failure enters reconciliation state
+                final_status = "reconciliation_required"
 
-            visit_time_display = cal_result.start.strftime(
+            storage.update_booking_details(
+                booking.id,
+                calendar_event_id=cal_event_id,
+                confirmation_status=final_status,
+            )
+
+            visit_time_display = cal_start.strftime(
                 "%d %b %Y, %I:%M %p"
             ).replace(" 0", " ")
-            booking_id = str(uuid4())
             manage_url = ""
             if settings is not None and settings.public_base_url.strip():
-                manage_token = create_visit_manage_token(booking_id, settings)
+                manage_token = create_visit_manage_token(booking.id, settings)
                 base_url = settings.public_base_url.strip().rstrip("/")
-                manage_url = f"{base_url}/visit/{booking_id}?token={manage_token}"
+                manage_url = f"{base_url}/visit/{booking.id}?token={manage_token}"
             report = await messaging.send_visit_confirmations(
                 agency_name=config.agency.name,
                 project_name=project_name,
@@ -338,48 +397,35 @@ class ReceptionistToolset:
                 prospect_phone=final_phone,
                 agent_name=config.agency.failover_agent_name,
                 agent_phone=config.agency.failover_agent_phone,
-                calendar_link=cal_result.html_link,
+                calendar_link=cal_html_link,
                 manage_url=manage_url,
                 webhook_url=config.integrations.notification_webhook_url,
                 whatsapp_enabled=config.integrations.whatsapp_enabled,
                 sms_enabled=config.integrations.sms_enabled,
             )
 
-            booking = storage.save_booking(
-                client_id=config.client_id,
-                project_name=project_name,
-                scheduled_start=cal_result.start,
-                scheduled_end=cal_result.end,
-                calendar_event_id=cal_result.event_id,
-                lead_id=state.last_lead_id,
-                call_session_id=state.call_session_id,
+            booking = storage.update_booking_details(
+                booking.id,
                 whatsapp_dispatched=report.whatsapp_sent,
                 sms_dispatched=report.sms_sent,
-                booking_id=booking_id,
-            )
+            ) or booking
             provider = getattr(messaging, "_provider", "dry_run")
-            if billing is not None and not (provider == "dry_run" and app_env.lower() == "production"):
-                if report.whatsapp_sent:
-                    billing.record_usage_event(
-                        client_id=config.client_id,
-                        metric_type="whatsapp_msg",
-                        quantity=1.0,
-                        idempotency_key=f"notif:{booking.id}:whatsapp",
-                        metadata={"booking_id": booking.id, "source": "voice_agent"},
-                    )
-                if report.sms_sent:
-                    billing.record_usage_event(
-                        client_id=config.client_id,
-                        metric_type="sms_msg",
-                        quantity=1.0,
-                        idempotency_key=f"notif:{booking.id}:sms",
-                        metadata={"booking_id": booking.id, "source": "voice_agent"},
-                    )
+            if billing is not None:
+                meter_booking_notifications(
+                    billing,
+                    client_id=config.client_id,
+                    booking_id=booking.id,
+                    whatsapp_count=report.whatsapp_count,
+                    sms_count=report.sms_count,
+                    provider=provider,
+                    app_env=app_env,
+                )
 
             return json.dumps(
                 {
                     "booking_id": booking.id,
-                    "calendar_event_id": cal_result.event_id,
+                    "confirmation_status": final_status,
+                    "calendar_event_id": cal_event_id,
                     "project_name": project_name,
                     "visit_time": visit_time_display,
                     "whatsapp_dispatched": report.whatsapp_sent,

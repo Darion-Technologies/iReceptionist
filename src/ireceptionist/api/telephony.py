@@ -20,7 +20,7 @@ def verify_plivo_signature(
         return False
     digest = hmac.new(
         auth_token.encode("utf-8"),
-        f"{request_url}{nonce}".encode("utf-8"),
+        f"{request_url}{nonce}".encode(),
         hashlib.sha256,
     ).digest()
     expected = base64.b64encode(digest).decode("ascii")

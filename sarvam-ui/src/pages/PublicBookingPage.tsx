@@ -4,31 +4,11 @@ import { PortalShell } from '../components/PortalShell';
 import { GlowButton } from '../components/SarvamPrimitives';
 import {
   apiFetch,
-  CalendarSlotItem,
   ClientConfig,
   ClientSlotsResponse,
   EnrichedBooking,
   FALLBACK_CLIENT_CONFIG,
 } from '../lib/api';
-
-function fallbackSlots(startHour: number, endHour: number, stepMinutes: number): CalendarSlotItem[] {
-  const slots: CalendarSlotItem[] = [];
-  let mins = startHour * 60;
-  while (mins < endHour * 60) {
-    const h = String(Math.floor(mins / 60)).padStart(2, '0');
-    const m = String(mins % 60).padStart(2, '0');
-    slots.push({
-      start_iso: '',
-      end_iso: '',
-      time_hhmm: `${h}:${m}`,
-      label: `${h}:${m}`,
-      available: true,
-      reason: 'available',
-    });
-    mins += stepMinutes;
-  }
-  return slots;
-}
 
 export function PublicBookingPage() {
   const { clientId = 'darion_demo_realty' } = useParams();
@@ -38,7 +18,8 @@ export function PublicBookingPage() {
   const [selectedProject, setSelectedProject] = useState('');
   const [dateStr, setDateStr] = useState(() => new Date(Date.now() + 86400000).toISOString().slice(0, 10));
   const [slotsData, setSlotsData] = useState<ClientSlotsResponse | null>(null);
-  const [selectedSlot, setSelectedSlot] = useState('11:00');
+  const [slotsError, setSlotsError] = useState<string | null>(null);
+  const [selectedSlot, setSelectedSlot] = useState('');
   const [prospectName, setProspectName] = useState('');
   const [prospectPhone, setProspectPhone] = useState('+91');
   const [notes, setNotes] = useState('');
@@ -61,15 +42,20 @@ export function PublicBookingPage() {
   }, [clientId]);
 
   const loadSlots = async (targetDate: string) => {
+    setSlotsError(null);
     try {
       const res = await apiFetch<ClientSlotsResponse>(
         `/api/v1/clients/${encodeURIComponent(clientId)}/slots?date=${encodeURIComponent(targetDate)}`
       );
       setSlotsData(res);
       const firstOpen = res.slots.find((s) => s.available);
-      if (firstOpen) setSelectedSlot(firstOpen.time_hhmm);
-    } catch {
+      setSelectedSlot(firstOpen ? firstOpen.time_hhmm : '');
+    } catch (err) {
       setSlotsData(null);
+      setSelectedSlot('');
+      setSlotsError(
+        err instanceof Error ? err.message : 'Unable to fetch live slot availability.'
+      );
     }
   };
 
@@ -77,13 +63,7 @@ export function PublicBookingPage() {
     loadSlots(dateStr);
   }, [clientId, dateStr]);
 
-  const displayedSlots =
-    slotsData?.slots ??
-    fallbackSlots(
-      config.integrations.slot_window_start_hour,
-      config.integrations.slot_window_end_hour,
-      config.integrations.visit_duration_minutes
-    );
+  const displayedSlots = slotsData?.slots ?? [];
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -245,26 +225,36 @@ export function PublicBookingPage() {
 
             <div>
               <label className="block text-xs text-tx-secondary mb-1">Available Times</label>
-              <div className="grid grid-cols-3 gap-2 max-h-44 overflow-y-auto pr-1">
-                {displayedSlots.map((slot) => (
-                  <button
-                    key={slot.time_hhmm}
-                    type="button"
-                    disabled={!slot.available}
-                    title={!slot.available ? `Unavailable (${slot.reason})` : 'Select slot'}
-                    onClick={() => setSelectedSlot(slot.time_hhmm)}
-                    className={`py-2 rounded-lg border text-xs font-medium transition-colors ${
-                      !slot.available
-                        ? 'bg-[#f4f5f8] border-[#e4e6ef] text-tx-tertiary line-through cursor-not-allowed'
-                        : selectedSlot === slot.time_hhmm
-                        ? 'bg-sr-indigo-600 text-white border-sr-indigo-600 cursor-pointer'
-                        : 'bg-white border-[#dcdfe9] text-tx hover:bg-[#fafbfe] cursor-pointer'
-                    }`}
-                  >
-                    {slot.time_hhmm}
-                  </button>
-                ))}
-              </div>
+              {slotsError ? (
+                <div className="rounded-lg bg-amber-50 border border-amber-200 p-2.5 text-xs text-amber-900">
+                  {slotsError}
+                </div>
+              ) : displayedSlots.length === 0 ? (
+                <div className="rounded-lg bg-[#f4f5f8] border border-[#e4e6ef] p-2.5 text-xs text-tx-secondary">
+                  Loading live slot availability...
+                </div>
+              ) : (
+                <div className="grid grid-cols-3 gap-2 max-h-44 overflow-y-auto pr-1">
+                  {displayedSlots.map((slot) => (
+                    <button
+                      key={slot.time_hhmm}
+                      type="button"
+                      disabled={!slot.available}
+                      title={!slot.available ? `Unavailable (${slot.reason})` : 'Select slot'}
+                      onClick={() => setSelectedSlot(slot.time_hhmm)}
+                      className={`py-2 rounded-lg border text-xs font-medium transition-colors ${
+                        !slot.available
+                          ? 'bg-[#f4f5f8] border-[#e4e6ef] text-tx-tertiary line-through cursor-not-allowed'
+                          : selectedSlot === slot.time_hhmm
+                          ? 'bg-sr-indigo-600 text-white border-sr-indigo-600 cursor-pointer'
+                          : 'bg-white border-[#dcdfe9] text-tx hover:bg-[#fafbfe] cursor-pointer'
+                      }`}
+                    >
+                      {slot.time_hhmm}
+                    </button>
+                  ))}
+                </div>
+              )}
             </div>
 
             <div>
@@ -304,9 +294,10 @@ export function PublicBookingPage() {
 
             <button
               type="submit"
-              className="w-full h-10 rounded-lg bg-sr-indigo-600 hover:bg-sr-indigo-500 text-white text-xs font-medium cursor-pointer transition-colors"
+              disabled={!selectedSlot || Boolean(slotsError)}
+              className="w-full h-10 rounded-lg bg-sr-indigo-600 hover:bg-sr-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-medium cursor-pointer transition-colors"
             >
-              Confirm {selectedSlot} IST Visit
+              {selectedSlot ? `Confirm ${selectedSlot} IST Visit` : 'Select an available slot'}
             </button>
           </form>
         </div>

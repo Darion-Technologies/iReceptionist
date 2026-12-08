@@ -266,12 +266,15 @@ export function Header({ onOpenModal }: HeaderProps) {
                           onClick={() => setActiveMenu(null)}
                           className="group block w-full max-w-[320px] rounded-2xl border border-st-secondary bg-white p-2.5 hover:border-st transition-all hover:shadow-[0_8px_24px_rgba(0,0,0,0.06)]"
                         >
-                          <div className="relative aspect-[16/10] w-full overflow-hidden rounded-xl bg-sf-secondary">
-                            <img
-                              src={card.image}
-                              alt={card.title}
-                              className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-[1.03]"
-                            />
+                          <div className="relative aspect-[16/10] w-full overflow-hidden rounded-xl bg-gradient-to-br from-sr-indigo-50 via-white to-[#eef2ff] border border-[#e8ecf7] p-4 flex flex-col justify-between">
+                            <span className="font-matter-semi-mono text-[10px] uppercase tracking-wider text-sr-indigo-700">
+                              iReceptionist
+                            </span>
+                            {card.description && (
+                              <p className="font-matter text-xs text-tx-secondary line-clamp-3 leading-relaxed">
+                                {card.description}
+                              </p>
+                            )}
                           </div>
                           <div className="flex items-center justify-between pt-3 px-1 pb-1">
                             <span className="font-matter font-normal text-[14px] text-tx-secondary group-hover:text-tx transition-colors">

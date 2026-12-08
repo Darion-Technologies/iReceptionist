@@ -1,11 +1,11 @@
 from __future__ import annotations
 
 import base64
-from datetime import UTC, datetime, timedelta
 import hashlib
 import hmac
-from pathlib import Path
 import shutil
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -141,7 +141,8 @@ def test_visit_manage_token_phone_last4_and_password_reset(tmp_path: Path) -> No
     assert bk_res.status_code == 201
     bk_id = bk_res.json()["id"]
     manage_token = bk_res.json()["manage_token"]
-    assert len(manage_token) == 32
+    assert manage_token.startswith("v2.")
+    assert client.get(f"/api/v1/bookings/{bk_id}?token={manage_token}tamper").status_code == 401
 
     # Unauthenticated without token or phone_last4 blocked
     assert client.get(f"/api/v1/bookings/{bk_id}").status_code == 401

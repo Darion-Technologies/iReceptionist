@@ -147,7 +147,9 @@ def test_razorpay_checkout_webhook_and_gst_invoice(tmp_path: Path) -> None:
 
 def test_annual_billing_cycle_and_production_sandbox_block(tmp_path: Path) -> None:
     import asyncio
+
     import pytest
+
     from ireceptionist.api.billing_routes import meter_booking_notifications
     from ireceptionist.integrations.billing_storage import BillingStorage
     from ireceptionist.integrations.razorpay_client import create_razorpay_subscription

@@ -9,16 +9,17 @@ import os
 import re
 from contextlib import asynccontextmanager
 from dataclasses import asdict
-from datetime import date as date_type, datetime, time, timedelta
-from functools import lru_cache
+from datetime import date as date_type
+from datetime import datetime, time, timedelta
 from pathlib import Path
 from typing import Annotated, Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from fastapi import Depends, FastAPI, Form, HTTPException, Query, Request, Response
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from livekit import api as livekit_api
 from pydantic import BaseModel, Field
@@ -30,6 +31,8 @@ from ireceptionist.api.auth_routes import (
     require_client_access,
     require_superadmin,
     require_visit_manage_access,
+)
+from ireceptionist.api.auth_routes import (
     router as auth_router,
 )
 from ireceptionist.api.billing_routes import (
@@ -37,9 +40,22 @@ from ireceptionist.api.billing_routes import (
     execute_billing_sweep,
     get_billing_storage,
     meter_booking_notifications,
+)
+from ireceptionist.api.billing_routes import (
     router as billing_router,
 )
+from ireceptionist.api.deps import StorageDep
+from ireceptionist.api.deps import get_storage as get_storage  # noqa: PLC0414
+from ireceptionist.api.operations_routes import (
+    execute_due_workflows,
+    get_operations_storage,
+    scan_tenant_opportunities,
+)
+from ireceptionist.api.operations_routes import (
+    router as operations_router,
+)
 from ireceptionist.api.rate_limit import SlidingWindowRateLimiter, get_client_ip
+from ireceptionist.api.support_routes import get_support_storage
 from ireceptionist.api.support_routes import router as support_router
 from ireceptionist.api.telephony import (
     build_exotel_sip_payload,
@@ -50,23 +66,38 @@ from ireceptionist.api.telephony import (
 from ireceptionist.config import (
     ClientConfig,
     ClientConfigNotFoundError,
+    DuplicateDIDError,
+    UnknownDIDError,
     list_client_configs,
     load_client_config,
     resolve_client_by_did,
     save_client_config,
+    sync_yaml_tenants_to_db,
+    validate_unique_did,
 )
-from ireceptionist.integrations import CalendarService, CallStorage, MessagingDispatcher
+from ireceptionist.integrations import (
+    BookingConflictError,
+    CalendarService,
+    CallStorage,
+    MessagingDispatcher,
+    SimulatedCalendarError,
+)
 from ireceptionist.integrations.google_oauth import (
     build_google_auth_url,
     create_signed_state,
     exchange_code_for_credentials,
+    generate_pkce_pair,
     is_google_oauth_configured,
     read_connected_google_email,
     save_client_oauth_credentials,
-    verify_signed_state,
+    verify_signed_state_with_pkce,
 )
+from ireceptionist.integrations.pg_pool import check_pg_health, close_all_pg_pools
+from ireceptionist.integrations.razorpay_client import is_razorpay_configured
 from ireceptionist.integrations.storage import QualificationStatus
+from ireceptionist.observability import configure_logging, correlation_id_ctx
 from ireceptionist.settings import AppSettings, get_settings
+
 
 def _resolve_frontend_dist_dir() -> Path:
     env_override = os.environ.get("IRECEPTIONIST_FRONTEND_DIR", "").strip()
@@ -86,27 +117,15 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 FRONTEND_DIST_DIR = _resolve_frontend_dist_dir()
 
 
-@lru_cache(maxsize=4)
-def _cached_storage(database_url: str, sqlite_path: str) -> CallStorage:
-    return CallStorage(database_url=database_url, sqlite_path=sqlite_path)
-
-
-def get_storage(settings: Annotated[AppSettings, Depends(get_settings)]) -> CallStorage:
-    sqlite_path = "" if settings.app_env == "test" else str(settings.sqlite_db_path)
-    return _cached_storage(settings.database_url, sqlite_path)
-
-
-get_storage.cache_clear = _cached_storage.cache_clear  # type: ignore[attr-defined]
-
-
 SettingsDep = Annotated[AppSettings, Depends(get_settings)]
-StorageDep = Annotated[CallStorage, Depends(get_storage)]
 
 
 def get_active_client_config(settings: SettingsDep) -> ClientConfig:
     try:
         return load_client_config(
-            settings.active_client_id, settings.client_configs_dir
+            settings.active_client_id,
+            settings.client_configs_dir,
+            database_url=settings.database_url,
         )
     except ClientConfigNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
@@ -204,7 +223,7 @@ def _enrich_bookings(storage: CallStorage, client_id: str | None = None) -> list
         item["notes"] = lead.qualification_notes if lead else ""
         item["calendar_link"] = (
             f"https://calendar.google.com/calendar/event?eid={booking.calendar_event_id}"
-            if booking.calendar_event_id
+            if booking.calendar_event_id and not booking.calendar_event_id.startswith("dryrun-")
             else ""
         )
         enriched.append(item)
@@ -257,10 +276,14 @@ def _validate_production_settings(settings: AppSettings) -> None:
     missing: list[str] = []
     if settings.auth_mode.lower() != "enforced":
         missing.append("AUTH_MODE=enforced")
-    if not settings.auth_session_secret.strip():
-        missing.append("AUTH_SESSION_SECRET")
-    if not settings.database_url.strip():
-        missing.append("DATABASE_URL")
+    secret = settings.auth_session_secret.strip()
+    if not secret or len(secret) < 24:
+        missing.append("AUTH_SESSION_SECRET (>= 24 chars)")
+    db_url = settings.database_url.strip().lower()
+    if not db_url or not db_url.startswith(("postgresql://", "postgres://")):
+        missing.append("DATABASE_URL (PostgreSQL)")
+    if is_razorpay_configured(settings) and not settings.razorpay_webhook_secret.strip():
+        missing.append("RAZORPAY_WEBHOOK_SECRET")
     if missing:
         raise RuntimeError(
             "Production startup blocked; missing required configuration: "
@@ -275,7 +298,14 @@ def create_app() -> FastAPI:
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         settings = get_settings()
+        if settings.app_env != "test":
+            configure_logging(settings.log_level)
         _validate_production_settings(settings)
+        if settings.database_url:
+            try:
+                sync_yaml_tenants_to_db(settings.client_configs_dir, settings.database_url)
+            except Exception:
+                _APP_LOGGER.warning("Skipping initial YAML-to-DB tenant sync", exc_info=True)
         interval = settings.billing_sweep_interval_seconds
         task: asyncio.Task[None] | None = None
         if settings.app_env != "test" and interval > 0:
@@ -286,8 +316,27 @@ def create_app() -> FastAPI:
                         live_settings = get_settings()
                         billing = get_billing_storage(live_settings)
                         await execute_billing_sweep(live_settings, billing)
+                        ops = get_operations_storage(live_settings)
+                        calls_store = get_storage(live_settings)
+                        support_store = get_support_storage(live_settings)
+                        clients = list_client_configs(
+                            live_settings.client_configs_dir,
+                            database_url=live_settings.database_url,
+                        )
+                        for cfg in clients:
+                            scan_tenant_opportunities(
+                                config=cfg,
+                                call_storage=calls_store,
+                                support_storage=support_store,
+                                ops_storage=ops,
+                            )
+                        await execute_due_workflows(
+                            ops_storage=ops,
+                            settings=live_settings,
+                            config_by_client={c.client_id: c for c in clients},
+                        )
                     except Exception:
-                        _APP_LOGGER.exception("Periodic billing sweep failed")
+                        _APP_LOGGER.exception("Periodic sweep failed")
 
             task = asyncio.create_task(_sweep_loop())
         try:
@@ -299,17 +348,94 @@ def create_app() -> FastAPI:
                     await task
                 except asyncio.CancelledError:
                     pass
+            close_all_pg_pools()
 
     app = FastAPI(
-        title="Darion Group iReceptionist API",
+        title="Darion Technologies iReceptionist API",
         version="0.1.0",
         description="Telephony webhook bridge, Superadmin Control Plane, and Client Schedule Portal.",
         lifespan=lifespan,
     )
+    startup_settings = get_settings()
+    allowed_origins = [
+        o.strip()
+        for o in startup_settings.cors_allow_origins.split(",")
+        if o.strip()
+    ]
+    if allowed_origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=allowed_origins,
+            allow_credentials=True,
+            allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+            allow_headers=["Authorization", "Content-Type"],
+        )
+
+    def _origin_of(url_value: str) -> str:
+        parsed = urlparse(url_value.strip())
+        if not parsed.scheme or not parsed.netloc:
+            return ""
+        return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}"
+
+    @app.middleware("http")
+    async def _security_and_request_context(request: Request, call_next: Any) -> Response:
+        req_id = (request.headers.get("X-Request-ID") or "").strip()[:64] or uuid4().hex
+        token = correlation_id_ctx.set(req_id)
+        try:
+            settings_provider = app.dependency_overrides.get(get_settings, get_settings)
+            live_settings = settings_provider()
+            if (
+                request.method in {"POST", "PUT", "PATCH", "DELETE"}
+                and live_settings.auth_cookie_name in request.cookies
+            ):
+                source_header = request.headers.get("Origin") or request.headers.get("Referer") or ""
+                source_origin = _origin_of(source_header) if source_header else ""
+                if source_origin:
+                    trusted_origins = {
+                        _origin_of(o) for o in live_settings.cors_allow_origins.split(",") if o.strip()
+                    }
+                    if live_settings.public_base_url.strip():
+                        trusted_origins.add(_origin_of(live_settings.public_base_url))
+                    host_hdr = (
+                        request.headers.get("x-forwarded-host")
+                        if live_settings.trust_proxy_headers
+                        else None
+                    ) or request.headers.get("host") or request.url.netloc
+                    proto_hdr = (
+                        request.headers.get("x-forwarded-proto")
+                        if live_settings.trust_proxy_headers
+                        else None
+                    ) or request.url.scheme
+                    if host_hdr:
+                        trusted_origins.add(f"{proto_hdr.lower()}://{host_hdr.lower()}")
+                        trusted_origins.add(f"http://{host_hdr.lower()}")
+                        trusted_origins.add(f"https://{host_hdr.lower()}")
+                    trusted_origins.discard("")
+                    if source_origin not in trusted_origins:
+                        response = JSONResponse(
+                            status_code=403,
+                            content={"detail": "CSRF origin validation failed."},
+                        )
+                        response.headers["X-Request-ID"] = req_id
+                        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+                        response.headers.setdefault("X-Frame-Options", "DENY")
+                        return response
+
+            response: Response = await call_next(request)
+            response.headers["X-Request-ID"] = req_id
+            response.headers.setdefault("X-Content-Type-Options", "nosniff")
+            response.headers.setdefault("X-Frame-Options", "DENY")
+            response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+            response.headers.setdefault("Permissions-Policy", "camera=(), geolocation=()")
+            return response
+        finally:
+            correlation_id_ctx.reset(token)
+
     app.state.signup_rate_limiter = SlidingWindowRateLimiter()
     app.include_router(auth_router)
     app.include_router(billing_router)
     app.include_router(support_router)
+    app.include_router(operations_router)
 
     if FRONTEND_DIST_DIR.is_dir():
         for mount_name in ("assets", "cdn-assets", "fonts"):
@@ -355,10 +481,31 @@ def create_app() -> FastAPI:
     @app.get("/client/{client_id}", response_class=HTMLResponse)
     def client_ui(client_id: str, settings: SettingsDep) -> HTMLResponse:
         try:
-            load_client_config(client_id, settings.client_configs_dir)
+            load_client_config(
+                client_id, settings.client_configs_dir, database_url=settings.database_url
+            )
         except ClientConfigNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return HTMLResponse(_read_spa_html("Site Visit Schedule", fallback_file="client.html"))
+
+    @app.get("/livez")
+    def livez() -> dict[str, str]:
+        return {"status": "alive"}
+
+    @app.get("/readyz", response_model=None)
+    def readyz(settings: SettingsDep) -> dict[str, Any] | Response:
+        db_status = "sqlite_or_memory"
+        if settings.database_url:
+            if not check_pg_health(settings.database_url):
+                return JSONResponse(
+                    status_code=503,
+                    content={"status": "not_ready", "database": "unreachable"},
+                )
+            db_status = "ok"
+        tenants_count = len(
+            list_client_configs(settings.client_configs_dir, database_url=settings.database_url)
+        )
+        return {"status": "ready", "database": db_status, "tenants": tenants_count}
 
     @app.get("/health", response_model=HealthResponse)
     def health(
@@ -379,7 +526,9 @@ def create_app() -> FastAPI:
         settings: SettingsDep,
         storage: StorageDep,
     ) -> dict[str, Any]:
-        clients = list_client_configs(settings.client_configs_dir)
+        clients = list_client_configs(
+            settings.client_configs_dir, database_url=settings.database_url
+        )
         calls = storage.list_call_sessions()
         leads = storage.list_leads()
         bookings = storage.list_bookings()
@@ -432,7 +581,9 @@ def create_app() -> FastAPI:
         settings: SettingsDep,
     ) -> dict[str, str]:
         try:
-            load_client_config(payload.client_id, settings.client_configs_dir)
+            load_client_config(
+                payload.client_id, settings.client_configs_dir, database_url=settings.database_url
+            )
         except ClientConfigNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         _persist_active_client_env(payload.client_id)
@@ -441,7 +592,10 @@ def create_app() -> FastAPI:
     @app.get("/api/v1/clients", dependencies=[Depends(require_superadmin)])
     def list_clients(settings: SettingsDep) -> list[dict[str, Any]]:
         return [
-            c.model_dump() for c in list_client_configs(settings.client_configs_dir)
+            c.model_dump()
+            for c in list_client_configs(
+                settings.client_configs_dir, database_url=settings.database_url
+            )
         ]
 
     @app.post("/api/v1/clients", status_code=201, dependencies=[Depends(require_superadmin)])
@@ -455,12 +609,24 @@ def create_app() -> FastAPI:
                 status_code=422,
                 detail="client_id must match [a-z0-9_-]{2,64}",
             )
-        existing = settings.client_configs_dir / f"{cfg.client_id}.yaml"
-        if existing.is_file():
+        try:
+            load_client_config(
+                cfg.client_id, settings.client_configs_dir, database_url=settings.database_url
+            )
             raise HTTPException(
                 status_code=409, detail=f"Client {cfg.client_id!r} already exists."
             )
-        save_client_config(cfg, settings.client_configs_dir)
+        except ClientConfigNotFoundError:
+            pass
+        try:
+            validate_unique_did(
+                cfg, settings.client_configs_dir, database_url=settings.database_url
+            )
+            save_client_config(
+                cfg, settings.client_configs_dir, database_url=settings.database_url
+            )
+        except DuplicateDIDError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         return cfg.model_dump()
 
     @app.get("/api/v1/clients/{client_id}/config", dependencies=[Depends(require_client_access)])
@@ -469,20 +635,32 @@ def create_app() -> FastAPI:
         settings: SettingsDep,
     ) -> dict[str, Any]:
         try:
-            config = load_client_config(client_id, settings.client_configs_dir)
+            config = load_client_config(
+                client_id, settings.client_configs_dir, database_url=settings.database_url
+            )
         except ClientConfigNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return config.model_dump()
 
-    @app.put("/api/v1/clients/{client_id}/config", dependencies=[Depends(require_client_access)])
+    @app.put("/api/v1/clients/{client_id}/config")
     def update_client_profile(
         client_id: str,
         payload: dict[str, Any],
         settings: SettingsDep,
+        ctx: SessionCtxDep,
     ) -> dict[str, Any]:
+        _require_client_admin(client_id, settings, ctx)
         payload["client_id"] = client_id
         cfg = ClientConfig.model_validate(payload)
-        save_client_config(cfg, settings.client_configs_dir)
+        try:
+            validate_unique_did(
+                cfg, settings.client_configs_dir, database_url=settings.database_url
+            )
+            save_client_config(
+                cfg, settings.client_configs_dir, database_url=settings.database_url
+            )
+        except DuplicateDIDError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         return cfg.model_dump()
 
     @app.get("/api/v1/clients/{client_id}/dashboard", dependencies=[Depends(require_client_access)])
@@ -492,7 +670,9 @@ def create_app() -> FastAPI:
         storage: StorageDep,
     ) -> dict[str, Any]:
         try:
-            config = load_client_config(client_id, settings.client_configs_dir)
+            config = load_client_config(
+                client_id, settings.client_configs_dir, database_url=settings.database_url
+            )
         except ClientConfigNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -503,7 +683,9 @@ def create_app() -> FastAPI:
         ]
         all_clients = [
             {"client_id": c.client_id, "name": c.agency.name, "city": c.agency.city}
-            for c in list_client_configs(settings.client_configs_dir)
+            for c in list_client_configs(
+                settings.client_configs_dir, database_url=settings.database_url
+            )
         ]
         return {
             "client": config.model_dump(),
@@ -527,6 +709,17 @@ def create_app() -> FastAPI:
             },
         }
 
+    def _effective_webhook_url(request: Request, settings: AppSettings) -> str:
+        raw_url = str(request.url).split("?")[0]
+        if settings.trust_proxy_headers:
+            proto = request.headers.get("X-Forwarded-Proto", "").split(",")[0].strip()
+            host = request.headers.get("X-Forwarded-Host", "").split(",")[0].strip()
+            if proto and host:
+                return f"{proto}://{host}{request.url.path}"
+            if proto and raw_url.startswith("http://") and proto == "https":
+                return "https://" + raw_url[len("http://") :]
+        return raw_url
+
     @app.post("/telephony/plivo/inbound")
     def plivo_inbound_webhook(
         request: Request,
@@ -538,17 +731,15 @@ def create_app() -> FastAPI:
     ) -> Response:
         plivo_sig = request.headers.get("X-Plivo-Signature-V2", "")
         plivo_nonce = request.headers.get("X-Plivo-Signature-V2-Nonce", "")
-        strict_webhooks = (
-            settings.app_env.lower() == "production"
-            or settings.auth_mode.lower() == "enforced"
-        )
+        is_prod = settings.app_env.lower() == "production"
+        strict_webhooks = is_prod or settings.auth_mode.lower() == "enforced"
         if strict_webhooks and not settings.plivo_auth_token.strip():
             raise HTTPException(
                 status_code=503,
                 detail="PLIVO_AUTH_TOKEN is not configured for webhook verification.",
             )
         if strict_webhooks or (settings.plivo_auth_token and plivo_sig):
-            req_url = str(request.url).split("?")[0]
+            req_url = _effective_webhook_url(request, settings)
             if not verify_plivo_signature(
                 request_url=req_url,
                 nonce=plivo_nonce,
@@ -564,13 +755,18 @@ def create_app() -> FastAPI:
                 detail="LIVEKIT_SIP_TRUNK_URI is not configured.",
             )
 
+        called_did = To.strip() if is_prod else (To.strip() or settings.plivo_did_number)
         try:
             config = resolve_client_by_did(
-                To or settings.plivo_did_number,
+                called_did,
                 settings.client_configs_dir,
                 settings.active_client_id,
+                allow_fallback=not is_prod,
+                database_url=settings.database_url,
             )
-        except ClientConfigNotFoundError as exc:
+        except DuplicateDIDError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (UnknownDIDError, ClientConfigNotFoundError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
         room_name = f"plivo-{CallUUID or 'inbound'}"
@@ -578,13 +774,13 @@ def create_app() -> FastAPI:
             client_id=config.client_id,
             room_name=room_name,
             caller_number=From,
-            called_did=To or settings.plivo_did_number,
+            called_did=called_did,
             telephony_provider="plivo",
             metadata={"call_uuid": CallUUID},
         )
         xml_body = build_plivo_sip_xml(
             sip_uri=sip_uri,
-            caller_id=From or settings.plivo_did_number,
+            caller_id=From or called_did,
         )
         return Response(content=xml_body, media_type="application/xml")
 
@@ -599,10 +795,8 @@ def create_app() -> FastAPI:
         token: str = Query(default=""),
     ) -> dict[str, str]:
         exo_sig = request.headers.get("X-Exotel-Signature", "")
-        strict_webhooks = (
-            settings.app_env.lower() == "production"
-            or settings.auth_mode.lower() == "enforced"
-        )
+        is_prod = settings.app_env.lower() == "production"
+        strict_webhooks = is_prod or settings.auth_mode.lower() == "enforced"
         if strict_webhooks and not settings.exotel_api_token.strip():
             raise HTTPException(
                 status_code=503,
@@ -625,13 +819,18 @@ def create_app() -> FastAPI:
                 detail="LIVEKIT_SIP_TRUNK_URI is not configured.",
             )
 
+        called_did = To.strip() if is_prod else (To.strip() or settings.exotel_did_number)
         try:
             config = resolve_client_by_did(
-                To or settings.exotel_did_number,
+                called_did,
                 settings.client_configs_dir,
                 settings.active_client_id,
+                allow_fallback=not is_prod,
+                database_url=settings.database_url,
             )
-        except ClientConfigNotFoundError as exc:
+        except DuplicateDIDError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (UnknownDIDError, ClientConfigNotFoundError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
         room_name = f"exotel-{CallSid or 'inbound'}"
@@ -639,14 +838,14 @@ def create_app() -> FastAPI:
             client_id=config.client_id,
             room_name=room_name,
             caller_number=From,
-            called_did=To or settings.exotel_did_number,
+            called_did=called_did,
             telephony_provider="exotel",
             metadata={"call_sid": CallSid},
         )
         return build_exotel_sip_payload(
             sip_uri=sip_uri,
             caller_number=From,
-            called_did=To or settings.exotel_did_number,
+            called_did=called_did,
             call_sid=CallSid,
         )
 
@@ -727,9 +926,10 @@ def create_app() -> FastAPI:
         billing: BillingStorageDep,
     ) -> dict[str, Any]:
         allowed, retry_after = booking_rate_limiter.check(
-            get_client_ip(request, trust_proxy_headers=settings.trust_proxy_headers),
+            f"booking:{get_client_ip(request, trust_proxy_headers=settings.trust_proxy_headers)}",
             limit=settings.booking_rate_limit_per_min,
             window_seconds=60,
+            database_url=settings.database_url,
         )
         if not allowed:
             raise HTTPException(
@@ -738,7 +938,11 @@ def create_app() -> FastAPI:
                 headers={"Retry-After": str(retry_after)},
             )
         try:
-            config = load_client_config(payload.client_id, settings.client_configs_dir)
+            config = load_client_config(
+                payload.client_id,
+                settings.client_configs_dir,
+                database_url=settings.database_url,
+            )
         except ClientConfigNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -756,31 +960,7 @@ def create_app() -> FastAPI:
         cal_id = config.integrations.google_calendar_id or settings.google_calendar_default_id
         end_dt = start_dt + timedelta(minutes=config.integrations.visit_duration_minutes)
 
-        # Reject if an active local booking overlaps the requested slot
-        for existing_b in storage.list_bookings(client_id=config.client_id):
-            if existing_b.confirmation_status == "cancelled":
-                continue
-            b_start = existing_b.scheduled_start.astimezone(ZoneInfo(config.agency.timezone))
-            b_end = existing_b.scheduled_end.astimezone(ZoneInfo(config.agency.timezone))
-            if b_start < end_dt and b_end > start_dt:
-                raise HTTPException(
-                    status_code=409,
-                    detail="Requested slot is already booked for this agency.",
-                )
-
-        try:
-            cal_res = calendar.book_site_visit(
-                project_name=payload.project_name,
-                prospect_name=payload.prospect_name,
-                prospect_phone=payload.prospect_phone,
-                start_time=start_dt,
-                duration_minutes=config.integrations.visit_duration_minutes,
-                calendar_id=cal_id,
-                notes=payload.notes,
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
-
+        booking_id = str(uuid4())
         lead = storage.save_lead(
             client_id=config.client_id,
             caller_name=payload.prospect_name,
@@ -790,9 +970,57 @@ def create_app() -> FastAPI:
             preferred_locations=[],
             asset_category="",
             acquisition_timeline="",
-            qualification_status="qualified",
+            qualification_status="qualified" if config.qualification.min_budget_inr == 0 else "nurture",
             qualification_notes=payload.notes or "Booked via portal",
         )
+        try:
+            booking = storage.reserve_booking(
+                client_id=config.client_id,
+                project_name=payload.project_name,
+                scheduled_start=start_dt,
+                scheduled_end=end_dt,
+                calendar_event_id="",
+                lead_id=lead.id,
+                confirmation_status="synchronization_pending",
+                booking_id=booking_id,
+            )
+        except BookingConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+        is_prod = settings.app_env.lower() == "production"
+        cal_event_id = ""
+        cal_html_link = ""
+        final_status = "confirmed"
+        cal_start = start_dt
+        try:
+            cal_res = calendar.book_site_visit(
+                project_name=payload.project_name,
+                prospect_name=payload.prospect_name,
+                prospect_phone=payload.prospect_phone,
+                start_time=start_dt,
+                duration_minutes=config.integrations.visit_duration_minutes,
+                calendar_id=cal_id,
+                notes=payload.notes,
+                allow_dry_run=not is_prod,
+            )
+            cal_event_id = cal_res.event_id
+            cal_html_link = cal_res.html_link
+            cal_start = cal_res.start
+        except SimulatedCalendarError:
+            final_status = "reconciliation_required"
+        except ValueError as exc:
+            storage.update_booking_status(booking.id, "cancelled")
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except Exception:
+            _APP_LOGGER.warning("Calendar sync failed for booking %s", booking.id, exc_info=True)
+            final_status = "reconciliation_required"
+
+        storage.update_booking_details(
+            booking.id,
+            calendar_event_id=cal_event_id,
+            confirmation_status=final_status,
+        )
+
         messaging = MessagingDispatcher(
             provider=settings.messaging_provider,
             twilio_account_sid=settings.twilio_account_sid,
@@ -803,11 +1031,13 @@ def create_app() -> FastAPI:
             gupshup_app_name=settings.gupshup_app_name,
             gupshup_source_number=settings.gupshup_source_number,
         )
-        visit_display = cal_res.start.strftime("%d %b %Y, %I:%M %p").replace(" 0", " ")
-        booking_id = str(uuid4())
-        manage_token = create_visit_manage_token(booking_id, settings)
-        base_url = str(request.base_url).rstrip("/")
-        manage_url = f"{base_url}/visit/{booking_id}?token={manage_token}"
+        visit_display = cal_start.strftime("%d %b %Y, %I:%M %p").replace(" 0", " ")
+        manage_token = create_visit_manage_token(booking.id, settings)
+        base_url = (
+            settings.public_base_url.strip().rstrip("/")
+            or str(request.base_url).rstrip("/")
+        )
+        manage_url = f"{base_url}/visit/{booking.id}?token={manage_token}"
         report = await messaging.send_visit_confirmations(
             agency_name=config.agency.name,
             project_name=payload.project_name,
@@ -816,29 +1046,23 @@ def create_app() -> FastAPI:
             prospect_phone=payload.prospect_phone,
             agent_name=config.agency.failover_agent_name,
             agent_phone=config.agency.failover_agent_phone,
-            calendar_link=cal_res.html_link,
+            calendar_link=cal_html_link,
             manage_url=manage_url,
             webhook_url=config.integrations.notification_webhook_url,
             whatsapp_enabled=config.integrations.whatsapp_enabled,
             sms_enabled=config.integrations.sms_enabled,
         )
-        booking = storage.save_booking(
-            client_id=config.client_id,
-            project_name=payload.project_name,
-            scheduled_start=cal_res.start,
-            scheduled_end=cal_res.end,
-            calendar_event_id=cal_res.event_id,
-            lead_id=lead.id,
+        booking = storage.update_booking_details(
+            booking.id,
             whatsapp_dispatched=report.whatsapp_sent,
             sms_dispatched=report.sms_sent,
-            booking_id=booking_id,
-        )
+        ) or booking
         meter_booking_notifications(
             billing,
             client_id=config.client_id,
             booking_id=booking.id,
-            whatsapp_sent=report.whatsapp_sent,
-            sms_sent=report.sms_sent,
+            whatsapp_count=report.whatsapp_count,
+            sms_count=report.sms_count,
             provider=settings.messaging_provider,
             app_env=settings.app_env,
         )
@@ -865,7 +1089,9 @@ def create_app() -> FastAPI:
             )
         )
         try:
-            config = load_client_config(client_id, settings.client_configs_dir)
+            config = load_client_config(
+                client_id, settings.client_configs_dir, database_url=settings.database_url
+            )
         except ClientConfigNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -894,7 +1120,7 @@ def create_app() -> FastAPI:
                 google_busy = calendar.fetch_busy_intervals(
                     calendar_id=cal_id, window_start=window_start, window_end=window_end
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - degrade gracefully to DB slots
                 google_error = str(exc)
 
         db_bookings = _enrich_bookings(storage, client_id=client_id)
@@ -948,19 +1174,23 @@ def create_app() -> FastAPI:
             "slots": slots,
         }
 
-    @app.put("/api/v1/clients/{client_id}/calendar-sync", dependencies=[Depends(require_client_access)])
+    @app.put("/api/v1/clients/{client_id}/calendar-sync")
     def update_client_calendar_sync(
         client_id: str,
         payload: CalendarSyncUpdate,
         settings: SettingsDep,
+        ctx: SessionCtxDep,
     ) -> dict[str, Any]:
+        _require_client_admin(client_id, settings, ctx)
         if payload.slot_window_end_hour <= payload.slot_window_start_hour:
             raise HTTPException(
                 status_code=422,
                 detail="slot_window_end_hour must be greater than slot_window_start_hour.",
             )
         try:
-            config = load_client_config(client_id, settings.client_configs_dir)
+            config = load_client_config(
+                client_id, settings.client_configs_dir, database_url=settings.database_url
+            )
         except ClientConfigNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -977,7 +1207,9 @@ def create_app() -> FastAPI:
                 )
             }
         )
-        save_client_config(updated, settings.client_configs_dir)
+        save_client_config(
+            updated, settings.client_configs_dir, database_url=settings.database_url
+        )
         calendar = _calendar_for_client(updated, settings)
         return {
             "client_id": updated.client_id,
@@ -994,17 +1226,20 @@ def create_app() -> FastAPI:
     @app.get(
         "/api/v1/clients/{client_id}/google-oauth/start",
         response_model=None,
-        dependencies=[Depends(require_client_access)],
     )
     def start_google_oauth(
         client_id: str,
         request: Request,
         settings: SettingsDep,
+        ctx: SessionCtxDep,
         mode: str = Query(default="redirect"),
         return_to: str = Query(default=""),
     ) -> dict[str, Any] | RedirectResponse:
+        _require_client_admin(client_id, settings, ctx)
         try:
-            config = load_client_config(client_id, settings.client_configs_dir)
+            config = load_client_config(
+                client_id, settings.client_configs_dir, database_url=settings.database_url
+            )
         except ClientConfigNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -1024,7 +1259,13 @@ def create_app() -> FastAPI:
             return RedirectResponse(url=f"{safe_return}?{qs}", status_code=302)
 
         redirect_uri = _google_redirect_uri(request, settings)
-        state = create_signed_state(client_id=client_id, return_to=safe_return, settings=settings)
+        code_verifier, code_challenge = generate_pkce_pair()
+        state = create_signed_state(
+            client_id=client_id,
+            return_to=safe_return,
+            settings=settings,
+            pkce_verifier=code_verifier,
+        )
         hint = (
             config.integrations.google_calendar_id
             if "@" in config.integrations.google_calendar_id
@@ -1035,6 +1276,7 @@ def create_app() -> FastAPI:
             redirect_uri=redirect_uri,
             state=state,
             login_hint=hint,
+            code_challenge=code_challenge,
         )
         if mode == "json":
             return {"oauth_configured": True, "auth_url": auth_url}
@@ -1057,16 +1299,21 @@ def create_app() -> FastAPI:
             return RedirectResponse(url=f"{fallback_path}?{qs}", status_code=302)
 
         try:
-            client_id, return_to = verify_signed_state(state, settings)
-            config = load_client_config(client_id, settings.client_configs_dir)
-        except Exception as exc:
+            client_id, return_to, pkce_verifier = verify_signed_state_with_pkce(state, settings)
+            config = load_client_config(
+                client_id, settings.client_configs_dir, database_url=settings.database_url
+            )
+        except Exception as exc:  # noqa: BLE001 - redirect malformed OAuth state to UI
             qs = urlencode({"google_error": str(exc)})
             return RedirectResponse(url=f"{fallback_path}?{qs}", status_code=302)
 
         try:
             redirect_uri = _google_redirect_uri(request, settings)
             creds_payload, connected_email = await exchange_code_for_credentials(
-                code=code, redirect_uri=redirect_uri, settings=settings
+                code=code,
+                redirect_uri=redirect_uri,
+                settings=settings,
+                code_verifier=pkce_verifier,
             )
             token_path = save_client_oauth_credentials(
                 settings.google_tokens_dir, client_id, creds_payload
@@ -1085,8 +1332,10 @@ def create_app() -> FastAPI:
                     )
                 }
             )
-            save_client_config(updated, settings.client_configs_dir)
-        except Exception as exc:
+            save_client_config(
+                updated, settings.client_configs_dir, database_url=settings.database_url
+            )
+        except Exception as exc:  # noqa: BLE001 - surface token exchange failures cleanly
             qs = urlencode({"google_error": f"Could not complete Google Calendar sync: {exc}"})
             return RedirectResponse(url=f"{return_to}?{qs}", status_code=302)
 
@@ -1095,14 +1344,17 @@ def create_app() -> FastAPI:
 
     @app.post(
         "/api/v1/clients/{client_id}/google-oauth/disconnect",
-        dependencies=[Depends(require_client_access)],
     )
     def disconnect_google_oauth(
         client_id: str,
         settings: SettingsDep,
+        ctx: SessionCtxDep,
     ) -> dict[str, Any]:
+        _require_client_admin(client_id, settings, ctx)
         try:
-            config = load_client_config(client_id, settings.client_configs_dir)
+            config = load_client_config(
+                client_id, settings.client_configs_dir, database_url=settings.database_url
+            )
         except ClientConfigNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -1126,7 +1378,9 @@ def create_app() -> FastAPI:
                 )
             }
         )
-        save_client_config(updated, settings.client_configs_dir)
+        save_client_config(
+            updated, settings.client_configs_dir, database_url=settings.database_url
+        )
         return {
             "client_id": updated.client_id,
             "connected": False,
@@ -1165,7 +1419,9 @@ def create_app() -> FastAPI:
             asdict(booking),
         )
         try:
-            cfg = load_client_config(booking.client_id, settings.client_configs_dir)
+            cfg = load_client_config(
+                booking.client_id, settings.client_configs_dir, database_url=settings.database_url
+            )
             agency_info = cfg.agency.model_dump()
             duration = cfg.integrations.visit_duration_minutes
         except ClientConfigNotFoundError:
@@ -1201,7 +1457,9 @@ def create_app() -> FastAPI:
         )
 
         try:
-            cfg = load_client_config(existing.client_id, settings.client_configs_dir)
+            cfg = load_client_config(
+                existing.client_id, settings.client_configs_dir, database_url=settings.database_url
+            )
             calendar = _calendar_for_client(cfg, settings)
             cal_id = cfg.integrations.google_calendar_id or settings.google_calendar_default_id
             tz = ZoneInfo(cfg.agency.timezone)
@@ -1241,12 +1499,15 @@ def create_app() -> FastAPI:
                 except ValueError as exc:
                     raise HTTPException(status_code=409, detail=str(exc)) from exc
 
-            updated = storage.reschedule_booking(
-                booking_id,
-                new_start,
-                new_end,
-                confirmation_status=payload.confirmation_status,
-            )
+            try:
+                updated = storage.reschedule_booking(
+                    booking_id,
+                    new_start,
+                    new_end,
+                    confirmation_status=payload.confirmation_status,
+                )
+            except BookingConflictError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
             if updated is None:
                 raise HTTPException(status_code=404, detail="Booking not found.")
             return asdict(updated)
@@ -1266,12 +1527,12 @@ def create_app() -> FastAPI:
         storage: StorageDep,
         ctx: SessionCtxDep,
     ) -> list[dict[str, Any]]:
-        session = next((c for c in storage.list_call_sessions() if c.id == call_session_id), None)
-        if session is not None:
-            require_client_access(session.client_id, settings, ctx)
-        else:
+        session = storage.get_call_session(call_session_id)
+        if session is None:
             if settings.auth_mode.lower() == "enforced" and ctx.user is None:
                 raise HTTPException(status_code=401, detail="Authentication required.")
+            raise HTTPException(status_code=404, detail="Call session not found.")
+        require_client_access(session.client_id, settings, ctx)
         return [asdict(entry) for entry in storage.get_transcript(call_session_id)]
 
     @app.get("/api/v1/clients/{client_id}/dpdp/export")
@@ -1304,9 +1565,10 @@ def create_app() -> FastAPI:
         settings: SettingsDep,
     ) -> dict[str, Any]:
         allowed, retry_after = demo_rate_limiter.check(
-            get_client_ip(request, trust_proxy_headers=settings.trust_proxy_headers),
+            f"demo:{get_client_ip(request, trust_proxy_headers=settings.trust_proxy_headers)}",
             limit=settings.demo_token_rate_limit_per_min,
             window_seconds=60,
+            database_url=settings.database_url,
         )
         if not allowed:
             raise HTTPException(
@@ -1315,7 +1577,11 @@ def create_app() -> FastAPI:
                 headers={"Retry-After": str(retry_after)},
             )
         try:
-            config = load_client_config(payload.client_id, settings.client_configs_dir)
+            config = load_client_config(
+                payload.client_id,
+                settings.client_configs_dir,
+                database_url=settings.database_url,
+            )
         except ClientConfigNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 

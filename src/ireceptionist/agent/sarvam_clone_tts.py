@@ -157,30 +157,18 @@ class SarvamClonedVoiceTTS(tts.TTS):
             await task
 
     async def _keepalive_loop(self, ws: aiohttp.ClientWebSocketResponse) -> None:
+        """Send periodic JSON keepalive pings while idle without competing on ws.receive()."""
         try:
             while not ws.closed:
+                await asyncio.sleep(_KEEPALIVE_INTERVAL)
+                if ws.closed:
+                    return
                 try:
-                    msg = await asyncio.wait_for(ws.receive(), timeout=_KEEPALIVE_INTERVAL)
-                except TimeoutError:
-                    if ws.closed:
-                        return
-                    try:
-                        await ws.send_str(json.dumps({"type": "ping"}))
-                    except asyncio.CancelledError:
-                        raise
-                    except (aiohttp.ClientError, ConnectionError, RuntimeError):
-                        with contextlib.suppress(KeyError, ValueError, RuntimeError):
-                            self._pool.remove(ws)
-                        return
-                    continue
-
-                if msg.type in (
-                    aiohttp.WSMsgType.CLOSE,
-                    aiohttp.WSMsgType.CLOSED,
-                    aiohttp.WSMsgType.CLOSING,
-                    aiohttp.WSMsgType.ERROR,
-                ):
-                    with contextlib.suppress(Exception):
+                    await ws.send_str(json.dumps({"type": "ping"}))
+                except asyncio.CancelledError:
+                    raise
+                except (aiohttp.ClientError, ConnectionError, RuntimeError):
+                    with contextlib.suppress(KeyError, ValueError, RuntimeError):
                         self._pool.remove(ws)
                     return
         except asyncio.CancelledError:
@@ -205,6 +193,13 @@ class SarvamClonedVoiceTTS(tts.TTS):
         for stream in list(self._streams):
             await stream.aclose()
         self._streams.clear()
+        for task in list(self._ws_keepalive_tasks.values()):
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(BaseException):
+                    await task
+        self._ws_keepalive_tasks.clear()
+        self._open_ws_ids.clear()
         await self._pool.aclose()
 
 
@@ -256,6 +251,8 @@ class ClonedVoiceChunkedStream(tts.ChunkedStream):
                         output_emitter.push(chunk)
         except TimeoutError as exc:
             raise APITimeoutError() from exc
+        except (aiohttp.ClientError, ConnectionError) as exc:
+            raise APIConnectionError(f"Sarvam clone HTTP stream failed: {exc}") from exc
 
 
 class ClonedVoiceStream(tts.SynthesizeStream):
@@ -324,6 +321,7 @@ class ClonedVoiceStream(tts.SynthesizeStream):
         segment_id = utils.shortuuid()
         output_emitter.start_segment(segment_id=segment_id)
         input_sent = asyncio.Event()
+        segment_ended = False
 
         async def _send_task(ws: aiohttp.ClientWebSocketResponse) -> None:
             try:
@@ -349,7 +347,7 @@ class ClonedVoiceStream(tts.SynthesizeStream):
                         json.dumps({"type": "text", "data": {"text": word.token}})
                     )
                 await ws.send_str(json.dumps({"type": "flush"}))
-            except (ConnectionResetError, RuntimeError) as exc:
+            except (aiohttp.ClientError, ConnectionResetError, RuntimeError) as exc:
                 raise APIConnectionError(
                     f"Sarvam clone WebSocket closed while sending: {exc}"
                 ) from exc
@@ -357,6 +355,7 @@ class ClonedVoiceStream(tts.SynthesizeStream):
                 input_sent.set()
 
         async def _recv_task(ws: aiohttp.ClientWebSocketResponse) -> None:
+            nonlocal segment_ended
             await input_sent.wait()
             while True:
                 try:
@@ -375,6 +374,9 @@ class ClonedVoiceStream(tts.SynthesizeStream):
                             message=f"Sarvam clone WebSocket closed unexpectedly ({close_code})",
                             status_code=int(close_code) if isinstance(close_code, int) else -1,
                         )
+                    if not segment_ended:
+                        output_emitter.end_segment()
+                        segment_ended = True
                     break
 
                 if msg.type == aiohttp.WSMsgType.ERROR:
@@ -399,7 +401,9 @@ class ClonedVoiceStream(tts.SynthesizeStream):
                         else 500,
                     )
                 elif msg_type == "event" and resp.get("data", {}).get("event_type") == "final":
-                    output_emitter.end_segment()
+                    if not segment_ended:
+                        output_emitter.end_segment()
+                        segment_ended = True
                     break
 
         async with self._tts._pool.connection(timeout=self._conn_options.timeout) as ws:
@@ -409,10 +413,17 @@ class ClonedVoiceStream(tts.SynthesizeStream):
             recv_t = asyncio.create_task(_recv_task(ws))
             try:
                 await asyncio.gather(send_t, recv_t)
+            except BaseException:
+                with contextlib.suppress(Exception):
+                    self._tts._pool.remove(ws)
+                with contextlib.suppress(Exception):
+                    await ws.close()
+                raise
             finally:
                 input_sent.set()
                 await utils.aio.gracefully_cancel(send_t, recv_t)
-            self._tts._start_keepalive(ws)
+            if not ws.closed:
+                self._tts._start_keepalive(ws)
 
     async def aclose(self) -> None:
         self._segments_ch.close()

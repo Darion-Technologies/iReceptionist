@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import asdict
 from datetime import UTC, datetime
 from functools import lru_cache
-import json
 from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -19,7 +20,12 @@ from ireceptionist.api.auth_routes import (
     require_client_access,
     require_superadmin,
 )
-from ireceptionist.config import ClientConfigNotFoundError, list_client_configs, load_client_config
+from ireceptionist.api.deps import StorageDep
+from ireceptionist.config import (
+    ClientConfigNotFoundError,
+    list_client_configs,
+    load_client_config,
+)
 from ireceptionist.integrations.billing_storage import (
     BillingCycle,
     BillingStorage,
@@ -75,29 +81,33 @@ def meter_booking_notifications(
     *,
     client_id: str,
     booking_id: str,
-    whatsapp_sent: bool,
-    sms_sent: bool,
+    whatsapp_sent: bool = False,
+    sms_sent: bool = False,
+    whatsapp_count: int | None = None,
+    sms_count: int | None = None,
     provider: str = "dry_run",
     app_env: str = "development",
 ) -> None:
-    """Record idempotent notification usage events for WhatsApp and SMS dispatches."""
+    """Record idempotent recipient-level notification usage events for WhatsApp and SMS."""
     if provider == "dry_run" and app_env.lower() == "production":
         return
-    if whatsapp_sent:
+    wa_qty = whatsapp_count if whatsapp_count is not None else (1 if whatsapp_sent else 0)
+    sms_qty = sms_count if sms_count is not None else (1 if sms_sent else 0)
+    if wa_qty > 0:
         billing.record_usage_event(
             client_id=client_id,
             metric_type="whatsapp_msg",
-            quantity=1.0,
+            quantity=float(wa_qty),
             idempotency_key=f"notif:{booking_id}:whatsapp",
-            metadata={"booking_id": booking_id, "provider": provider},
+            metadata={"booking_id": booking_id, "provider": provider, "recipients": wa_qty},
         )
-    if sms_sent:
+    if sms_qty > 0:
         billing.record_usage_event(
             client_id=client_id,
             metric_type="sms_msg",
-            quantity=1.0,
+            quantity=float(sms_qty),
             idempotency_key=f"notif:{booking_id}:sms",
-            metadata={"booking_id": booking_id, "provider": provider},
+            metadata={"booking_id": booking_id, "provider": provider, "recipients": sms_qty},
         )
 
 
@@ -110,7 +120,7 @@ def get_client_usage(
 ) -> dict[str, Any]:
     require_client_access(client_id, settings, ctx)
     try:
-        cfg = load_client_config(client_id, settings.client_configs_dir)
+        cfg = load_client_config(client_id, settings.client_configs_dir, database_url=settings.database_url)
     except ClientConfigNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     billing.get_or_create_subscription(client_id, billing_email=cfg.agency.agent_email)
@@ -127,16 +137,19 @@ def update_client_subscription(
 ) -> dict[str, Any]:
     _require_client_admin(client_id, settings, ctx)
     try:
-        load_client_config(client_id, settings.client_configs_dir)
+        load_client_config(client_id, settings.client_configs_dir, database_url=settings.database_url)
     except ClientConfigNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-    if payload.status is not None and settings.auth_mode.lower() == "enforced":
-        if ctx.user is None or ctx.user.global_role != "superadmin":
-            raise HTTPException(
-                status_code=403,
-                detail="Only Superadmins can alter subscription lifecycle status directly.",
-            )
+    if (
+        payload.status is not None
+        and settings.auth_mode.lower() == "enforced"
+        and (ctx.user is None or ctx.user.global_role != "superadmin")
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Only Superadmins can alter subscription lifecycle status directly.",
+        )
 
     billing.update_subscription(
         client_id,
@@ -156,21 +169,42 @@ async def record_call_usage_endpoint(
     payload: RecordCallUsageRequest,
     settings: SettingsDep,
     billing: BillingStorageDep,
+    storage: StorageDep,
     ctx: SessionCtxDep,
 ) -> dict[str, Any]:
-    require_client_access(client_id, settings, ctx)
+    _require_client_admin(client_id, settings, ctx)
     try:
-        load_client_config(client_id, settings.client_configs_dir)
+        load_client_config(client_id, settings.client_configs_dir, database_url=settings.database_url)
     except ClientConfigNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    session = storage.get_call_session(payload.call_session_id)
+    if session is not None:
+        if session.client_id != client_id:
+            raise HTTPException(
+                status_code=403,
+                detail="Call session belongs to a different tenant.",
+            )
+        end_ref = session.ended_at or datetime.now(UTC)
+        authoritative_seconds = max(1, int((end_ref - session.started_at).total_seconds()))
+    else:
+        is_superadmin = ctx.user is not None and ctx.user.global_role == "superadmin"
+        if settings.app_env.lower() == "production" and not is_superadmin:
+            raise HTTPException(
+                status_code=404,
+                detail="Authoritative server call session not found; client-supplied call durations are rejected in production.",
+            )
+        authoritative_seconds = payload.duration_seconds
+
     event = billing.record_call_duration(
         client_id=client_id,
         call_session_id=payload.call_session_id,
-        duration_seconds=payload.duration_seconds,
+        duration_seconds=authoritative_seconds,
     )
     alerts_emitted = await maybe_dispatch_quota_alert(client_id, settings, billing)
     return {
         "recorded": event is not None,
+        "authoritative_seconds": authoritative_seconds,
         "idempotency_key": f"voice:{payload.call_session_id}",
         "alerts_emitted": alerts_emitted,
         "summary": billing.get_client_usage_summary(client_id),
@@ -197,7 +231,7 @@ async def maybe_dispatch_quota_alert(
 ) -> list[str]:
     """Emit idempotent 80% / 100% quota warning alerts via MessagingDispatcher."""
     try:
-        cfg = load_client_config(client_id, settings.client_configs_dir)
+        cfg = load_client_config(client_id, settings.client_configs_dir, database_url=settings.database_url)
     except ClientConfigNotFoundError:
         return []
     summary = billing.get_client_usage_summary(client_id)
@@ -248,7 +282,7 @@ async def execute_billing_sweep(
 ) -> dict[str, Any]:
     """Run tenant quota checks and Day 0/3/7/14 unpaid invoice dunning automation."""
     now = reference_now or datetime.now(UTC)
-    clients = list_client_configs(settings.client_configs_dir)
+    clients = list_client_configs(settings.client_configs_dir, database_url=settings.database_url)
     dispatcher = _dispatcher_for_billing(settings)
     quota_alerts = 0
     dunning_actions: list[dict[str, str]] = []
@@ -302,7 +336,7 @@ def admin_usage_overview(
     settings: SettingsDep,
     billing: BillingStorageDep,
 ) -> dict[str, Any]:
-    clients = list_client_configs(settings.client_configs_dir)
+    clients = list_client_configs(settings.client_configs_dir, database_url=settings.database_url)
     rows: list[dict[str, Any]] = []
     total_mrr = 0.0
     total_overage = 0.0
@@ -355,7 +389,7 @@ def list_client_invoices(
 ) -> dict[str, Any]:
     require_client_access(client_id, settings, ctx)
     try:
-        load_client_config(client_id, settings.client_configs_dir)
+        load_client_config(client_id, settings.client_configs_dir, database_url=settings.database_url)
     except ClientConfigNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     return {
@@ -379,7 +413,7 @@ async def start_billing_checkout(
 ) -> dict[str, Any]:
     _require_client_admin(client_id, settings, ctx)
     try:
-        cfg = load_client_config(client_id, settings.client_configs_dir)
+        cfg = load_client_config(client_id, settings.client_configs_dir, database_url=settings.database_url)
     except ClientConfigNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -432,7 +466,7 @@ def generate_cycle_invoice(
 ) -> dict[str, Any]:
     _require_client_admin(client_id, settings, ctx)
     try:
-        load_client_config(client_id, settings.client_configs_dir)
+        load_client_config(client_id, settings.client_configs_dir, database_url=settings.database_url)
     except ClientConfigNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     summary = billing.get_client_usage_summary(client_id)
@@ -457,7 +491,9 @@ def get_invoice_receipt(
     require_client_access(inv.client_id, settings, ctx)
     sub = billing.get_or_create_subscription(inv.client_id)
     try:
-        agency_name = load_client_config(inv.client_id, settings.client_configs_dir).agency.name
+        agency_name = load_client_config(
+            inv.client_id, settings.client_configs_dir, database_url=settings.database_url
+        ).agency.name
     except ClientConfigNotFoundError:
         agency_name = inv.client_id
     if format == "pdf":
@@ -507,11 +543,13 @@ async def admin_run_billing_sweep(
     return await execute_billing_sweep(settings, billing, reference_now=ref_dt)
 
 
-@router.post("/api/v1/admin/billing/mark-paid/{invoice_id}")
+@router.post(
+    "/api/v1/admin/billing/mark-paid/{invoice_id}",
+    dependencies=[Depends(require_superadmin)],
+)
 def admin_mark_invoice_paid(
     invoice_id: str,
     billing: BillingStorageDep,
-    _: Any = Depends(require_superadmin),
 ) -> dict[str, Any]:
     inv = billing.mark_invoice_paid(invoice_id, razorpay_payment_id=f"manual_{invoice_id[:8]}")
     if inv is None:
@@ -561,9 +599,21 @@ async def razorpay_webhook(
     if not target_client:
         return {"received": True, "ignored": True, "reason": "unknown_tenant"}
 
+    event_header_id = request.headers.get("X-Razorpay-Event-Id", "").strip()
+    payment_id = str(pay_entity.get("id") or "")
+    body_digest = hashlib.sha256(body_bytes).hexdigest()[:24]
+    wh_key = (
+        f"rzp:{event_header_id}"
+        if event_header_id
+        else f"rzp:{event_name}:{rzp_sub_id}:{payment_id or body_digest}"
+    )
+    if not billing.record_webhook_event_once(
+        provider="razorpay", idempotency_key=wh_key, event_name=event_name
+    ):
+        return {"received": True, "duplicate": True, "event": event_name, "client_id": target_client}
+
     if event_name in ("subscription.activated", "subscription.charged"):
         billing.update_subscription(target_client, status="active")
-        payment_id = str(pay_entity.get("id") or "")
         # Mark most recent issued invoice paid, or issue + mark paid cleanly
         existing_invs = billing.list_invoices(client_id=target_client, limit=5)
         open_inv = next((i for i in existing_invs if i.status == "issued"), None)

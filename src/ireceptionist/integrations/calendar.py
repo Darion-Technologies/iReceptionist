@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
@@ -16,6 +17,11 @@ from google.oauth2 import service_account
 from googleapiclient.discovery import build
 
 CALENDAR_SCOPES = ["https://www.googleapis.com/auth/calendar"]
+_LOGGER = logging.getLogger(__name__)
+
+
+class SimulatedCalendarError(RuntimeError):
+    """Raised when live calendar sync is required but no credentials are configured."""
 
 
 @dataclass(frozen=True)
@@ -165,6 +171,7 @@ class CalendarService:
         duration_minutes: int = 45,
         calendar_id: str | None = None,
         notes: str = "",
+        allow_dry_run: bool = True,
     ) -> CalendarBookingResult:
         cal_id = calendar_id or self._default_calendar_id
         localized_start = (
@@ -186,6 +193,10 @@ class CalendarService:
             raise ValueError("Requested slot is no longer available on the calendar.")
 
         if not self.is_live:
+            if not allow_dry_run:
+                raise SimulatedCalendarError(
+                    "Live Google Calendar credentials are not configured; cannot confirm external calendar event."
+                )
             event_id = f"dryrun-{uuid4().hex[:12]}"
             self._dry_run_events.setdefault(cal_id, []).append(
                 (localized_start, localized_end)
@@ -265,4 +276,4 @@ class CalendarService:
             try:
                 service.events().delete(calendarId=cal_id, eventId=event_id).execute()
             except Exception:
-                pass
+                _LOGGER.warning("Failed deleting calendar event %s", event_id, exc_info=True)

@@ -1,8 +1,7 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef } from 'react';
 import { GlowButton, NavMenuIcon, SmartLink } from './SarvamPrimitives';
 
 export function IndiaCanSection() {
-  const [videoOpen, setVideoOpen] = useState(false);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   useEffect(() => {
@@ -46,6 +45,13 @@ export function IndiaCanSection() {
     };
   }, []);
 
+  const stages = [
+    { step: '01', title: 'Dedicated DID Routing', detail: 'Every inbound ring maps strictly to its tenant configuration—never crossing business boundaries.' },
+    { step: '02', title: 'Multilingual Voice Turn', detail: 'Responds naturally in Indian English, Telugu, or Hindi with barge-in and returning-caller memory.' },
+    { step: '03', title: 'Deterministic Qualification', detail: 'Scores budget, micro-location, and timeline against approved business rules before booking.' },
+    { step: '04', title: 'Atomic Slot Reservation', detail: 'Locks the slot transactionally, syncs Google Calendar, and dispatches WhatsApp & SMS receipts.' },
+  ];
+
   return (
     <section id="how-it-works" className="relative mx-auto w-[88%] md:w-10/12 2xl:max-w-width-mx">
       <div className="relative w-full">
@@ -62,7 +68,7 @@ export function IndiaCanSection() {
                 How Calls Convert
               </h2>
               <p className="font-matter font-normal leading-[1.65] text-tx-tertiary text-[14px] md:text-[16px]">
-                Every inbound call rings your dedicated business line, qualifies prospects in Indian English, Telugu, or Hindi, and confirms Google Calendar slots in under a minute.
+                Every inbound call rings your dedicated business line, qualifies prospects in Indian English, Telugu, or Hindi, and confirms calendar slots reliably.
               </p>
             </div>
             <a href="#playground">
@@ -71,62 +77,25 @@ export function IndiaCanSection() {
           </div>
 
           <div className="relative w-full md:flex-1 md:pl-2">
-            <div
-              onClick={() => setVideoOpen(true)}
-              className="relative overflow-hidden w-full rounded-xl border border-st-secondary group cursor-pointer bg-white"
-              style={{ aspectRatio: '16/9' }}
-            >
-              <img
-                src="/cdn-assets/Pages/home/india-can.mp4/ik-thumbnail.jpg"
-                alt="India Can video preview"
-                className="block w-full h-full object-cover transition-transform duration-500 group-hover:scale-[1.015]"
-              />
-              <button
-                type="button"
-                aria-label="Play video"
-                className="z-10 absolute inset-0 flex justify-center items-center cursor-pointer"
-              >
-                <div className="flex justify-center items-center bg-black/25 backdrop-blur-xl border border-white/15 shadow-[0_8px_32px_rgba(0,0,0,0.3)] rounded-full px-5 py-3 hover:bg-black/35 hover:scale-105 transition-all duration-300">
-                  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" className="ml-0.5 text-white">
-                    <path
-                      d="M5.25 5.79C5.25 4.42 6.75 3.58 7.92 4.3L18.01 10.51C19.12 11.19 19.12 12.81 18.01 13.49L7.92 19.7C6.75 20.42 5.25 19.58 5.25 18.21V5.79Z"
-                      fill="currentColor"
-                    />
-                  </svg>
+            <div className="w-full h-full rounded-xl border border-st-secondary bg-white p-6 md:p-8 grid grid-cols-1 sm:grid-cols-2 gap-4">
+              {stages.map((stage) => (
+                <div
+                  key={stage.step}
+                  className="rounded-xl border border-[#e9ebf2] bg-[#fafbfe] p-5 flex flex-col justify-between gap-3"
+                >
+                  <span className="font-matter-semi-mono text-xs text-sr-indigo-700 bg-sr-indigo-50 border border-sr-indigo-100 rounded-full px-2.5 py-0.5 w-fit">
+                    STAGE {stage.step}
+                  </span>
+                  <div>
+                    <h3 className="font-matter font-semibold text-base text-tx mb-1">{stage.title}</h3>
+                    <p className="font-matter text-sm text-tx-tertiary leading-relaxed">{stage.detail}</p>
+                  </div>
                 </div>
-              </button>
+              ))}
             </div>
           </div>
         </div>
       </div>
-
-      {videoOpen && (
-        <div
-          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-md flex items-center justify-center p-4"
-          onClick={() => setVideoOpen(false)}
-        >
-          <div
-            className="relative w-full max-w-4xl aspect-video rounded-2xl overflow-hidden bg-black border border-white/15 shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <video
-              src="https://assets.sarvam.ai/Pages/home/india-can.mp4"
-              poster="/cdn-assets/Pages/home/india-can.mp4/ik-thumbnail.jpg"
-              controls
-              autoPlay
-              className="w-full h-full object-contain"
-            />
-            <button
-              type="button"
-              onClick={() => setVideoOpen(false)}
-              aria-label="Close video"
-              className="absolute top-3 right-3 w-9 h-9 rounded-full bg-black/60 text-white flex items-center justify-center hover:bg-black cursor-pointer"
-            >
-              ✕
-            </button>
-          </div>
-        </div>
-      )}
     </section>
   );
 }
@@ -170,7 +139,7 @@ function GreenStarIcon({ id }: { id: string }) {
   );
 }
 
-export function WhySarvamSection() {
+export function WhyIReceptionistSection() {
   return (
     <section id="why-ireceptionist" className="relative mx-auto w-[88%] md:w-10/12 2xl:max-w-width-mx">
       <div className="flex flex-col gap-12 md:gap-16 lg:gap-20">
@@ -181,18 +150,39 @@ export function WhySarvamSection() {
         </div>
 
         <div className="flex flex-col items-start gap-6 md:flex-row md:items-stretch md:justify-between md:gap-4">
-          <div className="relative min-h-[260px] w-full md:w-[45%] overflow-hidden rounded-xl border border-st md:min-h-[380px] md:flex-none">
-            <img
-              src="/cdn-assets/logos/customers/home-section-2.webp"
-              alt="iReceptionist Architecture"
-              className="absolute inset-0 h-full w-full object-cover"
-            />
-            <div className="absolute inset-0 flex justify-center items-center mix-blend-overlay">
-              <img
-                src="/cdn-assets/brand/logos/sarvam-logo-white.svg"
-                alt=""
-                className="opacity-85 mb-12 md:mb-24 w-20 md:w-24 h-auto"
-              />
+          <div
+            className="relative min-h-[260px] w-full md:w-[45%] overflow-hidden rounded-xl border border-st md:min-h-[380px] md:flex-none p-7 flex flex-col justify-between text-white"
+            style={{ background: 'linear-gradient(145deg, #121528 0%, #2b388f 55%, #5162f6 100%)' }}
+          >
+            <div className="flex items-center justify-between">
+              <span className="font-matter-semi-mono text-[11px] uppercase tracking-wider px-3 py-1 rounded-full bg-white/10 border border-white/20">
+                Darion Technologies
+              </span>
+              <span className="font-matter-semi-mono text-[11px] text-white/75">
+                en-IN · te-IN · hi-IN
+              </span>
+            </div>
+            <div className="space-y-2.5 my-auto py-6">
+              <p className="font-season-mix text-2xl md:text-[28px] leading-tight">
+                Every enquiry captured. Every outcome accounted for.
+              </p>
+              <p className="font-matter text-sm text-white/80 leading-relaxed">
+                Tenant-isolated telephony, deterministic qualification, atomic calendar locking, and verified notification receipts.
+              </p>
+            </div>
+            <div className="grid grid-cols-3 gap-2 pt-3 border-t border-white/15 text-xs">
+              <div>
+                <p className="text-white/60">Isolation</p>
+                <p className="font-medium">Strict DID</p>
+              </div>
+              <div>
+                <p className="text-white/60">Booking</p>
+                <p className="font-medium">Overlap Guard</p>
+              </div>
+              <div>
+                <p className="text-white/60">Escalation</p>
+                <p className="font-medium">Human Queue</p>
+              </div>
             </div>
           </div>
 

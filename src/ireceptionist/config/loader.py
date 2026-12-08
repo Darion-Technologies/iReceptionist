@@ -1,23 +1,36 @@
 """Client profile loader and real estate guardrail prompt builder."""
 
-from datetime import datetime
 import json
-from pathlib import Path
+import logging
 import re
+from datetime import datetime
+from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import psycopg
 import yaml
+from psycopg.rows import dict_row
 
 from ireceptionist.config.schema import ClientConfig
+from ireceptionist.integrations.pg_pool import pg_connection
+
+logger = logging.getLogger(__name__)
 
 
 class ClientConfigNotFoundError(FileNotFoundError):
     """Raised when a requested client configuration file cannot be located."""
 
 
-def load_client_config(client_id: str, configs_dir: Path) -> ClientConfig:
-    """Load and validate a YAML or JSON client profile from `configs_dir`."""
+class UnknownDIDError(ClientConfigNotFoundError):
+    """Raised when an inbound DID does not map to any configured tenant."""
+
+
+class DuplicateDIDError(ValueError):
+    """Raised when two or more tenants claim the same normalized telephony DID."""
+
+
+def _load_file_config(client_id: str, configs_dir: Path) -> ClientConfig:
     candidates = [
         configs_dir / f"{client_id}.yaml",
         configs_dir / f"{client_id}.yml",
@@ -38,8 +51,29 @@ def load_client_config(client_id: str, configs_dir: Path) -> ClientConfig:
     return ClientConfig.model_validate(payload)
 
 
-def list_client_configs(configs_dir: Path) -> list[ClientConfig]:
-    """Return all valid client profiles discovered in `configs_dir`."""
+def load_client_config(
+    client_id: str,
+    configs_dir: Path,
+    *,
+    database_url: str = "",
+) -> ClientConfig:
+    """Load and validate a client profile from PostgreSQL (when configured) or `configs_dir`."""
+    if database_url:
+        with (
+            pg_connection(database_url, row_factory=dict_row, tenant_id="*") as conn,
+            conn.cursor() as cur,
+        ):
+            cur.execute(
+                "SELECT config_json FROM tenants WHERE client_id = %s AND is_active = TRUE",
+                (client_id,),
+            )
+            row = cur.fetchone()
+            if row:
+                return ClientConfig.model_validate(row["config_json"])
+    return _load_file_config(client_id, configs_dir)
+
+
+def _list_file_configs(configs_dir: Path) -> list[ClientConfig]:
     if not configs_dir.is_dir():
         return []
     seen: dict[str, ClientConfig] = {}
@@ -54,13 +88,123 @@ def list_client_configs(configs_dir: Path) -> list[ClientConfig]:
                 )
                 cfg = ClientConfig.model_validate(payload)
                 seen.setdefault(cfg.client_id, cfg)
-            except Exception:
-                continue
+            except (OSError, ValueError, json.JSONDecodeError, yaml.YAMLError):
+                logger.warning("Skipping invalid client config file %s", path)
     return sorted(seen.values(), key=lambda c: c.client_id)
 
 
-def save_client_config(config: ClientConfig, configs_dir: Path) -> Path:
-    """Persist a validated ClientConfig as YAML under `configs_dir`."""
+def list_client_configs(
+    configs_dir: Path,
+    *,
+    database_url: str = "",
+) -> list[ClientConfig]:
+    """Return all valid client profiles from PostgreSQL and/or `configs_dir`."""
+    seen: dict[str, ClientConfig] = {}
+    if database_url:
+        with (
+            pg_connection(database_url, row_factory=dict_row, tenant_id="*") as conn,
+            conn.cursor() as cur,
+        ):
+            cur.execute(
+                "SELECT client_id, config_json FROM tenants WHERE is_active = TRUE ORDER BY client_id ASC"
+            )
+            for row in cur.fetchall():
+                try:
+                    cfg = ClientConfig.model_validate(row["config_json"])
+                    seen[cfg.client_id] = cfg
+                except (ValueError, TypeError):
+                    logger.warning("Skipping invalid tenant config_json for %s", row.get("client_id"))
+    for cfg in _list_file_configs(configs_dir):
+        seen.setdefault(cfg.client_id, cfg)
+    return sorted(seen.values(), key=lambda c: c.client_id)
+
+
+def _upsert_tenant_db(
+    config: ClientConfig,
+    database_url: str,
+    *,
+    overwrite: bool = True,
+) -> bool:
+    norm_did = normalize_did(config.integrations.telephony_did)
+    payload_json = json.dumps(config.model_dump(mode="json"))
+    try:
+        with pg_connection(database_url, tenant_id="*") as conn, conn.cursor() as cur:
+            if overwrite:
+                cur.execute(
+                    """
+                    INSERT INTO tenants (
+                        client_id, vertical, telephony_did,
+                        normalized_did, config_json, is_active, updated_at
+                    ) VALUES (%s, %s, %s, %s, %s::jsonb, TRUE, NOW())
+                    ON CONFLICT (client_id) DO UPDATE SET
+                        vertical = EXCLUDED.vertical,
+                        telephony_did = EXCLUDED.telephony_did,
+                        normalized_did = EXCLUDED.normalized_did,
+                        config_json = EXCLUDED.config_json,
+                        is_active = TRUE,
+                        updated_at = NOW()
+                    """,
+                    (
+                        config.client_id,
+                        config.vertical,
+                        config.integrations.telephony_did,
+                        norm_did,
+                        payload_json,
+                    ),
+                )
+            else:
+                cur.execute(
+                    """
+                    INSERT INTO tenants (
+                        client_id, vertical, telephony_did,
+                        normalized_did, config_json, is_active, updated_at
+                    ) VALUES (%s, %s, %s, %s, %s::jsonb, TRUE, NOW())
+                    ON CONFLICT (client_id) DO NOTHING
+                    """,
+                    (
+                        config.client_id,
+                        config.vertical,
+                        config.integrations.telephony_did,
+                        norm_did,
+                        payload_json,
+                    ),
+                )
+            inserted_or_updated = (cur.rowcount or 0) > 0
+            conn.commit()
+            return inserted_or_updated
+    except psycopg.errors.UniqueViolation as exc:
+        raise DuplicateDIDError(
+            f"Telephony DID {config.integrations.telephony_did!r} is already assigned to another tenant."
+        ) from exc
+
+
+def sync_yaml_tenants_to_db(configs_dir: Path, database_url: str) -> int:
+    """Seed any file-defined tenant configs into PostgreSQL `tenants` if absent."""
+    if not database_url:
+        return 0
+    synced = 0
+    for cfg in _list_file_configs(configs_dir):
+        try:
+            if _upsert_tenant_db(cfg, database_url, overwrite=False):
+                synced += 1
+        except DuplicateDIDError:
+            logger.warning(
+                "Skipped syncing tenant %s due to duplicate DID %s",
+                cfg.client_id,
+                cfg.integrations.telephony_did,
+            )
+    return synced
+
+
+def save_client_config(
+    config: ClientConfig,
+    configs_dir: Path,
+    *,
+    database_url: str = "",
+) -> Path:
+    """Persist a validated ClientConfig to PostgreSQL (if configured) and YAML under `configs_dir`."""
+    if database_url:
+        _upsert_tenant_db(config, database_url, overwrite=True)
     configs_dir.mkdir(parents=True, exist_ok=True)
     target = configs_dir / f"{config.client_id}.yaml"
     dumped = yaml.safe_dump(
@@ -72,23 +216,65 @@ def save_client_config(config: ClientConfig, configs_dir: Path) -> Path:
     return target
 
 
-def _normalize_did(phone: str) -> str:
+def normalize_did(phone: str) -> str:
+    """Normalize a telephony DID to its canonical comparable digits (empty if < 7 digits)."""
     digits = re.sub(r"\D+", "", phone or "")
+    if len(digits) < 7:
+        return ""
     return digits[-10:] if len(digits) > 10 else digits
+
+
+def _normalize_did(phone: str) -> str:
+    return normalize_did(phone)
+
+
+def validate_unique_did(
+    config: ClientConfig,
+    configs_dir: Path,
+    *,
+    database_url: str = "",
+) -> None:
+    """Reject a ClientConfig whose telephony_did collides with another tenant."""
+    target_norm = normalize_did(config.integrations.telephony_did)
+    if not target_norm:
+        return
+    for existing in list_client_configs(configs_dir, database_url=database_url):
+        if existing.client_id == config.client_id:
+            continue
+        if normalize_did(existing.integrations.telephony_did) == target_norm:
+            raise DuplicateDIDError(
+                f"Telephony DID {config.integrations.telephony_did!r} is already assigned to tenant {existing.client_id!r}."
+            )
 
 
 def resolve_client_by_did(
     called_did: str,
     configs_dir: Path,
-    fallback_client_id: str,
+    fallback_client_id: str = "",
+    *,
+    allow_fallback: bool = True,
+    database_url: str = "",
 ) -> ClientConfig:
-    """Resolve a tenant ClientConfig by called DID number, falling back to default tenant."""
-    target_norm = _normalize_did(called_did)
+    """Resolve a tenant ClientConfig by called DID number; fail closed if unknown when allow_fallback=False."""
+    target_norm = normalize_did(called_did)
     if target_norm:
-        for cfg in list_client_configs(configs_dir):
-            if _normalize_did(cfg.integrations.telephony_did) == target_norm:
-                return cfg
-    return load_client_config(fallback_client_id, configs_dir)
+        matches = [
+            cfg
+            for cfg in list_client_configs(configs_dir, database_url=database_url)
+            if normalize_did(cfg.integrations.telephony_did) == target_norm
+        ]
+        if len(matches) > 1:
+            ids = ", ".join(c.client_id for c in matches)
+            raise DuplicateDIDError(
+                f"Ambiguous DID {called_did!r}: matches multiple tenants ({ids})."
+            )
+        if len(matches) == 1:
+            return matches[0]
+    if allow_fallback and fallback_client_id:
+        return load_client_config(fallback_client_id, configs_dir, database_url=database_url)
+    raise UnknownDIDError(
+        f"No tenant configured for inbound DID {called_did!r}."
+    )
 
 
 def format_inr_lakhs(amount_inr: int) -> str:

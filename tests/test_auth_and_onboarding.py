@@ -6,11 +6,11 @@ import shutil
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from fastapi.testclient import TestClient
 import pytest
+from fastapi.testclient import TestClient
 
-from ireceptionist.api.auth_routes import get_auth_storage
 from ireceptionist.api.app import create_app
+from ireceptionist.api.auth_routes import get_auth_storage
 from ireceptionist.settings import AppSettings, get_settings
 
 

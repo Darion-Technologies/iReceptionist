@@ -26,12 +26,20 @@ class ConfirmationReport:
     results: list[DispatchResult] = field(default_factory=list)
 
     @property
+    def whatsapp_count(self) -> int:
+        return sum(1 for r in self.results if r.channel == "whatsapp" and r.delivered)
+
+    @property
+    def sms_count(self) -> int:
+        return sum(1 for r in self.results if r.channel == "sms" and r.delivered)
+
+    @property
     def whatsapp_sent(self) -> bool:
-        return any(r.channel == "whatsapp" and r.delivered for r in self.results)
+        return self.whatsapp_count > 0
 
     @property
     def sms_sent(self) -> bool:
-        return any(r.channel == "sms" and r.delivered for r in self.results)
+        return self.sms_count > 0
 
 
 class MessagingDispatcher:

@@ -3,6 +3,7 @@
 from ireceptionist.integrations.calendar import (
     CalendarBookingResult,
     CalendarService,
+    SimulatedCalendarError,
     TimeSlot,
 )
 from ireceptionist.integrations.messaging import (
@@ -11,6 +12,7 @@ from ireceptionist.integrations.messaging import (
     MessagingDispatcher,
 )
 from ireceptionist.integrations.storage import (
+    BookingConflictError,
     CallSessionRecord,
     CallStorage,
     LeadRecord,
@@ -21,6 +23,7 @@ from ireceptionist.integrations.storage import (
 )
 
 __all__ = [
+    "BookingConflictError",
     "CalendarBookingResult",
     "CalendarService",
     "CallSessionRecord",
@@ -30,6 +33,7 @@ __all__ = [
     "LeadRecord",
     "MessagingDispatcher",
     "ReturningCallerProfile",
+    "SimulatedCalendarError",
     "SiteVisitBookingRecord",
     "TimeSlot",
     "TranscriptEntry",

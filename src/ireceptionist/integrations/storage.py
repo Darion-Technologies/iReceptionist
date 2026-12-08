@@ -5,14 +5,16 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import threading
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
 
-import psycopg
 from psycopg.rows import dict_row
+
+from ireceptionist.integrations.pg_pool import pg_connection
 
 QualificationStatus = Literal["qualified", "nurture", "unqualified"]
 
@@ -164,6 +166,10 @@ _PLACEHOLDER_VALUES = frozenset(
 )
 
 
+class BookingConflictError(ValueError):
+    """Raised when an atomic booking reservation overlaps an existing active booking."""
+
+
 def is_placeholder_value(value: str | None) -> bool:
     """Return True when a model-supplied name/phone is empty or a placeholder."""
     return (value or "").strip().lower() in _PLACEHOLDER_VALUES
@@ -179,6 +185,7 @@ class CallStorage:
         self._transcripts: list[TranscriptEntry] = []
         self._leads: dict[str, LeadRecord] = {}
         self._bookings: dict[str, SiteVisitBookingRecord] = {}
+        self._booking_lock = threading.Lock()
 
         if self._sqlite_path:
             Path(self._sqlite_path).parent.mkdir(parents=True, exist_ok=True)
@@ -221,7 +228,11 @@ class CallStorage:
         meta = metadata or {}
 
         if self.is_postgres_enabled:
-            with psycopg.connect(self._database_url, row_factory=dict_row) as conn:
+            with pg_connection(
+                self._database_url,
+                row_factory=dict_row,
+                tenant_id=client_id,
+            ) as conn:
                 with conn.cursor() as cur:
                     cur.execute(
                         """
@@ -298,13 +309,64 @@ class CallStorage:
         self._sessions[session_id] = record
         return record
 
+    def get_call_session(self, call_session_id: str) -> CallSessionRecord | None:
+        if self.is_postgres_enabled:
+            with (
+                pg_connection(
+                    self._database_url,
+                    row_factory=dict_row,
+                    tenant_id="*",
+                ) as conn,
+                conn.cursor() as cur,
+            ):
+                cur.execute(
+                    "SELECT * FROM call_sessions WHERE id = %s::uuid",
+                    (call_session_id,),
+                )
+                r = cur.fetchone()
+                if not r:
+                    return None
+                return CallSessionRecord(
+                    id=str(r["id"]),
+                    client_id=r["client_id"],
+                    room_name=r["room_name"],
+                    caller_number=r["caller_number"],
+                    called_did=r["called_did"],
+                    telephony_provider=r["telephony_provider"],
+                    status=r["status"],
+                    started_at=r["started_at"],
+                    ended_at=r["ended_at"],
+                    metadata=r["metadata"] or {},
+                )
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                r = conn.execute(
+                    "SELECT * FROM call_sessions WHERE id = ?",
+                    (call_session_id,),
+                ).fetchone()
+                if not r:
+                    return None
+                return CallSessionRecord(
+                    id=r["id"],
+                    client_id=r["client_id"],
+                    room_name=r["room_name"],
+                    caller_number=r["caller_number"],
+                    called_did=r["called_did"],
+                    telephony_provider=r["telephony_provider"],
+                    status=r["status"],
+                    started_at=_parse_dt(r["started_at"]),
+                    ended_at=_parse_dt(r["ended_at"]) if r["ended_at"] else None,
+                    metadata=json.loads(r["metadata"] or "{}"),
+                )
+        return self._sessions.get(call_session_id)
+
     def complete_call_session(
         self, call_session_id: str, status: str = "completed"
     ) -> int:
         now = datetime.now(UTC)
         duration_seconds = 0
         if self.is_postgres_enabled:
-            with psycopg.connect(self._database_url) as conn:
+            with pg_connection(self._database_url, tenant_id="*") as conn:
                 with conn.cursor() as cur:
                     cur.execute(
                         """
@@ -357,7 +419,7 @@ class CallStorage:
         now = datetime.now(UTC)
         meta = metadata or {}
         if self.is_postgres_enabled:
-            with psycopg.connect(self._database_url) as conn:
+            with pg_connection(self._database_url, tenant_id="*") as conn:
                 with conn.cursor() as cur:
                     cur.execute(
                         """
@@ -407,7 +469,7 @@ class CallStorage:
         now = datetime.now(UTC)
 
         if self.is_postgres_enabled:
-            with psycopg.connect(self._database_url) as conn:
+            with pg_connection(self._database_url, tenant_id=client_id) as conn:
                 with conn.cursor() as cur:
                     cur.execute(
                         """
@@ -491,6 +553,250 @@ class CallStorage:
         self._leads[lead_id] = record
         return record
 
+    def reserve_booking(
+        self,
+        *,
+        client_id: str,
+        project_name: str,
+        scheduled_start: datetime,
+        scheduled_end: datetime,
+        calendar_event_id: str = "",
+        lead_id: str | None = None,
+        call_session_id: str | None = None,
+        confirmation_status: str = "synchronization_pending",
+        whatsapp_dispatched: bool = False,
+        sms_dispatched: bool = False,
+        booking_id: str | None = None,
+    ) -> SiteVisitBookingRecord:
+        """Atomically check slot overlap and persist a booking reservation."""
+        booking_id = booking_id or str(uuid4())
+        now = datetime.now(UTC)
+
+        if self.is_postgres_enabled:
+            with pg_connection(
+                self._database_url,
+                row_factory=dict_row,
+                tenant_id=client_id,
+            ) as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT pg_advisory_xact_lock(hashtext('booking:' || %s))",
+                        (client_id,),
+                    )
+                    cur.execute(
+                        """
+                        SELECT 1 FROM site_visit_bookings
+                        WHERE client_id = %s
+                          AND confirmation_status <> 'cancelled'
+                          AND scheduled_start < %s
+                          AND scheduled_end > %s
+                        LIMIT 1
+                        """,
+                        (client_id, scheduled_end, scheduled_start),
+                    )
+                    if cur.fetchone() is not None:
+                        raise BookingConflictError(
+                            "Requested slot is already booked for this agency."
+                        )
+                    cur.execute(
+                        """
+                        INSERT INTO site_visit_bookings (
+                            id, lead_id, call_session_id, client_id, project_name,
+                            scheduled_start, scheduled_end, calendar_event_id,
+                            confirmation_status, whatsapp_dispatched, sms_dispatched, created_at
+                        )
+                        VALUES (%s::uuid, %s::uuid, %s::uuid, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        RETURNING *
+                        """,
+                        (
+                            booking_id,
+                            lead_id,
+                            call_session_id,
+                            client_id,
+                            project_name,
+                            scheduled_start,
+                            scheduled_end,
+                            calendar_event_id,
+                            confirmation_status,
+                            whatsapp_dispatched,
+                            sms_dispatched,
+                            now,
+                        ),
+                    )
+                    row = cur.fetchone()
+                conn.commit()
+                return self._row_to_booking(row)
+
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                existing_rows = conn.execute(
+                    """
+                    SELECT scheduled_start, scheduled_end FROM site_visit_bookings
+                    WHERE client_id = ? AND confirmation_status != 'cancelled'
+                    """,
+                    (client_id,),
+                ).fetchall()
+                for row in existing_rows:
+                    b_start = _parse_dt(row["scheduled_start"])
+                    b_end = _parse_dt(row["scheduled_end"])
+                    if b_start < scheduled_end and b_end > scheduled_start:
+                        conn.rollback()
+                        raise BookingConflictError(
+                            "Requested slot is already booked for this agency."
+                        )
+                conn.execute(
+                    """
+                    INSERT INTO site_visit_bookings (
+                        id, lead_id, call_session_id, client_id, project_name,
+                        scheduled_start, scheduled_end, calendar_event_id,
+                        confirmation_status, whatsapp_dispatched, sms_dispatched, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        booking_id,
+                        lead_id,
+                        call_session_id,
+                        client_id,
+                        project_name,
+                        scheduled_start.isoformat(),
+                        scheduled_end.isoformat(),
+                        calendar_event_id,
+                        confirmation_status,
+                        int(whatsapp_dispatched),
+                        int(sms_dispatched),
+                        now.isoformat(),
+                    ),
+                )
+                conn.commit()
+        else:
+            with self._booking_lock:
+                for existing in self._bookings.values():
+                    if (
+                        existing.client_id == client_id
+                        and existing.confirmation_status != "cancelled"
+                        and existing.scheduled_start < scheduled_end
+                        and existing.scheduled_end > scheduled_start
+                    ):
+                        raise BookingConflictError(
+                            "Requested slot is already booked for this agency."
+                        )
+                record = SiteVisitBookingRecord(
+                    id=booking_id,
+                    client_id=client_id,
+                    project_name=project_name,
+                    scheduled_start=scheduled_start,
+                    scheduled_end=scheduled_end,
+                    calendar_event_id=calendar_event_id,
+                    lead_id=lead_id,
+                    call_session_id=call_session_id,
+                    confirmation_status=confirmation_status,
+                    whatsapp_dispatched=whatsapp_dispatched,
+                    sms_dispatched=sms_dispatched,
+                    created_at=now,
+                )
+                self._bookings[booking_id] = record
+                return record
+
+        record = SiteVisitBookingRecord(
+            id=booking_id,
+            client_id=client_id,
+            project_name=project_name,
+            scheduled_start=scheduled_start,
+            scheduled_end=scheduled_end,
+            calendar_event_id=calendar_event_id,
+            lead_id=lead_id,
+            call_session_id=call_session_id,
+            confirmation_status=confirmation_status,
+            whatsapp_dispatched=whatsapp_dispatched,
+            sms_dispatched=sms_dispatched,
+            created_at=now,
+        )
+        self._bookings[booking_id] = record
+        return record
+
+    def update_booking_details(
+        self,
+        booking_id: str,
+        *,
+        calendar_event_id: str | None = None,
+        confirmation_status: str | None = None,
+        whatsapp_dispatched: bool | None = None,
+        sms_dispatched: bool | None = None,
+    ) -> SiteVisitBookingRecord | None:
+        if self.is_postgres_enabled:
+            with (
+                pg_connection(
+                    self._database_url,
+                    row_factory=dict_row,
+                    tenant_id="*",
+                ) as conn,
+                conn.cursor() as cur,
+            ):
+                cur.execute(
+                    """
+                    UPDATE site_visit_bookings
+                    SET calendar_event_id = COALESCE(%s, calendar_event_id),
+                        confirmation_status = COALESCE(%s, confirmation_status),
+                        whatsapp_dispatched = COALESCE(%s, whatsapp_dispatched),
+                        sms_dispatched = COALESCE(%s, sms_dispatched)
+                    WHERE id = %s::uuid
+                    RETURNING *
+                    """,
+                    (
+                        calendar_event_id,
+                        confirmation_status,
+                        whatsapp_dispatched,
+                        sms_dispatched,
+                        booking_id,
+                    ),
+                )
+                r = cur.fetchone()
+                conn.commit()
+                return self._row_to_booking(r) if r else None
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                existing = conn.execute(
+                    "SELECT * FROM site_visit_bookings WHERE id = ?", (booking_id,)
+                ).fetchone()
+                if not existing:
+                    return None
+                conn.execute(
+                    """
+                    UPDATE site_visit_bookings
+                    SET calendar_event_id = ?,
+                        confirmation_status = ?,
+                        whatsapp_dispatched = ?,
+                        sms_dispatched = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        existing["calendar_event_id"] if calendar_event_id is None else calendar_event_id,
+                        existing["confirmation_status"] if confirmation_status is None else confirmation_status,
+                        existing["whatsapp_dispatched"] if whatsapp_dispatched is None else int(whatsapp_dispatched),
+                        existing["sms_dispatched"] if sms_dispatched is None else int(sms_dispatched),
+                        booking_id,
+                    ),
+                )
+                conn.commit()
+                r = conn.execute(
+                    "SELECT * FROM site_visit_bookings WHERE id = ?", (booking_id,)
+                ).fetchone()
+                return self._row_to_booking(r, is_sqlite=True) if r else None
+        rec = self._bookings.get(booking_id)
+        if rec is None:
+            return None
+        if calendar_event_id is not None:
+            rec.calendar_event_id = calendar_event_id
+        if confirmation_status is not None:
+            rec.confirmation_status = confirmation_status
+        if whatsapp_dispatched is not None:
+            rec.whatsapp_dispatched = whatsapp_dispatched
+        if sms_dispatched is not None:
+            rec.sms_dispatched = sms_dispatched
+        return rec
+
     def save_booking(
         self,
         *,
@@ -509,7 +815,7 @@ class CallStorage:
         now = datetime.now(UTC)
 
         if self.is_postgres_enabled:
-            with psycopg.connect(self._database_url) as conn:
+            with pg_connection(self._database_url, tenant_id=client_id) as conn:
                 with conn.cursor() as cur:
                     cur.execute(
                         """
@@ -583,7 +889,11 @@ class CallStorage:
     ) -> list[CallSessionRecord]:
         if self.is_postgres_enabled:
             with (
-                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                pg_connection(
+                    self._database_url,
+                    row_factory=dict_row,
+                    tenant_id=client_id or "*",
+                ) as conn,
                 conn.cursor() as cur,
             ):
                 if client_id:
@@ -645,7 +955,11 @@ class CallStorage:
     def list_leads(self, client_id: str | None = None) -> list[LeadRecord]:
         if self.is_postgres_enabled:
             with (
-                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                pg_connection(
+                    self._database_url,
+                    row_factory=dict_row,
+                    tenant_id=client_id or "*",
+                ) as conn,
                 conn.cursor() as cur,
             ):
                 if client_id:
@@ -717,7 +1031,11 @@ class CallStorage:
     ) -> list[SiteVisitBookingRecord]:
         if self.is_postgres_enabled:
             with (
-                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                pg_connection(
+                    self._database_url,
+                    row_factory=dict_row,
+                    tenant_id=client_id or "*",
+                ) as conn,
                 conn.cursor() as cur,
             ):
                 if client_id:
@@ -787,7 +1105,11 @@ class CallStorage:
     def get_transcript(self, call_session_id: str) -> list[TranscriptEntry]:
         if self.is_postgres_enabled:
             with (
-                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                pg_connection(
+                    self._database_url,
+                    row_factory=dict_row,
+                    tenant_id="*",
+                ) as conn,
                 conn.cursor() as cur,
             ):
                 cur.execute(
@@ -856,7 +1178,11 @@ class CallStorage:
     def get_booking(self, booking_id: str) -> SiteVisitBookingRecord | None:
         if self.is_postgres_enabled:
             with (
-                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                pg_connection(
+                    self._database_url,
+                    row_factory=dict_row,
+                    tenant_id="*",
+                ) as conn,
                 conn.cursor() as cur,
             ):
                 cur.execute("SELECT * FROM site_visit_bookings WHERE id = %s::uuid", (booking_id,))
@@ -875,7 +1201,11 @@ class CallStorage:
     ) -> SiteVisitBookingRecord | None:
         if self.is_postgres_enabled:
             with (
-                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                pg_connection(
+                    self._database_url,
+                    row_factory=dict_row,
+                    tenant_id="*",
+                ) as conn,
                 conn.cursor() as cur,
             ):
                 cur.execute(
@@ -912,9 +1242,38 @@ class CallStorage:
     ) -> SiteVisitBookingRecord | None:
         if self.is_postgres_enabled:
             with (
-                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                pg_connection(
+                    self._database_url,
+                    row_factory=dict_row,
+                    tenant_id="*",
+                ) as conn,
                 conn.cursor() as cur,
             ):
+                cur.execute(
+                    "SELECT client_id FROM site_visit_bookings WHERE id = %s::uuid",
+                    (booking_id,),
+                )
+                target = cur.fetchone()
+                if not target:
+                    return None
+                cur.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext('booking:' || %s))",
+                    (target["client_id"],),
+                )
+                cur.execute(
+                    """
+                    SELECT 1 FROM site_visit_bookings
+                    WHERE client_id = %s
+                      AND id <> %s::uuid
+                      AND confirmation_status <> 'cancelled'
+                      AND scheduled_start < %s
+                      AND scheduled_end > %s
+                    LIMIT 1
+                    """,
+                    (target["client_id"], booking_id, scheduled_end, scheduled_start),
+                )
+                if cur.fetchone() is not None:
+                    raise BookingConflictError("Requested reschedule slot is already booked.")
                 cur.execute(
                     """
                     UPDATE site_visit_bookings
@@ -928,6 +1287,27 @@ class CallStorage:
                 return self._row_to_booking(r) if r else None
         if self.is_sqlite_enabled:
             with self._sqlite_conn() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                target = conn.execute(
+                    "SELECT client_id FROM site_visit_bookings WHERE id = ?",
+                    (booking_id,),
+                ).fetchone()
+                if not target:
+                    conn.rollback()
+                    return None
+                others = conn.execute(
+                    """
+                    SELECT scheduled_start, scheduled_end FROM site_visit_bookings
+                    WHERE client_id = ? AND id != ? AND confirmation_status != 'cancelled'
+                    """,
+                    (target["client_id"], booking_id),
+                ).fetchall()
+                for row in others:
+                    o_start = _parse_dt(row["scheduled_start"])
+                    o_end = _parse_dt(row["scheduled_end"])
+                    if o_start < scheduled_end and o_end > scheduled_start:
+                        conn.rollback()
+                        raise BookingConflictError("Requested reschedule slot is already booked.")
                 cur = conn.execute(
                     """
                     UPDATE site_visit_bookings
@@ -943,12 +1323,22 @@ class CallStorage:
                     "SELECT * FROM site_visit_bookings WHERE id = ?", (booking_id,)
                 ).fetchone()
                 return self._row_to_booking(r, is_sqlite=True) if r else None
-        if booking_id in self._bookings:
-            rec = self._bookings[booking_id]
-            rec.scheduled_start = scheduled_start
-            rec.scheduled_end = scheduled_end
-            rec.confirmation_status = confirmation_status
-            return rec
+        with self._booking_lock:
+            if booking_id in self._bookings:
+                rec = self._bookings[booking_id]
+                for other in self._bookings.values():
+                    if (
+                        other.id != booking_id
+                        and other.client_id == rec.client_id
+                        and other.confirmation_status != "cancelled"
+                        and other.scheduled_start < scheduled_end
+                        and other.scheduled_end > scheduled_start
+                    ):
+                        raise BookingConflictError("Requested reschedule slot is already booked.")
+                rec.scheduled_start = scheduled_start
+                rec.scheduled_end = scheduled_end
+                rec.confirmation_status = confirmation_status
+                return rec
         return None
 
     def update_lead_status(
@@ -960,7 +1350,11 @@ class CallStorage:
         now = datetime.now(UTC)
         if self.is_postgres_enabled:
             with (
-                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                pg_connection(
+                    self._database_url,
+                    row_factory=dict_row,
+                    tenant_id="*",
+                ) as conn,
                 conn.cursor() as cur,
             ):
                 if notes is not None:
@@ -1186,7 +1580,10 @@ class CallStorage:
         redacted_transcripts = 0
 
         if self.is_postgres_enabled:
-            with psycopg.connect(self._database_url) as conn, conn.cursor() as cur:
+            with (
+                pg_connection(self._database_url, tenant_id=client_id) as conn,
+                conn.cursor() as cur,
+            ):
                 for cid in call_ids:
                     cur.execute(
                         "UPDATE call_sessions SET caller_number = 'ERASED' WHERE id = %s::uuid",

@@ -7,7 +7,7 @@ import { IndusCoworkAccordion } from './components/IndusCoworkAccordion';
 import { DeveloperSection } from './components/DeveloperSection';
 import {
   IndiaCanSection,
-  WhySarvamSection,
+  WhyIReceptionistSection,
   FullStackSection,
 } from './components/IndiaCanAndWhySections';
 import {
@@ -52,7 +52,7 @@ function LandingPage() {
           <IndusCoworkAccordion />
           <DeveloperSection />
           <IndiaCanSection />
-          <WhySarvamSection />
+          <WhyIReceptionistSection />
           <FullStackSection />
           <EnterpriseSection onOpenModal={setModalMode} />
           <DeployAnywhereSection />

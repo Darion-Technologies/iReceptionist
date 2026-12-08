@@ -47,7 +47,7 @@ async def create_razorpay_subscription(
         try:
             mapping = json.loads(settings.razorpay_plan_ids_json)
             plan_id = str(mapping.get(plan_key, "")).strip()
-        except Exception:
+        except (json.JSONDecodeError, TypeError, ValueError):
             plan_id = ""
 
     if not is_razorpay_configured(settings) or not plan_id:

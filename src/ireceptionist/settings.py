@@ -34,6 +34,7 @@ class AppSettings(BaseSettings):
     booking_rate_limit_per_min: int = 10
     signup_rate_limit_per_min: int = 5
     trust_proxy_headers: bool = False
+    cors_allow_origins: str = ""
     billing_sweep_interval_seconds: int = 3600
 
     # Transactional Email (Optional SMTP for password resets / billing alerts)

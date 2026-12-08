@@ -29,12 +29,15 @@ export function HeroSection({ onOpenModal }: HeroSectionProps) {
           aria-hidden="true"
         />
 
-        <img
-          src="/cdn-assets/motifs/ui/motif.svg"
-          alt=""
-          role="presentation"
-          className="w-auto h-6 md:h-8 object-cover"
-        />
+        <div className="w-9 h-9 rounded-xl bg-sr-indigo-50 border border-sr-indigo-100 flex items-center justify-center">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <rect x="3" y="9" width="2.5" height="6" rx="1.25" fill="#131313" />
+            <rect x="7.5" y="5" width="2.5" height="14" rx="1.25" fill="#5162f6" />
+            <rect x="12" y="2.5" width="2.5" height="19" rx="1.25" fill="#131313" />
+            <rect x="16.5" y="6.5" width="2.5" height="11" rx="1.25" fill="#5162f6" />
+            <rect x="20.5" y="9.5" width="2" height="5" rx="1" fill="#131313" />
+          </svg>
+        </div>
 
         <div className="flex flex-col items-center gap-1.5 md:gap-2.5 mt-5 md:mt-7 w-fit">
           <div

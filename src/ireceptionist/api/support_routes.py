@@ -74,7 +74,7 @@ def get_client_support(
 ) -> dict[str, Any]:
     require_client_access(client_id, settings, ctx)
     try:
-        load_client_config(client_id, settings.client_configs_dir)
+        load_client_config(client_id, settings.client_configs_dir, database_url=settings.database_url)
     except ClientConfigNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -99,7 +99,7 @@ def create_client_support_ticket(
 ) -> dict[str, Any]:
     require_client_access(client_id, settings, ctx)
     try:
-        load_client_config(client_id, settings.client_configs_dir)
+        load_client_config(client_id, settings.client_configs_dir, database_url=settings.database_url)
     except ClientConfigNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 

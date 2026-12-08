@@ -23,6 +23,9 @@ from livekit.agents import (
 from ireceptionist.agent.pipeline import build_llm, build_stt, build_tts, build_vad
 from ireceptionist.agent.tools import CallContextState, ReceptionistToolset
 from ireceptionist.config import (
+    ClientConfigNotFoundError,
+    DuplicateDIDError,
+    UnknownDIDError,
     build_agent_instructions,
     load_client_config,
     resolve_client_by_did,
@@ -231,13 +234,35 @@ async def entrypoint(ctx: agents.JobContext) -> None:
     await ctx.connect()
     await ctx.wait_for_participant()
 
-    called_did = _extract_called_did(ctx) or settings.plivo_did_number or settings.exotel_did_number
-    if job_meta.get("client_id"):
-        config = load_client_config(str(job_meta["client_id"]), settings.client_configs_dir)
-    else:
-        config = resolve_client_by_did(
-            called_did, settings.client_configs_dir, settings.active_client_id
-        )
+    is_prod = settings.app_env.lower() == "production"
+    extracted_did = _extract_called_did(ctx)
+    called_did = (
+        extracted_did
+        if is_prod
+        else (extracted_did or settings.plivo_did_number or settings.exotel_did_number)
+    )
+    try:
+        if job_meta.get("client_id"):
+            config = load_client_config(
+                str(job_meta["client_id"]),
+                settings.client_configs_dir,
+                database_url=settings.database_url,
+            )
+        else:
+            config = resolve_client_by_did(
+                called_did,
+                settings.client_configs_dir,
+                settings.active_client_id,
+                allow_fallback=not is_prod,
+                database_url=settings.database_url,
+            )
+    except (UnknownDIDError, DuplicateDIDError, ClientConfigNotFoundError) as exc:
+        logger.error("Rejecting call in room %s due to tenant routing failure: %s", ctx.room.name, exc)
+        try:
+            ctx.delete_room()
+        except Exception:
+            logger.debug("Skipping room cleanup after routing rejection", exc_info=True)
+        return
 
     requested_lang = job_meta.get("language")
     if isinstance(requested_lang, str) and requested_lang in {"en-IN", "te-IN", "hi-IN"}:
@@ -510,14 +535,17 @@ async def entrypoint(ctx: agents.JobContext) -> None:
         logger.debug("Skipping background ambience audio for room %s", ctx.room.name, exc_info=True)
 
     if billing.should_failover_inbound(config.client_id):
+        state.hangup_requested = True
+        state.hangup_reason = "billing_failover"
         await session.say(
             (
                 f"Thank you for calling {config.agency.name}. "
-                f"Let me connect you directly with our team coordinator {config.agency.failover_agent_name} "
-                f"at {config.agency.failover_agent_phone} right away."
+                f"Automated reception is temporarily unavailable on this line; please reach our coordinator "
+                f"{config.agency.failover_agent_name} directly at {config.agency.failover_agent_phone}. Goodbye!"
             ),
-            allow_interruptions=True,
+            allow_interruptions=False,
         )
+        session.shutdown(drain=True)
         return
     if returning_caller is not None and returning_caller.caller_name:
         first_name = returning_caller.caller_name.split()[0]

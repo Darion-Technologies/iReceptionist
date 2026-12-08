@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import json
 import os
 import secrets
 import sqlite3
@@ -14,8 +15,9 @@ from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
 
-import psycopg
 from psycopg.rows import dict_row
+
+from ireceptionist.integrations.pg_pool import pg_connection
 
 ClientRole = Literal["client_owner", "client_manager", "rm_coordinator", "viewer"]
 GlobalRole = Literal["superadmin", "user"]
@@ -31,6 +33,9 @@ CREATE TABLE IF NOT EXISTS users (
     google_sub TEXT UNIQUE,
     global_role TEXT NOT NULL DEFAULT 'user',
     is_active INTEGER NOT NULL DEFAULT 1,
+    email_verified_at TEXT,
+    failed_login_attempts INTEGER NOT NULL DEFAULT 0,
+    locked_until TEXT,
     created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS client_memberships (
@@ -57,6 +62,7 @@ CREATE TABLE IF NOT EXISTS team_invites (
     invited_by_user_id TEXT,
     expires_at TEXT NOT NULL,
     accepted_at TEXT,
+    revoked_at TEXT,
     created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS password_reset_tokens (
@@ -64,6 +70,42 @@ CREATE TABLE IF NOT EXISTS password_reset_tokens (
     user_id TEXT NOT NULL,
     expires_at TEXT NOT NULL,
     used_at TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS email_verification_tokens (
+    token_hash TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    used_at TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS branches (
+    id TEXT PRIMARY KEY,
+    client_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    city TEXT NOT NULL DEFAULT '',
+    timezone TEXT NOT NULL DEFAULT 'Asia/Kolkata',
+    telephony_did TEXT NOT NULL DEFAULT '',
+    is_active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    UNIQUE (client_id, name)
+);
+CREATE TABLE IF NOT EXISTS departments (
+    id TEXT PRIMARY KEY,
+    client_id TEXT NOT NULL,
+    branch_id TEXT,
+    name TEXT NOT NULL,
+    escalation_phone TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    UNIQUE (client_id, name)
+);
+CREATE TABLE IF NOT EXISTS security_audit_logs (
+    id TEXT PRIMARY KEY,
+    client_id TEXT NOT NULL DEFAULT '*',
+    actor_user_id TEXT,
+    event_type TEXT NOT NULL,
+    ip_address TEXT NOT NULL DEFAULT '',
+    detail_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL
 );
 """
@@ -86,7 +128,7 @@ def verify_password(password: str, stored_hash: str) -> bool:
         _, salt_b64, digest_b64 = stored_hash.split("$", 2)
         salt = base64.b64decode(salt_b64.encode("ascii"))
         expected = base64.b64decode(digest_b64.encode("ascii"))
-    except Exception:
+    except (ValueError, TypeError):
         return False
     actual = hashlib.scrypt(password.encode("utf-8"), salt=salt, n=16384, r=8, p=1)
     return hmac.compare_digest(actual, expected)
@@ -113,6 +155,9 @@ class UserRecord:
     google_sub: str | None = None
     global_role: GlobalRole = "user"
     is_active: bool = True
+    email_verified_at: datetime | None = None
+    failed_login_attempts: int = 0
+    locked_until: datetime | None = None
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
 
@@ -144,6 +189,40 @@ class InviteRecord:
     invited_by_user_id: str | None
     expires_at: datetime
     accepted_at: datetime | None = None
+    revoked_at: datetime | None = None
+    created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+
+
+@dataclass
+class BranchRecord:
+    id: str
+    client_id: str
+    name: str
+    city: str = ""
+    timezone: str = "Asia/Kolkata"
+    telephony_did: str = ""
+    is_active: bool = True
+    created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+
+
+@dataclass
+class DepartmentRecord:
+    id: str
+    client_id: str
+    branch_id: str | None
+    name: str
+    escalation_phone: str = ""
+    created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+
+
+@dataclass
+class SecurityAuditRecord:
+    id: str
+    client_id: str
+    actor_user_id: str | None
+    event_type: str
+    ip_address: str = ""
+    detail: dict[str, Any] = field(default_factory=dict)
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
 
@@ -158,6 +237,10 @@ class AuthStorage:
         self._sessions: dict[str, SessionRecord] = {}
         self._invites: dict[str, InviteRecord] = {}
         self._reset_tokens: dict[str, dict[str, Any]] = {}
+        self._verification_tokens: dict[str, dict[str, Any]] = {}
+        self._branches: list[BranchRecord] = []
+        self._departments: list[DepartmentRecord] = []
+        self._audit_logs: list[SecurityAuditRecord] = []
 
     @property
     def is_postgres_enabled(self) -> bool:
@@ -173,10 +256,24 @@ class AuthStorage:
         conn = sqlite3.connect(str(db_file), check_same_thread=False)
         conn.row_factory = sqlite3.Row
         conn.executescript(_SQLITE_AUTH_DDL)
+        for stmt in (
+            "ALTER TABLE users ADD COLUMN email_verified_at TEXT",
+            "ALTER TABLE users ADD COLUMN failed_login_attempts INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE users ADD COLUMN locked_until TEXT",
+            "ALTER TABLE team_invites ADD COLUMN revoked_at TEXT",
+        ):
+            try:
+                conn.execute(stmt)
+            except sqlite3.OperationalError:
+                pass
         return conn
 
     @staticmethod
     def _row_to_user(r: Any, *, is_sqlite: bool = False) -> UserRecord:
+        keys = set(r.keys()) if hasattr(r, "keys") else set()
+        verified_raw = r["email_verified_at"] if "email_verified_at" in keys else None
+        failed_raw = r["failed_login_attempts"] if "failed_login_attempts" in keys else 0
+        locked_raw = r["locked_until"] if "locked_until" in keys else None
         return UserRecord(
             id=r["id"] if is_sqlite else str(r["id"]),
             email=r["email"],
@@ -186,6 +283,9 @@ class AuthStorage:
             google_sub=r["google_sub"],
             global_role=r["global_role"],
             is_active=bool(r["is_active"]) if is_sqlite else r["is_active"],
+            email_verified_at=_parse_dt(verified_raw) if verified_raw else None,
+            failed_login_attempts=int(failed_raw or 0),
+            locked_until=_parse_dt(locked_raw) if locked_raw else None,
             created_at=_parse_dt(r["created_at"]),
         )
 
@@ -212,6 +312,8 @@ class AuthStorage:
 
     @staticmethod
     def _row_to_invite(r: Any, *, is_sqlite: bool = False) -> InviteRecord:
+        keys = set(r.keys()) if hasattr(r, "keys") else set()
+        revoked_raw = r["revoked_at"] if "revoked_at" in keys else None
         return InviteRecord(
             token=r["token"],
             client_id=r["client_id"],
@@ -224,6 +326,7 @@ class AuthStorage:
             ),
             expires_at=_parse_dt(r["expires_at"]),
             accepted_at=_parse_dt(r["accepted_at"]) if r["accepted_at"] else None,
+            revoked_at=_parse_dt(revoked_raw) if revoked_raw else None,
             created_at=_parse_dt(r["created_at"]),
         )
 
@@ -243,7 +346,11 @@ class AuthStorage:
 
         if self.is_postgres_enabled:
             with (
-                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                pg_connection(
+                    self._database_url,
+                    row_factory=dict_row,
+                    tenant_id="*",
+                ) as conn,
                 conn.cursor() as cur,
             ):
                 cur.execute(
@@ -300,7 +407,11 @@ class AuthStorage:
         norm_email = email.strip().lower()
         if self.is_postgres_enabled:
             with (
-                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                pg_connection(
+                    self._database_url,
+                    row_factory=dict_row,
+                    tenant_id="*",
+                ) as conn,
                 conn.cursor() as cur,
             ):
                 cur.execute("SELECT * FROM users WHERE email = %s", (norm_email,))
@@ -315,7 +426,11 @@ class AuthStorage:
     def get_user_by_id(self, user_id: str) -> UserRecord | None:
         if self.is_postgres_enabled:
             with (
-                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                pg_connection(
+                    self._database_url,
+                    row_factory=dict_row,
+                    tenant_id="*",
+                ) as conn,
                 conn.cursor() as cur,
             ):
                 cur.execute("SELECT * FROM users WHERE id = %s::uuid", (user_id,))
@@ -331,7 +446,7 @@ class AuthStorage:
         if not google_sub:
             return
         if self.is_postgres_enabled:
-            with psycopg.connect(self._database_url) as conn, conn.cursor() as cur:
+            with pg_connection(self._database_url, tenant_id="*") as conn, conn.cursor() as cur:
                 cur.execute("UPDATE users SET google_sub = %s WHERE id = %s::uuid", (google_sub, user_id))
                 conn.commit()
             return
@@ -353,7 +468,11 @@ class AuthStorage:
         new_phone = phone.strip() if phone is not None else user.phone
         if self.is_postgres_enabled:
             with (
-                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                pg_connection(
+                    self._database_url,
+                    row_factory=dict_row,
+                    tenant_id="*",
+                ) as conn,
                 conn.cursor() as cur,
             ):
                 cur.execute(
@@ -378,7 +497,7 @@ class AuthStorage:
     def update_password(self, user_id: str, new_password: str) -> bool:
         pw_hash = hash_password(new_password)
         if self.is_postgres_enabled:
-            with psycopg.connect(self._database_url) as conn, conn.cursor() as cur:
+            with pg_connection(self._database_url, tenant_id="*") as conn, conn.cursor() as cur:
                 cur.execute("UPDATE users SET password_hash = %s WHERE id = %s::uuid", (pw_hash, user_id))
                 conn.commit()
                 return cur.rowcount > 0
@@ -398,7 +517,11 @@ class AuthStorage:
         now = datetime.now(UTC)
         if self.is_postgres_enabled:
             with (
-                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                pg_connection(
+                    self._database_url,
+                    row_factory=dict_row,
+                    tenant_id=client_id,
+                ) as conn,
                 conn.cursor() as cur,
             ):
                 cur.execute(
@@ -441,7 +564,11 @@ class AuthStorage:
     def list_memberships_for_user(self, user_id: str) -> list[MembershipRecord]:
         if self.is_postgres_enabled:
             with (
-                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                pg_connection(
+                    self._database_url,
+                    row_factory=dict_row,
+                    tenant_id="*",
+                ) as conn,
                 conn.cursor() as cur,
             ):
                 cur.execute(
@@ -461,7 +588,11 @@ class AuthStorage:
     def list_members_for_client(self, client_id: str) -> list[dict[str, Any]]:
         if self.is_postgres_enabled:
             with (
-                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                pg_connection(
+                    self._database_url,
+                    row_factory=dict_row,
+                    tenant_id=client_id,
+                ) as conn,
                 conn.cursor() as cur,
             ):
                 cur.execute(
@@ -528,7 +659,11 @@ class AuthStorage:
 
         if self.is_postgres_enabled:
             with (
-                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                pg_connection(
+                    self._database_url,
+                    row_factory=dict_row,
+                    tenant_id="*",
+                ) as conn,
                 conn.cursor() as cur,
             ):
                 cur.execute(
@@ -573,7 +708,11 @@ class AuthStorage:
 
         if self.is_postgres_enabled:
             with (
-                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                pg_connection(
+                    self._database_url,
+                    row_factory=dict_row,
+                    tenant_id="*",
+                ) as conn,
                 conn.cursor() as cur,
             ):
                 cur.execute("SELECT * FROM user_sessions WHERE id = %s", (token_hash,))
@@ -603,7 +742,7 @@ class AuthStorage:
         token_hash = _hash_session_token(raw_token)
         now = datetime.now(UTC)
         if self.is_postgres_enabled:
-            with psycopg.connect(self._database_url) as conn, conn.cursor() as cur:
+            with pg_connection(self._database_url, tenant_id="*") as conn, conn.cursor() as cur:
                 cur.execute("UPDATE user_sessions SET revoked_at = %s WHERE id = %s", (now, token_hash))
                 conn.commit()
             return
@@ -621,7 +760,7 @@ class AuthStorage:
     def revoke_all_user_sessions(self, user_id: str) -> None:
         now = datetime.now(UTC)
         if self.is_postgres_enabled:
-            with psycopg.connect(self._database_url) as conn, conn.cursor() as cur:
+            with pg_connection(self._database_url, tenant_id="*") as conn, conn.cursor() as cur:
                 cur.execute(
                     "UPDATE user_sessions SET revoked_at = %s WHERE user_id = %s::uuid AND revoked_at IS NULL",
                     (now, user_id),
@@ -654,7 +793,11 @@ class AuthStorage:
         norm_email = email.strip().lower()
         if self.is_postgres_enabled:
             with (
-                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                pg_connection(
+                    self._database_url,
+                    row_factory=dict_row,
+                    tenant_id=client_id,
+                ) as conn,
                 conn.cursor() as cur,
             ):
                 cur.execute(
@@ -694,7 +837,11 @@ class AuthStorage:
     def get_invite(self, token: str) -> InviteRecord | None:
         if self.is_postgres_enabled:
             with (
-                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                pg_connection(
+                    self._database_url,
+                    row_factory=dict_row,
+                    tenant_id="*",
+                ) as conn,
                 conn.cursor() as cur,
             ):
                 cur.execute("SELECT * FROM team_invites WHERE token = %s", (token,))
@@ -709,7 +856,7 @@ class AuthStorage:
     def mark_invite_accepted(self, token: str) -> None:
         now = datetime.now(UTC)
         if self.is_postgres_enabled:
-            with psycopg.connect(self._database_url) as conn, conn.cursor() as cur:
+            with pg_connection(self._database_url, tenant_id="*") as conn, conn.cursor() as cur:
                 cur.execute("UPDATE team_invites SET accepted_at = %s WHERE token = %s", (now, token))
                 conn.commit()
             return
@@ -746,7 +893,7 @@ class AuthStorage:
         now = datetime.now(UTC)
         expires_at = now + timedelta(minutes=ttl_minutes)
         if self.is_postgres_enabled:
-            with psycopg.connect(self._database_url) as conn, conn.cursor() as cur:
+            with pg_connection(self._database_url, tenant_id="*") as conn, conn.cursor() as cur:
                 cur.execute(
                     """
                     INSERT INTO password_reset_tokens (token_hash, user_id, expires_at, created_at)
@@ -785,7 +932,11 @@ class AuthStorage:
 
         if self.is_postgres_enabled:
             with (
-                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                pg_connection(
+                    self._database_url,
+                    row_factory=dict_row,
+                    tenant_id="*",
+                ) as conn,
                 conn.cursor() as cur,
             ):
                 cur.execute(
@@ -823,5 +974,568 @@ class AuthStorage:
         if not user_id:
             return False
         self.update_password(user_id, new_password)
+        self.reset_failed_logins(user_id)
         self.revoke_all_user_sessions(user_id)
         return True
+
+    def record_failed_login(
+        self,
+        user_id: str,
+        *,
+        max_attempts: int = 5,
+        lockout_minutes: int = 15,
+    ) -> tuple[int, datetime | None]:
+        """Increment failed login attempts and lock the account when threshold is reached."""
+        now = datetime.now(UTC)
+        lock_target = now + timedelta(minutes=lockout_minutes)
+        if self.is_postgres_enabled:
+            with (
+                pg_connection(self._database_url, row_factory=dict_row, tenant_id="*") as conn,
+                conn.cursor() as cur,
+            ):
+                cur.execute(
+                    """
+                    UPDATE users
+                    SET failed_login_attempts = failed_login_attempts + 1,
+                        locked_until = CASE
+                            WHEN failed_login_attempts + 1 >= %s THEN %s
+                            ELSE locked_until
+                        END
+                    WHERE id = %s::uuid
+                    RETURNING failed_login_attempts, locked_until
+                    """,
+                    (max_attempts, lock_target, user_id),
+                )
+                row = cur.fetchone()
+                conn.commit()
+                if not row:
+                    return 0, None
+                return int(row["failed_login_attempts"]), (
+                    _parse_dt(row["locked_until"]) if row["locked_until"] else None
+                )
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                row = conn.execute(
+                    "SELECT failed_login_attempts, locked_until FROM users WHERE id = ?",
+                    (user_id,),
+                ).fetchone()
+                if not row:
+                    return 0, None
+                attempts = int(row["failed_login_attempts"] or 0) + 1
+                locked = lock_target if attempts >= max_attempts else (
+                    _parse_dt(row["locked_until"]) if row["locked_until"] else None
+                )
+                conn.execute(
+                    "UPDATE users SET failed_login_attempts = ?, locked_until = ? WHERE id = ?",
+                    (attempts, locked.isoformat() if locked else None, user_id),
+                )
+                conn.commit()
+                return attempts, locked
+        rec = self._users.get(user_id)
+        if rec is None:
+            return 0, None
+        rec.failed_login_attempts += 1
+        if rec.failed_login_attempts >= max_attempts:
+            rec.locked_until = lock_target
+        return rec.failed_login_attempts, rec.locked_until
+
+    def reset_failed_logins(self, user_id: str) -> None:
+        """Clear failed login counter and temporary lockout after a valid sign-in."""
+        if self.is_postgres_enabled:
+            with pg_connection(self._database_url, tenant_id="*") as conn, conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE users SET failed_login_attempts = 0, locked_until = NULL WHERE id = %s::uuid",
+                    (user_id,),
+                )
+                conn.commit()
+            return
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                conn.execute(
+                    "UPDATE users SET failed_login_attempts = 0, locked_until = NULL WHERE id = ?",
+                    (user_id,),
+                )
+                conn.commit()
+            return
+        if user_id in self._users:
+            self._users[user_id].failed_login_attempts = 0
+            self._users[user_id].locked_until = None
+
+    def mark_email_verified(self, user_id: str) -> None:
+        now = datetime.now(UTC)
+        if self.is_postgres_enabled:
+            with pg_connection(self._database_url, tenant_id="*") as conn, conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE users SET email_verified_at = COALESCE(email_verified_at, %s) WHERE id = %s::uuid",
+                    (now, user_id),
+                )
+                conn.commit()
+            return
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                conn.execute(
+                    "UPDATE users SET email_verified_at = COALESCE(email_verified_at, ?) WHERE id = ?",
+                    (now.isoformat(), user_id),
+                )
+                conn.commit()
+            return
+        if user_id in self._users and self._users[user_id].email_verified_at is None:
+            self._users[user_id].email_verified_at = now
+
+    def create_email_verification_token(self, user_id: str, *, ttl_hours: int = 24) -> str:
+        raw_token = secrets.token_urlsafe(32)
+        token_hash = _hash_session_token(raw_token)
+        now = datetime.now(UTC)
+        expires_at = now + timedelta(hours=ttl_hours)
+        if self.is_postgres_enabled:
+            with pg_connection(self._database_url, tenant_id="*") as conn, conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO email_verification_tokens (token_hash, user_id, expires_at, created_at)
+                    VALUES (%s, %s::uuid, %s, %s)
+                    """,
+                    (token_hash, user_id, expires_at, now),
+                )
+                conn.commit()
+        elif self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO email_verification_tokens (token_hash, user_id, expires_at, created_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (token_hash, user_id, expires_at.isoformat(), now.isoformat()),
+                )
+                conn.commit()
+        else:
+            self._verification_tokens[token_hash] = {
+                "user_id": user_id,
+                "expires_at": expires_at,
+                "used_at": None,
+            }
+        return raw_token
+
+    def verify_email_token(self, raw_token: str) -> UserRecord | None:
+        if not raw_token:
+            return None
+        token_hash = _hash_session_token(raw_token.strip())
+        now = datetime.now(UTC)
+        user_id: str | None = None
+        if self.is_postgres_enabled:
+            with (
+                pg_connection(self._database_url, row_factory=dict_row, tenant_id="*") as conn,
+                conn.cursor() as cur,
+            ):
+                cur.execute(
+                    """
+                    UPDATE email_verification_tokens
+                    SET used_at = %s
+                    WHERE token_hash = %s AND used_at IS NULL AND expires_at > %s
+                    RETURNING user_id
+                    """,
+                    (now, token_hash, now),
+                )
+                row = cur.fetchone()
+                conn.commit()
+                if row:
+                    user_id = str(row["user_id"])
+        elif self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                row = conn.execute(
+                    "SELECT user_id, expires_at, used_at FROM email_verification_tokens WHERE token_hash = ?",
+                    (token_hash,),
+                ).fetchone()
+                if row and row["used_at"] is None and _parse_dt(row["expires_at"]) > now:
+                    conn.execute(
+                        "UPDATE email_verification_tokens SET used_at = ? WHERE token_hash = ? AND used_at IS NULL",
+                        (now.isoformat(), token_hash),
+                    )
+                    conn.commit()
+                    user_id = str(row["user_id"])
+        else:
+            rec = self._verification_tokens.get(token_hash)
+            if rec and rec["used_at"] is None and rec["expires_at"] > now:
+                rec["used_at"] = now
+                user_id = str(rec["user_id"])
+
+        if not user_id:
+            return None
+        self.mark_email_verified(user_id)
+        return self.get_user_by_id(user_id)
+
+    def list_invites_for_client(self, client_id: str) -> list[InviteRecord]:
+        if self.is_postgres_enabled:
+            with (
+                pg_connection(self._database_url, row_factory=dict_row, tenant_id=client_id) as conn,
+                conn.cursor() as cur,
+            ):
+                cur.execute(
+                    "SELECT * FROM team_invites WHERE client_id = %s ORDER BY created_at DESC LIMIT 100",
+                    (client_id,),
+                )
+                return [self._row_to_invite(r) for r in cur.fetchall()]
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                rows = conn.execute(
+                    "SELECT * FROM team_invites WHERE client_id = ? ORDER BY created_at DESC LIMIT 100",
+                    (client_id,),
+                ).fetchall()
+                return [self._row_to_invite(r, is_sqlite=True) for r in rows]
+        items = [inv for inv in self._invites.values() if inv.client_id == client_id]
+        return sorted(items, key=lambda i: i.created_at, reverse=True)
+
+    def revoke_invite(self, client_id: str, token: str) -> bool:
+        now = datetime.now(UTC)
+        if self.is_postgres_enabled:
+            with pg_connection(self._database_url, tenant_id=client_id) as conn, conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE team_invites
+                    SET revoked_at = %s
+                    WHERE client_id = %s AND token = %s AND accepted_at IS NULL AND revoked_at IS NULL
+                    """,
+                    (now, client_id, token),
+                )
+                conn.commit()
+                return (cur.rowcount or 0) > 0
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                cur = conn.execute(
+                    """
+                    UPDATE team_invites
+                    SET revoked_at = ?
+                    WHERE client_id = ? AND token = ? AND accepted_at IS NULL AND revoked_at IS NULL
+                    """,
+                    (now.isoformat(), client_id, token),
+                )
+                conn.commit()
+                return cur.rowcount > 0
+        inv = self._invites.get(token)
+        if inv and inv.client_id == client_id and inv.accepted_at is None and inv.revoked_at is None:
+            inv.revoked_at = now
+            return True
+        return False
+
+    def create_branch(
+        self,
+        *,
+        client_id: str,
+        name: str,
+        city: str = "",
+        timezone: str = "Asia/Kolkata",
+        telephony_did: str = "",
+    ) -> BranchRecord:
+        bid = str(uuid4())
+        now = datetime.now(UTC)
+        clean_name = name.strip()
+        if self.is_postgres_enabled:
+            with (
+                pg_connection(self._database_url, row_factory=dict_row, tenant_id=client_id) as conn,
+                conn.cursor() as cur,
+            ):
+                cur.execute(
+                    """
+                    INSERT INTO branches (id, client_id, name, city, timezone, telephony_did, is_active, created_at)
+                    VALUES (%s::uuid, %s, %s, %s, %s, %s, TRUE, %s)
+                    RETURNING *
+                    """,
+                    (bid, client_id, clean_name, city.strip(), timezone.strip() or "Asia/Kolkata", telephony_did.strip(), now),
+                )
+                r = cur.fetchone()
+                conn.commit()
+                return BranchRecord(
+                    id=str(r["id"]),
+                    client_id=r["client_id"],
+                    name=r["name"],
+                    city=r["city"] or "",
+                    timezone=r["timezone"],
+                    telephony_did=r["telephony_did"] or "",
+                    is_active=bool(r["is_active"]),
+                    created_at=_parse_dt(r["created_at"]),
+                )
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO branches (id, client_id, name, city, timezone, telephony_did, is_active, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+                    """,
+                    (bid, client_id, clean_name, city.strip(), timezone.strip() or "Asia/Kolkata", telephony_did.strip(), now.isoformat()),
+                )
+                conn.commit()
+        rec = BranchRecord(
+            id=bid,
+            client_id=client_id,
+            name=clean_name,
+            city=city.strip(),
+            timezone=timezone.strip() or "Asia/Kolkata",
+            telephony_did=telephony_did.strip(),
+            created_at=now,
+        )
+        if not self.is_sqlite_enabled:
+            self._branches.append(rec)
+        return rec
+
+    def list_branches(self, client_id: str) -> list[BranchRecord]:
+        if self.is_postgres_enabled:
+            with (
+                pg_connection(self._database_url, row_factory=dict_row, tenant_id=client_id) as conn,
+                conn.cursor() as cur,
+            ):
+                cur.execute(
+                    "SELECT * FROM branches WHERE client_id = %s ORDER BY created_at ASC",
+                    (client_id,),
+                )
+                return [
+                    BranchRecord(
+                        id=str(r["id"]),
+                        client_id=r["client_id"],
+                        name=r["name"],
+                        city=r["city"] or "",
+                        timezone=r["timezone"],
+                        telephony_did=r["telephony_did"] or "",
+                        is_active=bool(r["is_active"]),
+                        created_at=_parse_dt(r["created_at"]),
+                    )
+                    for r in cur.fetchall()
+                ]
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                rows = conn.execute(
+                    "SELECT * FROM branches WHERE client_id = ? ORDER BY created_at ASC",
+                    (client_id,),
+                ).fetchall()
+                return [
+                    BranchRecord(
+                        id=r["id"],
+                        client_id=r["client_id"],
+                        name=r["name"],
+                        city=r["city"] or "",
+                        timezone=r["timezone"],
+                        telephony_did=r["telephony_did"] or "",
+                        is_active=bool(r["is_active"]),
+                        created_at=_parse_dt(r["created_at"]),
+                    )
+                    for r in rows
+                ]
+        return [b for b in self._branches if b.client_id == client_id]
+
+    def create_department(
+        self,
+        *,
+        client_id: str,
+        name: str,
+        branch_id: str | None = None,
+        escalation_phone: str = "",
+    ) -> DepartmentRecord:
+        did = str(uuid4())
+        now = datetime.now(UTC)
+        clean_name = name.strip()
+        clean_branch = branch_id.strip() if branch_id else None
+        if clean_branch == "":
+            clean_branch = None
+        if self.is_postgres_enabled:
+            with (
+                pg_connection(self._database_url, row_factory=dict_row, tenant_id=client_id) as conn,
+                conn.cursor() as cur,
+            ):
+                cur.execute(
+                    """
+                    INSERT INTO departments (id, client_id, branch_id, name, escalation_phone, created_at)
+                    VALUES (%s::uuid, %s, %s::uuid, %s, %s, %s)
+                    RETURNING *
+                    """,
+                    (did, client_id, clean_branch, clean_name, escalation_phone.strip(), now),
+                )
+                r = cur.fetchone()
+                conn.commit()
+                return DepartmentRecord(
+                    id=str(r["id"]),
+                    client_id=r["client_id"],
+                    branch_id=str(r["branch_id"]) if r["branch_id"] else None,
+                    name=r["name"],
+                    escalation_phone=r["escalation_phone"] or "",
+                    created_at=_parse_dt(r["created_at"]),
+                )
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO departments (id, client_id, branch_id, name, escalation_phone, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (did, client_id, clean_branch, clean_name, escalation_phone.strip(), now.isoformat()),
+                )
+                conn.commit()
+        rec = DepartmentRecord(
+            id=did,
+            client_id=client_id,
+            branch_id=clean_branch,
+            name=clean_name,
+            escalation_phone=escalation_phone.strip(),
+            created_at=now,
+        )
+        if not self.is_sqlite_enabled:
+            self._departments.append(rec)
+        return rec
+
+    def list_departments(self, client_id: str) -> list[DepartmentRecord]:
+        if self.is_postgres_enabled:
+            with (
+                pg_connection(self._database_url, row_factory=dict_row, tenant_id=client_id) as conn,
+                conn.cursor() as cur,
+            ):
+                cur.execute(
+                    "SELECT * FROM departments WHERE client_id = %s ORDER BY created_at ASC",
+                    (client_id,),
+                )
+                return [
+                    DepartmentRecord(
+                        id=str(r["id"]),
+                        client_id=r["client_id"],
+                        branch_id=str(r["branch_id"]) if r["branch_id"] else None,
+                        name=r["name"],
+                        escalation_phone=r["escalation_phone"] or "",
+                        created_at=_parse_dt(r["created_at"]),
+                    )
+                    for r in cur.fetchall()
+                ]
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                rows = conn.execute(
+                    "SELECT * FROM departments WHERE client_id = ? ORDER BY created_at ASC",
+                    (client_id,),
+                ).fetchall()
+                return [
+                    DepartmentRecord(
+                        id=r["id"],
+                        client_id=r["client_id"],
+                        branch_id=r["branch_id"],
+                        name=r["name"],
+                        escalation_phone=r["escalation_phone"] or "",
+                        created_at=_parse_dt(r["created_at"]),
+                    )
+                    for r in rows
+                ]
+        return [d for d in self._departments if d.client_id == client_id]
+
+    def log_security_event(
+        self,
+        *,
+        event_type: str,
+        client_id: str = "*",
+        actor_user_id: str | None = None,
+        ip_address: str = "",
+        detail: dict[str, Any] | None = None,
+    ) -> SecurityAuditRecord:
+        eid = str(uuid4())
+        now = datetime.now(UTC)
+        payload = detail or {}
+        if self.is_postgres_enabled:
+            with (
+                pg_connection(self._database_url, row_factory=dict_row, tenant_id=client_id or "*") as conn,
+                conn.cursor() as cur,
+            ):
+                cur.execute(
+                    """
+                    INSERT INTO security_audit_logs (
+                        id, client_id, actor_user_id, event_type, ip_address, detail, created_at
+                    ) VALUES (%s::uuid, %s, %s::uuid, %s, %s, %s::jsonb, %s)
+                    RETURNING *
+                    """,
+                    (eid, client_id or "*", actor_user_id, event_type, ip_address[:64], json.dumps(payload), now),
+                )
+                r = cur.fetchone()
+                conn.commit()
+                return SecurityAuditRecord(
+                    id=str(r["id"]),
+                    client_id=r["client_id"],
+                    actor_user_id=str(r["actor_user_id"]) if r["actor_user_id"] else None,
+                    event_type=r["event_type"],
+                    ip_address=r["ip_address"] or "",
+                    detail=dict(r["detail"] or {}),
+                    created_at=_parse_dt(r["created_at"]),
+                )
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO security_audit_logs (
+                        id, client_id, actor_user_id, event_type, ip_address, detail_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (eid, client_id or "*", actor_user_id, event_type, ip_address[:64], json.dumps(payload), now.isoformat()),
+                )
+                conn.commit()
+        rec = SecurityAuditRecord(
+            id=eid,
+            client_id=client_id or "*",
+            actor_user_id=actor_user_id,
+            event_type=event_type,
+            ip_address=ip_address[:64],
+            detail=payload,
+            created_at=now,
+        )
+        if not self.is_sqlite_enabled:
+            self._audit_logs.append(rec)
+        return rec
+
+    def list_security_events(
+        self,
+        *,
+        client_id: str | None = None,
+        limit: int = 100,
+    ) -> list[SecurityAuditRecord]:
+        if self.is_postgres_enabled:
+            with (
+                pg_connection(self._database_url, row_factory=dict_row, tenant_id=client_id or "*") as conn,
+                conn.cursor() as cur,
+            ):
+                if client_id:
+                    cur.execute(
+                        "SELECT * FROM security_audit_logs WHERE client_id = %s ORDER BY created_at DESC LIMIT %s",
+                        (client_id, limit),
+                    )
+                else:
+                    cur.execute(
+                        "SELECT * FROM security_audit_logs ORDER BY created_at DESC LIMIT %s",
+                        (limit,),
+                    )
+                return [
+                    SecurityAuditRecord(
+                        id=str(r["id"]),
+                        client_id=r["client_id"],
+                        actor_user_id=str(r["actor_user_id"]) if r["actor_user_id"] else None,
+                        event_type=r["event_type"],
+                        ip_address=r["ip_address"] or "",
+                        detail=dict(r["detail"] or {}),
+                        created_at=_parse_dt(r["created_at"]),
+                    )
+                    for r in cur.fetchall()
+                ]
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                if client_id:
+                    rows = conn.execute(
+                        "SELECT * FROM security_audit_logs WHERE client_id = ? ORDER BY created_at DESC LIMIT ?",
+                        (client_id, limit),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT * FROM security_audit_logs ORDER BY created_at DESC LIMIT ?",
+                        (limit,),
+                    ).fetchall()
+                return [
+                    SecurityAuditRecord(
+                        id=r["id"],
+                        client_id=r["client_id"],
+                        actor_user_id=r["actor_user_id"],
+                        event_type=r["event_type"],
+                        ip_address=r["ip_address"] or "",
+                        detail=json.loads(r["detail_json"] or "{}"),
+                        created_at=_parse_dt(r["created_at"]),
+                    )
+                    for r in rows
+                ]
+        items = [a for a in self._audit_logs if not client_id or a.client_id == client_id]
+        return list(reversed(items[-limit:]))

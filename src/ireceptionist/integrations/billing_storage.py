@@ -7,12 +7,15 @@ import math
 import sqlite3
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
 
 import psycopg
 from psycopg.rows import dict_row
+
+from ireceptionist.integrations.pg_pool import pg_connection
 
 PlanCode = Literal["pilot", "starter", "growth", "enterprise"]
 BillingCycle = Literal["monthly", "annual"]
@@ -118,7 +121,18 @@ CREATE TABLE IF NOT EXISTS billing_alerts (
     detail TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS webhook_events (
+    id TEXT PRIMARY KEY,
+    provider TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    event_name TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
 """
+
+
+def _money(value: float | Decimal) -> float:
+    return float(Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
 
 def _parse_dt(value: Any) -> datetime:
@@ -263,7 +277,11 @@ class BillingStorage:
 
         if self.is_postgres_enabled:
             with (
-                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                pg_connection(
+                    self._database_url,
+                    row_factory=dict_row,
+                    tenant_id=client_id,
+                ) as conn,
                 conn.cursor() as cur,
             ):
                 cur.execute(
@@ -376,7 +394,11 @@ class BillingStorage:
 
         if self.is_postgres_enabled:
             with (
-                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                pg_connection(
+                    self._database_url,
+                    row_factory=dict_row,
+                    tenant_id=client_id,
+                ) as conn,
                 conn.cursor() as cur,
             ):
                 cur.execute(
@@ -453,7 +475,11 @@ class BillingStorage:
     def list_usage_events(self, client_id: str, limit: int = 50) -> list[UsageEventRecord]:
         if self.is_postgres_enabled:
             with (
-                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                pg_connection(
+                    self._database_url,
+                    row_factory=dict_row,
+                    tenant_id=client_id,
+                ) as conn,
                 conn.cursor() as cur,
             ):
                 cur.execute(
@@ -474,15 +500,69 @@ class BillingStorage:
     def _period_totals(
         self, client_id: str, period_start: datetime, period_end: datetime
     ) -> tuple[float, float, float, float]:
+        if self.is_postgres_enabled:
+            with (
+                pg_connection(
+                    self._database_url,
+                    row_factory=dict_row,
+                    tenant_id=client_id,
+                ) as conn,
+                conn.cursor() as cur,
+            ):
+                cur.execute(
+                    """
+                    SELECT
+                        COALESCE(SUM(CASE WHEN metric_type = 'voice_minute' THEN quantity ELSE 0 END), 0) AS voice_mins,
+                        COALESCE(SUM(CASE WHEN metric_type = 'whatsapp_msg' THEN quantity ELSE 0 END), 0) AS wa_msgs,
+                        COALESCE(SUM(CASE WHEN metric_type = 'sms_msg' THEN quantity ELSE 0 END), 0) AS sms_msgs,
+                        COALESCE(SUM(amount_inr), 0) AS overage_inr
+                    FROM usage_ledger
+                    WHERE client_id = %s
+                      AND recorded_at >= %s
+                      AND recorded_at <= %s
+                    """,
+                    (client_id, period_start, period_end),
+                )
+                r = cur.fetchone() or {}
+                return (
+                    float(r.get("voice_mins") or 0.0),
+                    float(r.get("wa_msgs") or 0.0),
+                    float(r.get("sms_msgs") or 0.0),
+                    _money(r.get("overage_inr") or 0.0),
+                )
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                rows = conn.execute(
+                    "SELECT metric_type, quantity, amount_inr, recorded_at FROM usage_ledger WHERE client_id = ?",
+                    (client_id,),
+                ).fetchall()
+                voice_mins = 0.0
+                wa_msgs = 0.0
+                sms_msgs = 0.0
+                overage_dec = Decimal("0.00")
+                for r in rows:
+                    rec_dt = _parse_dt(r["recorded_at"])
+                    if not (period_start <= rec_dt <= period_end):
+                        continue
+                    mt = r["metric_type"]
+                    qty = float(r["quantity"])
+                    if mt == "voice_minute":
+                        voice_mins += qty
+                    elif mt == "whatsapp_msg":
+                        wa_msgs += qty
+                    elif mt == "sms_msg":
+                        sms_msgs += qty
+                    overage_dec += Decimal(str(r["amount_inr"]))
+                return voice_mins, wa_msgs, sms_msgs, float(overage_dec.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
         events = [
             e
-            for e in self.list_usage_events(client_id, limit=5000)
-            if period_start <= e.recorded_at <= period_end
+            for e in self._events
+            if e.client_id == client_id and period_start <= e.recorded_at <= period_end
         ]
         voice_mins = sum(e.quantity for e in events if e.metric_type == "voice_minute")
         wa_msgs = sum(e.quantity for e in events if e.metric_type == "whatsapp_msg")
         sms_msgs = sum(e.quantity for e in events if e.metric_type == "sms_msg")
-        overage_inr = sum(e.amount_inr for e in events)
+        overage_inr = _money(sum(Decimal(str(e.amount_inr)) for e in events))
         return voice_mins, wa_msgs, sms_msgs, overage_inr
 
     def record_usage_event(
@@ -516,13 +596,17 @@ class BillingStorage:
             remaining = max(0.0, float(sub.included_notifications) - (wa_msgs + sms_msgs))
             billable_overage_qty = max(0.0, quantity - remaining)
 
-        amount_inr = round(billable_overage_qty * unit_rate, 2)
+        amount_inr = _money(Decimal(str(billable_overage_qty)) * Decimal(str(unit_rate)))
         now = datetime.now(UTC)
         meta = metadata or {}
 
         if self.is_postgres_enabled:
             with (
-                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                pg_connection(
+                    self._database_url,
+                    row_factory=dict_row,
+                    tenant_id=client_id,
+                ) as conn,
                 conn.cursor() as cur,
             ):
                 cur.execute(
@@ -719,7 +803,11 @@ class BillingStorage:
         max_seq = 0
         if self.is_postgres_enabled:
             with (
-                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                pg_connection(
+                    self._database_url,
+                    row_factory=dict_row,
+                    tenant_id="*",
+                ) as conn,
                 conn.cursor() as cur,
             ):
                 cur.execute(
@@ -765,9 +853,18 @@ class BillingStorage:
         sub = self.get_or_create_subscription(client_id)
         p_start = period_start or sub.current_period_start.date().isoformat()
         p_end = period_end or sub.current_period_end.date().isoformat()
-        subtotal = round(max(0.0, float(subtotal_inr)), 2)
-        gst = round(subtotal * 0.18, 2)
-        total = round(subtotal + gst, 2)
+        subtotal_dec = Decimal(str(max(0.0, float(subtotal_inr)))).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
+        gst_dec = (subtotal_dec * Decimal("0.18")).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
+        total_dec = (subtotal_dec + gst_dec).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
+        subtotal = float(subtotal_dec)
+        gst = float(gst_dec)
+        total = float(total_dec)
         inv_id = str(uuid4())
         now = datetime.now(UTC)
         pdf_url = f"/api/v1/invoices/{inv_id}/receipt"
@@ -777,7 +874,11 @@ class BillingStorage:
                 inv_num = self._next_invoice_number(offset=attempt, now=now)
                 try:
                     with (
-                        psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                        pg_connection(
+                            self._database_url,
+                            row_factory=dict_row,
+                            tenant_id=client_id,
+                        ) as conn,
                         conn.cursor() as cur,
                     ):
                         cur.execute(
@@ -839,7 +940,11 @@ class BillingStorage:
     def list_invoices(self, client_id: str | None = None, limit: int = 50) -> list[InvoiceRecord]:
         if self.is_postgres_enabled:
             with (
-                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                pg_connection(
+                    self._database_url,
+                    row_factory=dict_row,
+                    tenant_id=client_id or "*",
+                ) as conn,
                 conn.cursor() as cur,
             ):
                 if client_id:
@@ -868,7 +973,11 @@ class BillingStorage:
     def get_invoice(self, invoice_id: str) -> InvoiceRecord | None:
         if self.is_postgres_enabled:
             with (
-                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                pg_connection(
+                    self._database_url,
+                    row_factory=dict_row,
+                    tenant_id="*",
+                ) as conn,
                 conn.cursor() as cur,
             ):
                 cur.execute("SELECT * FROM invoices WHERE id = %s::uuid", (invoice_id,))
@@ -885,7 +994,11 @@ class BillingStorage:
     ) -> InvoiceRecord | None:
         if self.is_postgres_enabled:
             with (
-                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                pg_connection(
+                    self._database_url,
+                    row_factory=dict_row,
+                    tenant_id="*",
+                ) as conn,
                 conn.cursor() as cur,
             ):
                 cur.execute(
@@ -934,7 +1047,11 @@ class BillingStorage:
         now = datetime.now(UTC)
         if self.is_postgres_enabled:
             with (
-                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                pg_connection(
+                    self._database_url,
+                    row_factory=dict_row,
+                    tenant_id=client_id,
+                ) as conn,
                 conn.cursor() as cur,
             ):
                 cur.execute(
@@ -976,7 +1093,11 @@ class BillingStorage:
             return None
         if self.is_postgres_enabled:
             with (
-                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                pg_connection(
+                    self._database_url,
+                    row_factory=dict_row,
+                    tenant_id="*",
+                ) as conn,
                 conn.cursor() as cur,
             ):
                 cur.execute(
@@ -1009,7 +1130,7 @@ class BillingStorage:
         now = datetime.now(UTC)
         alert_id = str(uuid4())
         if self.is_postgres_enabled:
-            with psycopg.connect(self._database_url) as conn, conn.cursor() as cur:
+            with pg_connection(self._database_url, tenant_id=client_id) as conn, conn.cursor() as cur:
                 cur.execute(
                     """
                     INSERT INTO billing_alerts (id, client_id, alert_type, idempotency_key, detail, created_at)
@@ -1046,4 +1167,45 @@ class BillingStorage:
                 "created_at": now.isoformat(),
             }
         )
+        return True
+
+    def record_webhook_event_once(
+        self,
+        *,
+        provider: str,
+        idempotency_key: str,
+        event_name: str = "",
+    ) -> bool:
+        """Record an idempotent external webhook event; returns True only on first delivery."""
+        now = datetime.now(UTC)
+        ev_id = str(uuid4())
+        if self.is_postgres_enabled:
+            with pg_connection(self._database_url, tenant_id="*") as conn, conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO webhook_events (id, provider, idempotency_key, event_name, created_at)
+                    VALUES (%s::uuid, %s, %s, %s, %s)
+                    ON CONFLICT (idempotency_key) DO NOTHING
+                    RETURNING id
+                    """,
+                    (ev_id, provider, idempotency_key, event_name, now),
+                )
+                inserted = cur.fetchone() is not None
+                conn.commit()
+                return inserted
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                cur = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO webhook_events (id, provider, idempotency_key, event_name, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (ev_id, provider, idempotency_key, event_name, now.isoformat()),
+                )
+                conn.commit()
+                return cur.rowcount > 0
+        mem_key = f"wh:{idempotency_key}"
+        if mem_key in self._seen_alert_keys:
+            return False
+        self._seen_alert_keys.add(mem_key)
         return True

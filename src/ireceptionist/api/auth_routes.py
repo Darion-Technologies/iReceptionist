@@ -8,6 +8,7 @@ import logging
 import re
 import secrets
 import smtplib
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.message import EmailMessage
@@ -45,8 +46,9 @@ from ireceptionist.integrations.google_oauth import (
     build_google_login_url,
     create_signed_state,
     exchange_login_code,
+    generate_pkce_pair,
     is_google_oauth_configured,
-    verify_signed_state,
+    verify_signed_state_with_pkce,
 )
 from ireceptionist.settings import AppSettings, get_settings
 
@@ -160,6 +162,8 @@ def _serialize_user(user: UserRecord, memberships: list[MembershipRecord]) -> di
         "full_name": user.full_name,
         "phone": user.phone,
         "global_role": user.global_role,
+        "email_verified": user.email_verified_at is not None,
+        "email_verified_at": user.email_verified_at.isoformat() if user.email_verified_at else None,
         "memberships": [{"client_id": m.client_id, "role": m.role} for m in memberships],
         "default_client_id": memberships[0].client_id if memberships else None,
     }
@@ -248,20 +252,39 @@ def _visit_token_secret(settings: AppSettings) -> str:
     return _EPHEMERAL_VISIT_SECRET
 
 
-def create_visit_manage_token(booking_id: str, settings: AppSettings) -> str:
-    """Create a deterministic HMAC-SHA256 possession token for self-serve visit management."""
-    return hmac.new(
+def create_visit_manage_token(
+    booking_id: str,
+    settings: AppSettings,
+    *,
+    ttl_seconds: int = 30 * 24 * 3600,
+) -> str:
+    """Create an expiring HMAC-SHA256 possession token for self-serve visit management."""
+    exp_ts = int(time.time()) + max(60, ttl_seconds)
+    sig = hmac.new(
         _visit_token_secret(settings).encode("utf-8"),
-        f"visit:{booking_id}".encode("utf-8"),
+        f"visit:v2:{booking_id}:{exp_ts}".encode(),
         hashlib.sha256,
     ).hexdigest()[:32]
+    return f"v2.{exp_ts}.{sig}"
 
 
 def verify_visit_manage_token(booking_id: str, token: str, settings: AppSettings) -> bool:
-    if not token:
+    raw = (token or "").strip()
+    parts = raw.split(".")
+    if len(parts) != 3 or parts[0] != "v2":
         return False
-    expected = create_visit_manage_token(booking_id, settings)
-    return hmac.compare_digest(expected, token.strip())
+    try:
+        exp_ts = int(parts[1])
+    except ValueError:
+        return False
+    if exp_ts < int(time.time()):
+        return False
+    expected = hmac.new(
+        _visit_token_secret(settings).encode("utf-8"),
+        f"visit:v2:{booking_id}:{exp_ts}".encode(),
+        hashlib.sha256,
+    ).hexdigest()[:32]
+    return hmac.compare_digest(expected, parts[2])
 
 
 def require_visit_manage_access(
@@ -310,6 +333,23 @@ class ForgotPasswordRequest(BaseModel):
 class ResetPasswordRequest(BaseModel):
     token: str = Field(min_length=16, max_length=256)
     new_password: str = Field(min_length=8, max_length=128)
+
+
+class VerifyEmailRequest(BaseModel):
+    token: str = Field(min_length=16, max_length=256)
+
+
+class CreateBranchRequest(BaseModel):
+    name: str = Field(min_length=2, max_length=100)
+    city: str = Field(default="", max_length=80)
+    timezone: str = Field(default="Asia/Kolkata", max_length=64)
+    telephony_did: str = Field(default="", max_length=32)
+
+
+class CreateDepartmentRequest(BaseModel):
+    name: str = Field(min_length=2, max_length=100)
+    branch_id: str | None = None
+    escalation_phone: str = Field(default="", max_length=32)
 
 
 class SignupRequest(BaseModel):
@@ -419,7 +459,7 @@ router = APIRouter()
 def get_public_client_config(client_id: str, settings: SettingsDep) -> dict[str, Any]:
     """Sanitized tenant configuration safe for unauthenticated /book and /demo pages."""
     try:
-        cfg = load_client_config(client_id, settings.client_configs_dir)
+        cfg = load_client_config(client_id, settings.client_configs_dir, database_url=settings.database_url)
     except ClientConfigNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     return {
@@ -475,6 +515,7 @@ def auth_signup(
         f"signup:{client_ip}",
         limit=settings.signup_rate_limit_per_min,
         window_seconds=60,
+        database_url=settings.database_url,
     )
     if not allowed:
         raise HTTPException(
@@ -495,7 +536,7 @@ def auth_signup(
         owner_phone=payload.phone,
         owner_email=payload.email,
     )
-    save_client_config(cfg, settings.client_configs_dir)
+    save_client_config(cfg, settings.client_configs_dir, database_url=settings.database_url)
 
     user = auth_store.create_user(
         email=payload.email,
@@ -511,6 +552,21 @@ def auth_signup(
         user_id=user.id,
         ttl_hours=settings.auth_session_ttl_hours,
         user_agent=request.headers.get("User-Agent", ""),
+    )
+    verify_token = auth_store.create_email_verification_token(user.id)
+    verify_url = f"{str(request.base_url).rstrip('/')}/verify-email?token={verify_token}"
+    _send_auth_email(
+        user.email,
+        "Verify your iReceptionist email",
+        f"Click the link below within 24 hours to verify your email:\n\n{verify_url}",
+        settings,
+    )
+    auth_store.log_security_event(
+        event_type="auth.signup",
+        client_id=client_id,
+        actor_user_id=user.id,
+        ip_address=client_ip,
+        detail={"email": user.email},
     )
     _set_session_cookie(response, raw_token, settings)
     return {
@@ -528,17 +584,62 @@ def auth_login(
     settings: SettingsDep,
     auth_store: AuthStorageDep,
 ) -> dict[str, Any]:
+    client_ip = get_client_ip(request, trust_proxy_headers=settings.trust_proxy_headers)
     user = auth_store.get_user_by_email(payload.email)
+    now = datetime.now(UTC)
+    if user is not None and user.locked_until is not None and user.locked_until > now:
+        auth_store.log_security_event(
+            event_type="auth.login_blocked_locked",
+            actor_user_id=user.id,
+            ip_address=client_ip,
+            detail={"email": user.email, "locked_until": user.locked_until.isoformat()},
+        )
+        raise HTTPException(
+            status_code=429,
+            detail="Account temporarily locked due to repeated failed sign-in attempts. Try again later or reset your password.",
+        )
+
     if user is None or not verify_password(payload.password, user.password_hash):
+        if user is not None:
+            attempts, locked_until = auth_store.record_failed_login(user.id)
+            auth_store.log_security_event(
+                event_type="auth.login_failed",
+                actor_user_id=user.id,
+                ip_address=client_ip,
+                detail={
+                    "email": user.email,
+                    "attempts": attempts,
+                    "locked": locked_until is not None and locked_until > now,
+                },
+            )
+            if locked_until is not None and locked_until > now:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Account temporarily locked due to repeated failed sign-in attempts. Try again later or reset your password.",
+                )
+        else:
+            auth_store.log_security_event(
+                event_type="auth.login_failed",
+                ip_address=client_ip,
+                detail={"email": payload.email.strip().lower()},
+            )
         raise HTTPException(status_code=401, detail="Invalid email or password.")
     if not user.is_active:
         raise HTTPException(status_code=403, detail="This account has been deactivated.")
 
+    auth_store.reset_failed_logins(user.id)
     memberships = auth_store.list_memberships_for_user(user.id)
     raw_token, _ = auth_store.create_session(
         user_id=user.id,
         ttl_hours=settings.auth_session_ttl_hours,
         user_agent=request.headers.get("User-Agent", ""),
+    )
+    auth_store.log_security_event(
+        event_type="auth.login_success",
+        client_id=memberships[0].client_id if memberships else "*",
+        actor_user_id=user.id,
+        ip_address=client_ip,
+        detail={"email": user.email},
     )
     _set_session_cookie(response, raw_token, settings)
     return {
@@ -560,9 +661,62 @@ def auth_logout(
 ) -> dict[str, bool]:
     raw = _extract_raw_token(request, settings)
     if raw:
+        ctx = auth_store.get_session_context(raw)
         auth_store.revoke_session(raw)
+        if ctx is not None:
+            auth_store.log_security_event(
+                event_type="auth.logout",
+                actor_user_id=ctx[0].id,
+                ip_address=get_client_ip(request, trust_proxy_headers=settings.trust_proxy_headers),
+            )
     response.delete_cookie(key=settings.auth_cookie_name, path="/")
     return {"logged_out": True}
+
+
+@router.post("/api/v1/auth/verify-email")
+def verify_email_address(
+    payload: VerifyEmailRequest,
+    request: Request,
+    settings: SettingsDep,
+    auth_store: AuthStorageDep,
+) -> dict[str, Any]:
+    user = auth_store.verify_email_token(payload.token)
+    if user is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Verification link is invalid, expired, or has already been used.",
+        )
+    memberships = auth_store.list_memberships_for_user(user.id)
+    auth_store.log_security_event(
+        event_type="auth.email_verified",
+        client_id=memberships[0].client_id if memberships else "*",
+        actor_user_id=user.id,
+        ip_address=get_client_ip(request, trust_proxy_headers=settings.trust_proxy_headers),
+        detail={"email": user.email},
+    )
+    return {"verified": True, "user": _serialize_user(user, memberships)}
+
+
+@router.post("/api/v1/auth/resend-verification")
+def resend_email_verification(
+    request: Request,
+    settings: SettingsDep,
+    auth_store: AuthStorageDep,
+    ctx: SessionCtxDep,
+) -> dict[str, Any]:
+    if ctx.user is None:
+        raise HTTPException(status_code=401, detail="Sign in required.")
+    if ctx.user.email_verified_at is not None:
+        return {"sent": False, "already_verified": True}
+    verify_token = auth_store.create_email_verification_token(ctx.user.id)
+    verify_url = f"{str(request.base_url).rstrip('/')}/verify-email?token={verify_token}"
+    _send_auth_email(
+        ctx.user.email,
+        "Verify your iReceptionist email",
+        f"Click the link below within 24 hours to verify your email:\n\n{verify_url}",
+        settings,
+    )
+    return {"sent": True, "already_verified": False}
 
 
 @router.patch("/api/v1/auth/account")
@@ -607,19 +761,17 @@ def revoke_other_sessions(
     return {"revoked": True}
 
 
-def _send_reset_email(recipient_email: str, reset_url: str, settings: AppSettings) -> bool:
+def _send_auth_email(
+    recipient_email: str, subject: str, body: str, settings: AppSettings
+) -> bool:
     if not settings.smtp_host.strip():
-        logger.info("[PASSWORD RESET DEV LOG] recipient=%s url=%s", recipient_email, reset_url)
+        logger.info("[AUTH EMAIL DEV LOG] recipient=%s subject=%s", recipient_email, subject)
         return False
     msg = EmailMessage()
-    msg["Subject"] = "Reset your iReceptionist password"
+    msg["Subject"] = subject
     msg["From"] = settings.smtp_from
     msg["To"] = recipient_email
-    msg.set_content(
-        "Use the link below within 30 minutes to reset your iReceptionist password:\n\n"
-        f"{reset_url}\n\n"
-        "If you did not request this, you can safely ignore this email."
-    )
+    msg.set_content(body)
     try:
         with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=10) as smtp:
             smtp.starttls()
@@ -627,9 +779,22 @@ def _send_reset_email(recipient_email: str, reset_url: str, settings: AppSetting
                 smtp.login(settings.smtp_user, settings.smtp_password)
             smtp.send_message(msg)
         return True
-    except Exception:
-        logger.exception("Failed sending password reset email to %s", recipient_email)
+    except (smtplib.SMTPException, OSError):
+        logger.exception("Failed sending auth email (%s) to %s", subject, recipient_email)
         return False
+
+
+def _send_reset_email(recipient_email: str, reset_url: str, settings: AppSettings) -> bool:
+    return _send_auth_email(
+        recipient_email,
+        "Reset your iReceptionist password",
+        (
+            "Use the link below within 30 minutes to reset your iReceptionist password:\n\n"
+            f"{reset_url}\n\n"
+            "If you did not request this, you can safely ignore this email."
+        ),
+        settings,
+    )
 
 
 @router.post("/api/v1/auth/forgot-password")
@@ -689,11 +854,18 @@ def google_sso_start(
         return RedirectResponse(url=f"/login?{qs}", status_code=302)
 
     redirect_uri = str(request.url_for("google_sso_callback"))
-    state = create_signed_state(client_id="_sso", return_to=safe_next, settings=settings)
+    code_verifier, code_challenge = generate_pkce_pair()
+    state = create_signed_state(
+        client_id="_sso",
+        return_to=safe_next,
+        settings=settings,
+        pkce_verifier=code_verifier,
+    )
     auth_url = build_google_login_url(
         client_id=settings.google_oauth_client_id.strip(),
         redirect_uri=redirect_uri,
         state=state,
+        code_challenge=code_challenge,
     )
     if mode == "json":
         return {"oauth_configured": True, "auth_url": auth_url}
@@ -714,10 +886,15 @@ async def google_sso_callback(
         return RedirectResponse(url=f"/login?{qs}", status_code=302)
 
     try:
-        _, return_to = verify_signed_state(state, settings)
+        _, return_to, pkce_verifier = verify_signed_state_with_pkce(state, settings)
         redirect_uri = str(request.url_for("google_sso_callback"))
-        info = await exchange_login_code(code=code, redirect_uri=redirect_uri, settings=settings)
-    except Exception as exc:
+        info = await exchange_login_code(
+            code=code,
+            redirect_uri=redirect_uri,
+            settings=settings,
+            code_verifier=pkce_verifier,
+        )
+    except Exception as exc:  # noqa: BLE001 - redirect malformed OAuth state/exchange errors to login
         qs = urlencode({"auth_error": str(exc)})
         return RedirectResponse(url=f"/login?{qs}", status_code=302)
 
@@ -738,7 +915,7 @@ async def google_sso_callback(
             owner_phone="+919000000000",
             owner_email=email,
         )
-        save_client_config(cfg, settings.client_configs_dir)
+        save_client_config(cfg, settings.client_configs_dir, database_url=settings.database_url)
         user = auth_store.create_user(
             email=email,
             full_name=info.get("name") or email.split("@")[0],
@@ -758,6 +935,14 @@ async def google_sso_callback(
             target = f"/client/{memberships[0].client_id}"
         else:
             target = "/onboarding"
+
+    auth_store.mark_email_verified(user.id)
+    auth_store.log_security_event(
+        event_type="auth.google_sso_login",
+        actor_user_id=user.id,
+        ip_address=get_client_ip(request, trust_proxy_headers=settings.trust_proxy_headers),
+        detail={"email": email},
+    )
 
     raw_token, _ = auth_store.create_session(
         user_id=user.id,
@@ -790,7 +975,7 @@ def create_team_invite(
 ) -> dict[str, Any]:
     _require_client_admin(client_id, settings, ctx)
     try:
-        load_client_config(client_id, settings.client_configs_dir)
+        load_client_config(client_id, settings.client_configs_dir, database_url=settings.database_url)
     except ClientConfigNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -822,14 +1007,81 @@ def create_team_invite(
     }
 
 
+@router.get("/api/v1/clients/{client_id}/invites")
+def list_client_invites(
+    client_id: str,
+    settings: SettingsDep,
+    auth_store: AuthStorageDep,
+    ctx: SessionCtxDep,
+) -> list[dict[str, Any]]:
+    _require_client_admin(client_id, settings, ctx)
+    now = datetime.now(UTC)
+    out: list[dict[str, Any]] = []
+    for inv in auth_store.list_invites_for_client(client_id):
+        if inv.accepted_at is not None:
+            status = "accepted"
+        elif inv.revoked_at is not None:
+            status = "revoked"
+        elif inv.expires_at <= now:
+            status = "expired"
+        else:
+            status = "pending"
+        out.append(
+            {
+                "token": inv.token,
+                "email": inv.email,
+                "role": inv.role,
+                "status": status,
+                "expires_at": inv.expires_at.isoformat(),
+                "accepted_at": inv.accepted_at.isoformat() if inv.accepted_at else None,
+                "revoked_at": inv.revoked_at.isoformat() if inv.revoked_at else None,
+                "created_at": inv.created_at.isoformat(),
+            }
+        )
+    return out
+
+
+@router.delete("/api/v1/clients/{client_id}/invites/{token}")
+def revoke_team_invite(
+    client_id: str,
+    token: str,
+    request: Request,
+    settings: SettingsDep,
+    auth_store: AuthStorageDep,
+    ctx: SessionCtxDep,
+) -> dict[str, Any]:
+    _require_client_admin(client_id, settings, ctx)
+    revoked = auth_store.revoke_invite(client_id, token)
+    if not revoked:
+        raise HTTPException(
+            status_code=404,
+            detail="Pending invite not found or already accepted/revoked.",
+        )
+    auth_store.log_security_event(
+        event_type="team.invite_revoked",
+        client_id=client_id,
+        actor_user_id=ctx.user.id if ctx.user else None,
+        ip_address=get_client_ip(request, trust_proxy_headers=settings.trust_proxy_headers),
+        detail={"token_prefix": token[:8]},
+    )
+    return {"revoked": True, "token": token}
+
+
 @router.get("/api/v1/auth/invites/{token}")
 def get_invite_info(token: str, settings: SettingsDep, auth_store: AuthStorageDep) -> dict[str, Any]:
     invite = auth_store.get_invite(token)
-    if invite is None or invite.accepted_at is not None or invite.expires_at <= datetime.now(UTC):
-        raise HTTPException(status_code=404, detail="Invite link is invalid or has expired.")
+    if (
+        invite is None
+        or invite.accepted_at is not None
+        or invite.revoked_at is not None
+        or invite.expires_at <= datetime.now(UTC)
+    ):
+        raise HTTPException(status_code=404, detail="Invite link is invalid, revoked, or has expired.")
     agency_name = invite.client_id
     try:
-        agency_name = load_client_config(invite.client_id, settings.client_configs_dir).agency.name
+        agency_name = load_client_config(
+            invite.client_id, settings.client_configs_dir, database_url=settings.database_url
+        ).agency.name
     except ClientConfigNotFoundError:
         pass
     return {
@@ -851,8 +1103,13 @@ def accept_team_invite(
     auth_store: AuthStorageDep,
 ) -> dict[str, Any]:
     invite = auth_store.get_invite(token)
-    if invite is None or invite.accepted_at is not None or invite.expires_at <= datetime.now(UTC):
-        raise HTTPException(status_code=404, detail="Invite link is invalid or has expired.")
+    if (
+        invite is None
+        or invite.accepted_at is not None
+        or invite.revoked_at is not None
+        or invite.expires_at <= datetime.now(UTC)
+    ):
+        raise HTTPException(status_code=404, detail="Invite link is invalid, revoked, or has expired.")
 
     user = auth_store.get_user_by_email(invite.email)
     if user is None:
@@ -862,10 +1119,18 @@ def accept_team_invite(
             full_name=payload.full_name,
             phone=payload.phone,
         )
+    auth_store.mark_email_verified(user.id)
     membership = auth_store.upsert_membership(
         user_id=user.id, client_id=invite.client_id, role=invite.role
     )
     auth_store.mark_invite_accepted(token)
+    auth_store.log_security_event(
+        event_type="team.invite_accepted",
+        client_id=invite.client_id,
+        actor_user_id=user.id,
+        ip_address=get_client_ip(request, trust_proxy_headers=settings.trust_proxy_headers),
+        detail={"role": invite.role},
+    )
     raw_token, _ = auth_store.create_session(
         user_id=user.id,
         ttl_hours=settings.auth_session_ttl_hours,
@@ -876,6 +1141,161 @@ def accept_team_invite(
         "user": _serialize_user(user, [membership]),
         "redirect_to": f"/client/{invite.client_id}",
     }
+
+
+@router.get("/api/v1/clients/{client_id}/branches")
+def list_client_branches(
+    client_id: str,
+    settings: SettingsDep,
+    auth_store: AuthStorageDep,
+    ctx: SessionCtxDep,
+) -> list[dict[str, Any]]:
+    require_client_access(client_id, settings, ctx)
+    return [
+        {
+            "id": b.id,
+            "client_id": b.client_id,
+            "name": b.name,
+            "city": b.city,
+            "timezone": b.timezone,
+            "telephony_did": b.telephony_did,
+            "is_active": b.is_active,
+            "created_at": b.created_at.isoformat(),
+        }
+        for b in auth_store.list_branches(client_id)
+    ]
+
+
+@router.post("/api/v1/clients/{client_id}/branches", status_code=201)
+def create_client_branch(
+    client_id: str,
+    payload: CreateBranchRequest,
+    request: Request,
+    settings: SettingsDep,
+    auth_store: AuthStorageDep,
+    ctx: SessionCtxDep,
+) -> dict[str, Any]:
+    _require_client_admin(client_id, settings, ctx)
+    branch = auth_store.create_branch(
+        client_id=client_id,
+        name=payload.name,
+        city=payload.city,
+        timezone=payload.timezone,
+        telephony_did=payload.telephony_did,
+    )
+    auth_store.log_security_event(
+        event_type="org.branch_created",
+        client_id=client_id,
+        actor_user_id=ctx.user.id if ctx.user else None,
+        ip_address=get_client_ip(request, trust_proxy_headers=settings.trust_proxy_headers),
+        detail={"branch_id": branch.id, "name": branch.name},
+    )
+    return {
+        "id": branch.id,
+        "client_id": branch.client_id,
+        "name": branch.name,
+        "city": branch.city,
+        "timezone": branch.timezone,
+        "telephony_did": branch.telephony_did,
+        "is_active": branch.is_active,
+        "created_at": branch.created_at.isoformat(),
+    }
+
+
+@router.get("/api/v1/clients/{client_id}/departments")
+def list_client_departments(
+    client_id: str,
+    settings: SettingsDep,
+    auth_store: AuthStorageDep,
+    ctx: SessionCtxDep,
+) -> list[dict[str, Any]]:
+    require_client_access(client_id, settings, ctx)
+    return [
+        {
+            "id": d.id,
+            "client_id": d.client_id,
+            "branch_id": d.branch_id,
+            "name": d.name,
+            "escalation_phone": d.escalation_phone,
+            "created_at": d.created_at.isoformat(),
+        }
+        for d in auth_store.list_departments(client_id)
+    ]
+
+
+@router.post("/api/v1/clients/{client_id}/departments", status_code=201)
+def create_client_department(
+    client_id: str,
+    payload: CreateDepartmentRequest,
+    request: Request,
+    settings: SettingsDep,
+    auth_store: AuthStorageDep,
+    ctx: SessionCtxDep,
+) -> dict[str, Any]:
+    _require_client_admin(client_id, settings, ctx)
+    dept = auth_store.create_department(
+        client_id=client_id,
+        name=payload.name,
+        branch_id=payload.branch_id,
+        escalation_phone=payload.escalation_phone,
+    )
+    auth_store.log_security_event(
+        event_type="org.department_created",
+        client_id=client_id,
+        actor_user_id=ctx.user.id if ctx.user else None,
+        ip_address=get_client_ip(request, trust_proxy_headers=settings.trust_proxy_headers),
+        detail={"department_id": dept.id, "name": dept.name},
+    )
+    return {
+        "id": dept.id,
+        "client_id": dept.client_id,
+        "branch_id": dept.branch_id,
+        "name": dept.name,
+        "escalation_phone": dept.escalation_phone,
+        "created_at": dept.created_at.isoformat(),
+    }
+
+
+@router.get("/api/v1/clients/{client_id}/audit-logs")
+def list_client_audit_logs(
+    client_id: str,
+    settings: SettingsDep,
+    auth_store: AuthStorageDep,
+    ctx: SessionCtxDep,
+    limit: int = Query(default=100, ge=1, le=500),
+) -> list[dict[str, Any]]:
+    _require_client_admin(client_id, settings, ctx)
+    return [
+        {
+            "id": ev.id,
+            "client_id": ev.client_id,
+            "actor_user_id": ev.actor_user_id,
+            "event_type": ev.event_type,
+            "ip_address": ev.ip_address,
+            "detail": ev.detail,
+            "created_at": ev.created_at.isoformat(),
+        }
+        for ev in auth_store.list_security_events(client_id=client_id, limit=limit)
+    ]
+
+
+@router.get("/api/v1/admin/audit-logs", dependencies=[Depends(require_superadmin)])
+def list_platform_audit_logs(
+    auth_store: AuthStorageDep,
+    limit: int = Query(default=100, ge=1, le=500),
+) -> list[dict[str, Any]]:
+    return [
+        {
+            "id": ev.id,
+            "client_id": ev.client_id,
+            "actor_user_id": ev.actor_user_id,
+            "event_type": ev.event_type,
+            "ip_address": ev.ip_address,
+            "detail": ev.detail,
+            "created_at": ev.created_at.isoformat(),
+        }
+        for ev in auth_store.list_security_events(client_id=None, limit=limit)
+    ]
 
 
 @router.post("/api/v1/clients/{client_id}/onboarding/complete")
@@ -892,7 +1312,7 @@ def complete_client_onboarding(
             detail="Closing hour must be greater than opening hour.",
         )
     try:
-        existing = load_client_config(client_id, settings.client_configs_dir)
+        existing = load_client_config(client_id, settings.client_configs_dir, database_url=settings.database_url)
     except ClientConfigNotFoundError:
         existing = _create_starter_client_config(
             client_id=client_id,
@@ -950,7 +1370,7 @@ def complete_client_onboarding(
             ),
         }
     )
-    save_client_config(updated, settings.client_configs_dir)
+    save_client_config(updated, settings.client_configs_dir, database_url=settings.database_url)
     return {
         "client_id": updated.client_id,
         "status": "live",

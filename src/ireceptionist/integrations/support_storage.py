@@ -9,8 +9,9 @@ from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
 
-import psycopg
 from psycopg.rows import dict_row
+
+from ireceptionist.integrations.pg_pool import pg_connection
 
 TicketCategory = Literal["outage", "voice_tuning", "calendar_sync", "billing", "telephony", "other"]
 TicketPriority = Literal["p1", "p2", "p3"]
@@ -152,7 +153,11 @@ class SupportStorage:
 
         if self.is_postgres_enabled:
             with (
-                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                pg_connection(
+                    self._database_url,
+                    row_factory=dict_row,
+                    tenant_id=client_id,
+                ) as conn,
                 conn.cursor() as cur,
             ):
                 cur.execute(
@@ -224,7 +229,11 @@ class SupportStorage:
     ) -> list[SupportTicketRecord]:
         if self.is_postgres_enabled:
             with (
-                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                pg_connection(
+                    self._database_url,
+                    row_factory=dict_row,
+                    tenant_id=client_id or "*",
+                ) as conn,
                 conn.cursor() as cur,
             ):
                 if client_id:
@@ -256,7 +265,11 @@ class SupportStorage:
         resolved_at = datetime.now(UTC) if status == "resolved" else None
         if self.is_postgres_enabled:
             with (
-                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                pg_connection(
+                    self._database_url,
+                    row_factory=dict_row,
+                    tenant_id="*",
+                ) as conn,
                 conn.cursor() as cur,
             ):
                 cur.execute(
