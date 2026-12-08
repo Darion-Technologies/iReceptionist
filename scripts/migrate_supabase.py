@@ -69,14 +69,20 @@ def main() -> int:
             if cur.fetchone():
                 cur.execute(
                     sql.SQL(
-                        "ALTER ROLE irecep_runtime WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS INHERIT PASSWORD {}"
+                        "ALTER ROLE irecep_runtime WITH LOGIN NOCREATEDB NOCREATEROLE INHERIT PASSWORD {}"
                     ).format(sql.Literal(runtime_password))
                 )
             else:
                 cur.execute(
                     sql.SQL(
-                        "CREATE ROLE irecep_runtime WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS INHERIT PASSWORD {}"
+                        "CREATE ROLE irecep_runtime WITH LOGIN NOCREATEDB NOCREATEROLE INHERIT PASSWORD {}"
                     ).format(sql.Literal(runtime_password))
+                )
+            cur.execute("SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = 'irecep_runtime'")
+            role_flags = cur.fetchone()
+            if not role_flags or role_flags[0] or role_flags[1]:
+                raise RuntimeError(
+                    "irecep_runtime must not have SUPERUSER or BYPASSRLS privileges."
                 )
             cur.execute("GRANT irecep_app TO irecep_runtime")
             cur.execute("GRANT USAGE ON SCHEMA public TO irecep_runtime")
