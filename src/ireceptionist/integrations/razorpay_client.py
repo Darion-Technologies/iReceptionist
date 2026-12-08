@@ -51,6 +51,10 @@ async def create_razorpay_subscription(
             plan_id = ""
 
     if not is_razorpay_configured(settings) or not plan_id:
+        if settings.app_env.lower() == "production":
+            raise RuntimeError(
+                "Razorpay billing is not configured in production (RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET, RAZORPAY_PLAN_IDS_JSON required)."
+            )
         sandbox_sub_id = f"sub_sandbox_{client_id[:16]}_{plan_code}"
         return {
             "mode": "sandbox",

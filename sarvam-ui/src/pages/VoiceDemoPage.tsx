@@ -202,7 +202,7 @@ export function VoiceDemoPage() {
     } else if (prompt.toLowerCase().includes('callback')) {
       setToolsInvoked((t) => [
         ...t,
-        `request_human_callback(rm="${config.agency.failover_agent_phone}")`,
+        `request_human_callback(rm="${config.agency.failover_agent_name}")`,
       ]);
       globalThis.setTimeout(() => {
         setTranscript((prev) => [

@@ -143,3 +143,54 @@ def test_razorpay_checkout_webhook_and_gst_invoice(tmp_path: Path) -> None:
     usage_after_halt = owner.get(f"/api/v1/clients/{cid}/usage").json()
     assert usage_after_halt["subscription"]["status"] == "paused"
     assert usage_after_halt["usage"]["should_failover"] is True
+
+
+def test_annual_billing_cycle_and_production_sandbox_block(tmp_path: Path) -> None:
+    import asyncio
+    import pytest
+    from ireceptionist.api.billing_routes import meter_booking_notifications
+    from ireceptionist.integrations.billing_storage import BillingStorage
+    from ireceptionist.integrations.razorpay_client import create_razorpay_subscription
+
+    db_file = tmp_path / "billing_phase3.db"
+    billing = BillingStorage(sqlite_path=str(db_file))
+    sub = billing.update_subscription("t1", plan_code="starter", billing_cycle="annual")
+    assert (sub.current_period_end - sub.current_period_start).days == 365
+    summary = billing.get_client_usage_summary("t1")
+    assert summary["subscription"]["monthly_price_inr"] == 3999
+    assert summary["subscription"]["cycle_price_inr"] == 3999 * 12
+
+    inv1 = billing.create_invoice(client_id="t1", subtotal_inr=summary["subscription"]["cycle_price_inr"])
+    inv2 = billing.create_invoice(client_id="t1", subtotal_inr=1000.0)
+    assert inv1.invoice_number != inv2.invoice_number
+
+    # Dry-run notifications are NOT metered in production
+    meter_booking_notifications(
+        billing,
+        client_id="t1",
+        booking_id="bk-prod-dry",
+        whatsapp_sent=True,
+        sms_sent=True,
+        provider="dry_run",
+        app_env="production",
+    )
+    assert billing.get_client_usage_summary("t1")["usage"]["notifications_used"] == 0
+
+    # Production blocks Razorpay sandbox auto-activation
+    prod_settings = AppSettings(
+        _env_file=None,
+        app_env="production",
+        auth_mode="enforced",
+        auth_session_secret="prod-secret",
+        database_url="postgresql://localhost/test",
+    )
+    with pytest.raises(RuntimeError, match="not configured in production"):
+        asyncio.run(
+            create_razorpay_subscription(
+                client_id="t1",
+                plan_code="starter",
+                billing_cycle="monthly",
+                customer_email="a@b.in",
+                settings=prod_settings,
+            )
+        )

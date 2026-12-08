@@ -73,6 +73,7 @@ class ReceptionistToolset:
         state: CallContextState,
         tts: Any = None,
         billing: BillingStorage | None = None,
+        app_env: str = "development",
     ) -> None:
         self._config = config
         self._storage = storage
@@ -81,6 +82,7 @@ class ReceptionistToolset:
         self._state = state
         self._tts = tts
         self._billing = billing
+        self._app_env = app_env
 
     def as_tools(self) -> list[Any]:
         config = self._config
@@ -90,6 +92,7 @@ class ReceptionistToolset:
         state = self._state
         tts = self._tts
         billing = self._billing
+        app_env = self._app_env
 
         @function_tool
         async def record_qualified_lead(
@@ -262,7 +265,8 @@ class ReceptionistToolset:
                 whatsapp_dispatched=report.whatsapp_sent,
                 sms_dispatched=report.sms_sent,
             )
-            if billing is not None:
+            provider = getattr(messaging, "_provider", "dry_run")
+            if billing is not None and not (provider == "dry_run" and app_env.lower() == "production"):
                 if report.whatsapp_sent:
                     billing.record_usage_event(
                         client_id=config.client_id,

@@ -137,6 +137,7 @@ async def entrypoint(ctx: agents.JobContext) -> None:
         state=state,
         tts=tts_inst,
         billing=billing,
+        app_env=settings.app_env,
     )
 
     session = AgentSession(

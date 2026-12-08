@@ -78,8 +78,11 @@ def meter_booking_notifications(
     whatsapp_sent: bool,
     sms_sent: bool,
     provider: str = "dry_run",
+    app_env: str = "development",
 ) -> None:
     """Record idempotent notification usage events for WhatsApp and SMS dispatches."""
+    if provider == "dry_run" and app_env.lower() == "production":
+        return
     if whatsapp_sent:
         billing.record_usage_event(
             client_id=client_id,
@@ -380,17 +383,21 @@ async def start_billing_checkout(
     except ClientConfigNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    sub = billing.get_or_create_subscription(client_id, billing_email=cfg.agency.agent_email)
+    try:
+        checkout = await create_razorpay_subscription(
+            client_id=client_id,
+            plan_code=payload.plan_code,
+            billing_cycle=payload.billing_cycle,
+            customer_email=sub.billing_email or cfg.agency.agent_email,
+            settings=settings,
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     sub = billing.update_subscription(
         client_id,
         plan_code=payload.plan_code,
         billing_cycle=payload.billing_cycle,
-    )
-    checkout = await create_razorpay_subscription(
-        client_id=client_id,
-        plan_code=payload.plan_code,
-        billing_cycle=payload.billing_cycle,
-        customer_email=sub.billing_email or cfg.agency.agent_email,
-        settings=settings,
     )
     is_sandbox = checkout["mode"] == "sandbox"
     billing.attach_razorpay_subscription(
@@ -402,7 +409,7 @@ async def start_billing_checkout(
     invoice_dict = None
     if is_sandbox:
         summary = billing.get_client_usage_summary(client_id)
-        subtotal = float(summary["subscription"]["monthly_price_inr"])
+        subtotal = float(summary["subscription"]["cycle_price_inr"])
         inv = billing.create_invoice(
             client_id=client_id,
             subtotal_inr=subtotal,
@@ -429,7 +436,7 @@ def generate_cycle_invoice(
     except ClientConfigNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     summary = billing.get_client_usage_summary(client_id)
-    subtotal = float(summary["subscription"]["monthly_price_inr"]) + float(
+    subtotal = float(summary["subscription"]["cycle_price_inr"]) + float(
         summary["usage"]["overage_inr"]
     )
     inv = billing.create_invoice(client_id=client_id, subtotal_inr=subtotal, status="issued")
@@ -564,7 +571,7 @@ async def razorpay_webhook(
             billing.mark_invoice_paid(open_inv.id, razorpay_payment_id=payment_id)
         else:
             summary = billing.get_client_usage_summary(target_client)
-            subtotal = float(summary["subscription"]["monthly_price_inr"]) + float(
+            subtotal = float(summary["subscription"]["cycle_price_inr"]) + float(
                 summary["usage"]["overage_inr"]
             )
             billing.create_invoice(

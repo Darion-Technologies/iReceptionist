@@ -128,6 +128,15 @@ def _parse_dt(value: Any) -> datetime:
     return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
 
 
+def _period_days(billing_cycle: BillingCycle) -> int:
+    return 365 if billing_cycle == "annual" else 30
+
+
+def _indian_fy_label(dt: datetime) -> str:
+    year = dt.year if dt.month >= 4 else dt.year - 1
+    return f"{year}-{(year + 1) % 100:02d}"
+
+
 @dataclass
 class SubscriptionRecord:
     client_id: str
@@ -358,6 +367,11 @@ class BillingStorage:
         next_email = billing_email.strip().lower() if billing_email is not None else sub.billing_email
         inc_mins = spec["included_voice_minutes"] if plan_code else sub.included_voice_minutes
         inc_notifs = spec["included_notifications"] if plan_code else sub.included_notifications
+        next_period_end = (
+            sub.current_period_start + timedelta(days=_period_days(next_cycle))
+            if billing_cycle and billing_cycle != sub.billing_cycle
+            else sub.current_period_end
+        )
         now = datetime.now(UTC)
 
         if self.is_postgres_enabled:
@@ -370,7 +384,8 @@ class BillingStorage:
                     UPDATE tenant_subscriptions
                     SET plan_code = %s, billing_cycle = %s, status = %s,
                         included_voice_minutes = %s, included_notifications = %s,
-                        overage_policy = %s, gstin = %s, billing_email = %s, updated_at = %s
+                        overage_policy = %s, gstin = %s, billing_email = %s,
+                        current_period_end = %s, updated_at = %s
                     WHERE client_id = %s
                     RETURNING *
                     """,
@@ -383,6 +398,7 @@ class BillingStorage:
                         next_policy,
                         next_gstin,
                         next_email,
+                        next_period_end,
                         now,
                         client_id,
                     ),
@@ -398,7 +414,8 @@ class BillingStorage:
                     UPDATE tenant_subscriptions
                     SET plan_code = ?, billing_cycle = ?, status = ?,
                         included_voice_minutes = ?, included_notifications = ?,
-                        overage_policy = ?, gstin = ?, billing_email = ?, updated_at = ?
+                        overage_policy = ?, gstin = ?, billing_email = ?,
+                        current_period_end = ?, updated_at = ?
                     WHERE client_id = ?
                     """,
                     (
@@ -410,6 +427,7 @@ class BillingStorage:
                         next_policy,
                         next_gstin,
                         next_email,
+                        next_period_end.isoformat(),
                         now.isoformat(),
                         client_id,
                     ),
@@ -428,6 +446,7 @@ class BillingStorage:
         sub.overage_policy = next_policy
         sub.gstin = next_gstin
         sub.billing_email = next_email
+        sub.current_period_end = next_period_end
         sub.updated_at = now
         return sub
 
@@ -612,6 +631,11 @@ class BillingStorage:
         base_price = (
             spec["annual_monthly_inr"] if sub.billing_cycle == "annual" else spec["monthly_price_inr"]
         )
+        cycle_price = (
+            float(spec["annual_monthly_inr"]) * 12
+            if sub.billing_cycle == "annual"
+            else float(spec["monthly_price_inr"])
+        )
         estimated_cogs = round(voice_mins * _ESTIMATED_COGS_PER_MIN_INR, 2)
         total_revenue = round(base_price + overage_inr, 2)
 
@@ -623,6 +647,7 @@ class BillingStorage:
                 "billing_cycle": sub.billing_cycle,
                 "status": sub.status,
                 "monthly_price_inr": base_price,
+                "cycle_price_inr": cycle_price,
                 "overage_rate_inr": spec["overage_rate_inr"],
                 "included_voice_minutes": sub.included_voice_minutes,
                 "included_notifications": sub.included_notifications,
@@ -687,9 +712,45 @@ class BillingStorage:
             created_at=_parse_dt(r["created_at"]),
         )
 
-    def _next_invoice_number(self) -> str:
-        existing_count = len(self.list_invoices(limit=5000))
-        return f"IREC/2026-27/{existing_count + 1:04d}"
+    def _next_invoice_number(self, *, offset: int = 0, now: datetime | None = None) -> str:
+        ref = now or datetime.now(UTC)
+        fy = _indian_fy_label(ref)
+        prefix = f"IREC/{fy}/"
+        max_seq = 0
+        if self.is_postgres_enabled:
+            with (
+                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                conn.cursor() as cur,
+            ):
+                cur.execute(
+                    "SELECT invoice_number FROM invoices WHERE invoice_number LIKE %s ORDER BY invoice_number DESC LIMIT 1",
+                    (f"{prefix}%",),
+                )
+                row = cur.fetchone()
+                if row:
+                    try:
+                        max_seq = int(str(row["invoice_number"]).rsplit("/", 1)[-1])
+                    except ValueError:
+                        max_seq = 0
+        elif self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                row = conn.execute(
+                    "SELECT invoice_number FROM invoices WHERE invoice_number LIKE ? ORDER BY invoice_number DESC LIMIT 1",
+                    (f"{prefix}%",),
+                ).fetchone()
+                if row:
+                    try:
+                        max_seq = int(str(row["invoice_number"]).rsplit("/", 1)[-1])
+                    except ValueError:
+                        max_seq = 0
+        else:
+            for inv in self._invoices:
+                if inv.invoice_number.startswith(prefix):
+                    try:
+                        max_seq = max(max_seq, int(inv.invoice_number.rsplit("/", 1)[-1]))
+                    except ValueError:
+                        continue
+        return f"{prefix}{max_seq + 1 + offset:04d}"
 
     def create_invoice(
         self,
@@ -708,44 +769,56 @@ class BillingStorage:
         gst = round(subtotal * 0.18, 2)
         total = round(subtotal + gst, 2)
         inv_id = str(uuid4())
-        inv_num = self._next_invoice_number()
         now = datetime.now(UTC)
         pdf_url = f"/api/v1/invoices/{inv_id}/receipt"
 
         if self.is_postgres_enabled:
-            with (
-                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
-                conn.cursor() as cur,
-            ):
-                cur.execute(
-                    """
-                    INSERT INTO invoices (
-                        id, invoice_number, client_id, period_start, period_end,
-                        subtotal_inr, gst_inr, total_inr, status, razorpay_payment_id, pdf_url, created_at
-                    ) VALUES (%s::uuid, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-                    RETURNING *
-                    """,
-                    (inv_id, inv_num, client_id, p_start, p_end, subtotal, gst, total, status, razorpay_payment_id, pdf_url, now),
-                )
-                r = cur.fetchone()
-                conn.commit()
-                return self._row_to_invoice(r)
+            for attempt in range(5):
+                inv_num = self._next_invoice_number(offset=attempt, now=now)
+                try:
+                    with (
+                        psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                        conn.cursor() as cur,
+                    ):
+                        cur.execute(
+                            """
+                            INSERT INTO invoices (
+                                id, invoice_number, client_id, period_start, period_end,
+                                subtotal_inr, gst_inr, total_inr, status, razorpay_payment_id, pdf_url, created_at
+                            ) VALUES (%s::uuid, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                            RETURNING *
+                            """,
+                            (inv_id, inv_num, client_id, p_start, p_end, subtotal, gst, total, status, razorpay_payment_id, pdf_url, now),
+                        )
+                        r = cur.fetchone()
+                        conn.commit()
+                        return self._row_to_invoice(r)
+                except psycopg.errors.UniqueViolation:
+                    if attempt == 4:
+                        raise
 
         if self.is_sqlite_enabled:
-            with self._sqlite_conn() as conn:
-                conn.execute(
-                    """
-                    INSERT INTO invoices (
-                        id, invoice_number, client_id, period_start, period_end,
-                        subtotal_inr, gst_inr, total_inr, status, razorpay_payment_id, pdf_url, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (inv_id, inv_num, client_id, p_start, p_end, subtotal, gst, total, status, razorpay_payment_id, pdf_url, now.isoformat()),
-                )
-                conn.commit()
-                r = conn.execute("SELECT * FROM invoices WHERE id = ?", (inv_id,)).fetchone()
-                return self._row_to_invoice(r, is_sqlite=True)
+            for attempt in range(5):
+                inv_num = self._next_invoice_number(offset=attempt, now=now)
+                try:
+                    with self._sqlite_conn() as conn:
+                        conn.execute(
+                            """
+                            INSERT INTO invoices (
+                                id, invoice_number, client_id, period_start, period_end,
+                                subtotal_inr, gst_inr, total_inr, status, razorpay_payment_id, pdf_url, created_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (inv_id, inv_num, client_id, p_start, p_end, subtotal, gst, total, status, razorpay_payment_id, pdf_url, now.isoformat()),
+                        )
+                        conn.commit()
+                        r = conn.execute("SELECT * FROM invoices WHERE id = ?", (inv_id,)).fetchone()
+                        return self._row_to_invoice(r, is_sqlite=True)
+                except sqlite3.IntegrityError:
+                    if attempt == 4:
+                        raise
 
+        inv_num = self._next_invoice_number(now=now)
         rec = InvoiceRecord(
             id=inv_id,
             invoice_number=inv_num,

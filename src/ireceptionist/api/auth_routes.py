@@ -432,7 +432,6 @@ def get_public_client_config(client_id: str, settings: SettingsDep) -> dict[str,
             "timezone": cfg.agency.timezone,
             "operating_hours": cfg.agency.operating_hours.model_dump(),
             "failover_agent_name": cfg.agency.failover_agent_name,
-            "failover_agent_phone": cfg.agency.failover_agent_phone,
         },
         "voice_pipeline": {
             "stt_language": cfg.voice_pipeline.stt_language,

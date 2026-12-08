@@ -823,6 +823,7 @@ def create_app() -> FastAPI:
             whatsapp_sent=report.whatsapp_sent,
             sms_sent=report.sms_sent,
             provider=settings.messaging_provider,
+            app_env=settings.app_env,
         )
         result = asdict(booking)
         result["manage_token"] = manage_token
