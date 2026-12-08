@@ -432,6 +432,15 @@ def create_app() -> FastAPI:
                         trusted_origins.add(f"{proto_hdr.lower()}://{host_hdr.lower()}")
                         trusted_origins.add(f"http://{host_hdr.lower()}")
                         trusted_origins.add(f"https://{host_hdr.lower()}")
+                    if live_settings.app_env.lower() == "development":
+                        trusted_origins.update(
+                            {
+                                "http://localhost:5173",
+                                "http://127.0.0.1:5173",
+                                "http://localhost:4173",
+                                "http://127.0.0.1:4173",
+                            }
+                        )
                     trusted_origins.discard("")
                     if source_origin not in trusted_origins:
                         response = JSONResponse(
@@ -449,6 +458,15 @@ def create_app() -> FastAPI:
             response.headers.setdefault("X-Frame-Options", "DENY")
             response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
             response.headers.setdefault("Permissions-Policy", "camera=(), geolocation=()")
+            proto = (
+                request.headers.get("x-forwarded-proto")
+                if live_settings.trust_proxy_headers
+                else None
+            ) or request.url.scheme
+            if live_settings.app_env.lower() == "production" and proto.lower() == "https":
+                response.headers.setdefault(
+                    "Strict-Transport-Security", "max-age=31536000; includeSubDomains"
+                )
             return response
         finally:
             correlation_id_ctx.reset(token)
@@ -486,6 +504,7 @@ def create_app() -> FastAPI:
     @app.get("/login", response_class=HTMLResponse)
     @app.get("/signup", response_class=HTMLResponse)
     @app.get("/verify-mobile", response_class=HTMLResponse)
+    @app.get("/verify-email", response_class=HTMLResponse)
     @app.get("/forgot-password", response_class=HTMLResponse)
     @app.get("/reset-password", response_class=HTMLResponse)
     @app.get("/onboarding", response_class=HTMLResponse)

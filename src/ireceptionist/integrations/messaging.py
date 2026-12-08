@@ -285,7 +285,16 @@ class MessagingDispatcher:
         return False
 
     async def send_otp(self, *, to_phone: str, otp: str) -> bool:
-        """Dispatch a mobile verification OTP over SMS (or Gupshup WhatsApp fallback)."""
-        channel: Literal["whatsapp", "sms"] = "whatsapp" if self._provider == "gupshup" else "sms"
+        """Dispatch a mobile verification OTP over SMS with WhatsApp fallback."""
         msg = f"Your iReceptionist verification code is {otp}. It expires in 10 minutes."
-        return await self._dispatch_channel(channel=channel, recipient=to_phone, message=msg)
+        if self._provider == "gupshup":
+            return await self._dispatch_channel(channel="whatsapp", recipient=to_phone, message=msg)
+        if self._provider == "twilio":
+            if self._twilio_sms_from.strip() and await self._dispatch_channel(
+                channel="sms", recipient=to_phone, message=msg
+            ):
+                return True
+            if self._twilio_wa_from.strip():
+                return await self._dispatch_channel(channel="whatsapp", recipient=to_phone, message=msg)
+            return False
+        return await self._dispatch_channel(channel="sms", recipient=to_phone, message=msg)

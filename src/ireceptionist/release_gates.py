@@ -10,7 +10,10 @@ from ireceptionist.integrations.pg_pool import (
     close_all_pg_pools,
     pg_connection,
 )
-from ireceptionist.integrations.razorpay_client import is_razorpay_configured
+from ireceptionist.integrations.razorpay_client import (
+    is_direct_upi_configured,
+    is_razorpay_configured,
+)
 from ireceptionist.settings import AppSettings, get_settings
 
 
@@ -73,6 +76,8 @@ def evaluate_release_gates(
         s.twilio_account_sid.strip() or s.gupshup_api_key.strip()
     )
     has_razorpay = is_razorpay_configured(s) and bool(s.razorpay_webhook_secret.strip())
+    has_direct_upi = is_direct_upi_configured(s)
+    has_billing_payment = has_razorpay or has_direct_upi
     has_google_oauth = bool(
         s.google_oauth_client_id.strip() and s.google_oauth_client_secret.strip()
     )
@@ -112,13 +117,17 @@ def evaluate_release_gates(
         "speech_and_llm_configured": has_speech,
         "google_oauth_configured": has_google_oauth,
         "live_messaging_configured": has_messaging,
-        "razorpay_webhook_ready": has_razorpay,
+        "billing_payment_ready": has_billing_payment,
         "public_base_url_configured": bool(s.public_base_url.strip().startswith("https://")),
     }
     gate_c = {
         "name": "Gate C — Controlled Paying Pilot",
         "ready": all(pilot_checks.values()),
         "checks": pilot_checks,
+        "payment_modes": {
+            "direct_upi_ready": has_direct_upi,
+            "razorpay_webhook_ready": has_razorpay,
+        },
         "rls_role_detail": rls_detail,
     }
     if close_pools:

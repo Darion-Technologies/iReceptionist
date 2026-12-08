@@ -1,0 +1,36 @@
+services:
+  - type: web
+    name: ireceptionist-api
+    runtime: docker
+    plan: free
+    region: singapore
+    healthCheckPath: /readyz
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: AUTH_MODE
+        value: enforced
+      - key: TRUST_PROXY_HEADERS
+        value: "true"
+      - key: AUTH_SESSION_SECRET
+        generateValue: true
+      - key: DATABASE_URL
+        sync: false
+      - key: PUBLIC_BASE_URL
+        sync: false
+      - key: LIVEKIT_URL
+        sync: false
+      - key: LIVEKIT_API_KEY
+        sync: false
+      - key: LIVEKIT_API_SECRET
+        sync: false
+      - key: LIVEKIT_SIP_TRUNK_URI
+        sync: false
+      - key: SARVAM_API_KEY
+        sync: false
+      - key: PLIVO_AUTH_ID
+        sync: false
+      - key: PLIVO_AUTH_TOKEN
+        sync: false
+      - key: PLIVO_DID_NUMBER
+        sync: false

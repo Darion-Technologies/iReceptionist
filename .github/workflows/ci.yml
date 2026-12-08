@@ -43,7 +43,7 @@ jobs:
       - name: Install PostgreSQL client tools
         run: sudo apt-get update && sudo apt-get install -y postgresql-client
 
-      - name: Apply SQL migrations 001-005
+      - name: Apply SQL migrations 001-010
         run: |
           for f in migrations/0*.sql; do
             echo "Applying $f"
@@ -83,5 +83,8 @@ jobs:
     needs: [backend, frontend]
     steps:
       - uses: actions/checkout@v4
-      - name: Build API image
-        run: docker compose build api
+      - name: Validate Compose files & build API image
+        run: |
+          docker compose -f docker-compose.yml config --quiet
+          docker compose -f docker-compose.prod.yml config --quiet
+          docker compose build api

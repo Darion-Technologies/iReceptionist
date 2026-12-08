@@ -237,3 +237,29 @@ def test_live_postgres_010_mobile_otp_roundtrip() -> None:
             with psycopg.connect(dsn) as conn, conn.cursor() as cur:
                 cur.execute("DELETE FROM users WHERE id = %s::uuid", (uid,))
                 conn.commit()
+
+
+@pytest.mark.asyncio
+async def test_send_otp_falls_back_to_twilio_whatsapp_when_sms_unset(monkeypatch: pytest.MonkeyPatch) -> None:
+    from ireceptionist.integrations.messaging import MessagingDispatcher
+
+    calls: list[tuple[str, str, str]] = []
+
+    async def _fake_send_twilio(self, *, to_number: str, from_number: str, body: str) -> bool:
+        calls.append((to_number, from_number, body))
+        return True
+
+    monkeypatch.setattr(MessagingDispatcher, "_send_twilio", _fake_send_twilio)
+    dispatcher = MessagingDispatcher(
+        provider="twilio",
+        twilio_account_sid="AC123",
+        twilio_auth_token="tok123",
+        twilio_whatsapp_from="+14155238886",
+        twilio_sms_from="",
+    )
+    ok = await dispatcher.send_otp(to_phone="+919848011223", otp="654321")
+    assert ok is True
+    assert len(calls) == 1
+    assert calls[0][0] == "whatsapp:+919848011223"
+    assert calls[0][1] == "whatsapp:+14155238886"
+    assert "654321" in calls[0][2]

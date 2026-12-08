@@ -900,3 +900,60 @@ export function VerifyMobilePage() {
     </PortalShell>
   );
 }
+
+export function VerifyEmailPage() {
+  const [searchParams] = useSearchParams();
+  const token = (searchParams.get('token') || '').trim();
+  const [status, setStatus] = useState<'verifying' | 'verified' | 'error'>(
+    token ? 'verifying' : 'error'
+  );
+  const [message, setMessage] = useState(
+    token ? 'Verifying your email address…' : 'Missing or invalid email verification token.'
+  );
+
+  useEffect(() => {
+    if (!token) return;
+    apiFetch<{ verified: boolean }>('/api/v1/auth/verify-email', {
+      method: 'POST',
+      body: JSON.stringify({ token }),
+    })
+      .then(() => {
+        setStatus('verified');
+        setMessage('Your work email address has been verified.');
+      })
+      .catch((err) => {
+        setStatus('error');
+        setMessage(err instanceof Error ? err.message : 'Verification link is invalid or expired.');
+      });
+  }, [token]);
+
+  return (
+    <PortalShell
+      badge="Email Verification"
+      title="Verify your work email"
+      subtitle="Confirming your email secures account recovery and GST billing receipts."
+    >
+      <div className="max-w-md mx-auto rounded-2xl border border-[#e4e6ef] bg-white p-6 md:p-8 space-y-4 text-xs shadow-xs">
+        <div
+          className={`rounded-lg border px-3.5 py-3 ${
+            status === 'verified'
+              ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+              : status === 'error'
+              ? 'border-red-200 bg-red-50 text-red-700'
+              : 'border-[#e4e6ef] bg-[#fafbfe] text-tx-secondary'
+          }`}
+        >
+          {message}
+        </div>
+        <div className="flex items-center justify-end gap-3 pt-1">
+          <Link
+            to="/client"
+            className="h-9 px-4 inline-flex items-center justify-center rounded-lg bg-sr-indigo-600 hover:bg-sr-indigo-500 text-white font-semibold"
+          >
+            Continue to Portal
+          </Link>
+        </div>
+      </div>
+    </PortalShell>
+  );
+}

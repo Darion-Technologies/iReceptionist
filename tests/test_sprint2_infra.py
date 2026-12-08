@@ -109,6 +109,25 @@ def test_livez_readyz_request_id_and_csrf_guard(
     )
     assert same.status_code == 200
 
+    # Local Vite dev origin is allowed in development mode even when proxied to 127.0.0.1:8000
+    from ireceptionist.api.auth_routes import get_auth_storage
+    from ireceptionist.integrations.auth_storage import AuthStorage
+
+    dev_cfg = cfg.model_copy(update={"app_env": "development"})
+    app.dependency_overrides[get_settings] = lambda: dev_cfg
+    app.dependency_overrides[get_auth_storage] = lambda: AuthStorage()
+    vite_dev = client.post(
+        "/api/v1/auth/logout",
+        headers={
+            "Origin": "http://localhost:5173",
+            "Host": "127.0.0.1:8000",
+            "Cookie": f"{cfg.auth_cookie_name}=dummy-session-token",
+        },
+    )
+    assert vite_dev.status_code == 200
+    app.dependency_overrides.pop(get_auth_storage, None)
+    app.dependency_overrides[get_settings] = lambda: cfg
+
     # Server-to-server webhook POST without session cookie is not blocked by CSRF cookie guard
     webhook = client.post(
         "/api/v1/billing/webhooks/razorpay",

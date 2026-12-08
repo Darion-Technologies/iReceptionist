@@ -27,6 +27,7 @@ from ireceptionist.config import (
     load_client_config,
 )
 from ireceptionist.integrations.billing_storage import (
+    PLAN_CATALOG,
     BillingCycle,
     BillingStorage,
     CostCategory,
@@ -38,10 +39,13 @@ from ireceptionist.integrations.billing_storage import (
 )
 from ireceptionist.integrations.messaging import MessagingDispatcher
 from ireceptionist.integrations.razorpay_client import (
+    build_upi_payment_uri,
     create_razorpay_subscription,
+    is_direct_upi_configured,
     is_razorpay_configured,
     render_gst_invoice_html,
     render_gst_invoice_pdf,
+    render_upi_qr_data_uri,
     verify_razorpay_signature,
 )
 from ireceptionist.settings import (
@@ -147,15 +151,36 @@ def update_client_subscription(
     except ClientConfigNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+    is_superadmin = ctx.user is not None and ctx.user.global_role == "superadmin"
+    current_sub = billing.get_or_create_subscription(client_id)
+
     if (
         payload.status is not None
         and settings.auth_mode.lower() == "enforced"
-        and (ctx.user is None or ctx.user.global_role != "superadmin")
+        and not is_superadmin
     ):
         raise HTTPException(
             status_code=403,
             detail="Only Superadmins can alter subscription lifecycle status directly.",
         )
+
+    if (
+        (
+            settings.app_env.lower() == "production"
+            or is_razorpay_configured(settings)
+            or is_direct_upi_configured(settings)
+        )
+        and not is_superadmin
+    ):
+        plan_changed = payload.plan_code is not None and payload.plan_code != current_sub.plan_code
+        cycle_changed = (
+            payload.billing_cycle is not None and payload.billing_cycle != current_sub.billing_cycle
+        )
+        if plan_changed or cycle_changed:
+            raise HTTPException(
+                status_code=403,
+                detail="Plan tier and billing cycle changes require completing UPI or Razorpay checkout.",
+            )
 
     billing.update_subscription(
         client_id,
@@ -337,6 +362,22 @@ def _serialize_invoice(inv: InvoiceRecord) -> dict[str, Any]:
     return d
 
 
+def _upi_payload_for_invoice(inv: InvoiceRecord, settings: AppSettings) -> dict[str, str]:
+    if not is_direct_upi_configured(settings) or inv.status == "paid" or inv.total_inr <= 0:
+        return {}
+    upi_uri = build_upi_payment_uri(
+        upi_id=settings.merchant_upi_id.strip(),
+        payee_name=settings.merchant_upi_name.strip() or settings.supplier_legal_name,
+        amount_inr=inv.total_inr,
+        transaction_note=f"iReceptionist {inv.invoice_number}",
+        transaction_ref=inv.invoice_number.replace("/", "-"),
+    )
+    return {
+        "upi_uri": upi_uri,
+        "qr_data_uri": render_upi_qr_data_uri(upi_uri),
+    }
+
+
 @router.get("/api/v1/admin/usage", dependencies=[Depends(require_superadmin)])
 def admin_usage_overview(
     settings: SettingsDep,
@@ -400,13 +441,22 @@ def list_client_invoices(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     return {
         "razorpay_configured": is_razorpay_configured(settings),
-        "invoices": [_serialize_invoice(inv) for inv in billing.list_invoices(client_id=client_id)],
+        "direct_upi_configured": is_direct_upi_configured(settings),
+        "merchant_upi_id": settings.merchant_upi_id.strip(),
+        "invoices": [
+            {**_serialize_invoice(inv), **_upi_payload_for_invoice(inv, settings)}
+            for inv in billing.list_invoices(client_id=client_id)
+        ],
     }
 
 
 class CheckoutRequest(BaseModel):
     plan_code: PlanCode = "growth"
     billing_cycle: BillingCycle = "monthly"
+
+
+class SubmitUtrRequest(BaseModel):
+    utr: str = Field(min_length=6, max_length=32, pattern=r"^[A-Za-z0-9_-]{6,32}$")
 
 
 @router.post("/api/v1/clients/{client_id}/billing/checkout")
@@ -424,6 +474,38 @@ async def start_billing_checkout(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     sub = billing.get_or_create_subscription(client_id, billing_email=cfg.agency.agent_email)
+    if not is_razorpay_configured(settings) and is_direct_upi_configured(settings):
+        spec = PLAN_CATALOG[payload.plan_code]
+        subtotal = (
+            float(spec["annual_monthly_inr"]) * 12
+            if payload.billing_cycle == "annual"
+            else float(spec["monthly_price_inr"])
+        )
+        inv = billing.create_invoice(
+            client_id=client_id,
+            subtotal_inr=subtotal,
+            status="issued",
+            plan_code=payload.plan_code,
+            billing_cycle=payload.billing_cycle,
+        )
+        upi_extra = _upi_payload_for_invoice(inv, settings)
+        inv_dict = {**_serialize_invoice(inv), **upi_extra}
+        return {
+            "mode": "direct_upi",
+            "subscription_id": sub.razorpay_subscription_id,
+            "customer_id": sub.razorpay_customer_id,
+            "short_url": None,
+            "status": sub.status,
+            "merchant_upi_id": settings.merchant_upi_id.strip(),
+            "detail": (
+                f"Scan the UPI QR or pay ₹{inv.total_inr:,.2f} to {settings.merchant_upi_id.strip()}, "
+                "then submit your 12-digit UTR to activate."
+            ),
+            **upi_extra,
+            "invoice": inv_dict,
+            "summary": billing.get_client_usage_summary(client_id),
+        }
+
     try:
         checkout = await create_razorpay_subscription(
             client_id=client_id,
@@ -434,12 +516,13 @@ async def start_billing_checkout(
         )
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
-    sub = billing.update_subscription(
-        client_id,
-        plan_code=payload.plan_code,
-        billing_cycle=payload.billing_cycle,
-    )
     is_sandbox = checkout["mode"] == "sandbox"
+    if is_sandbox:
+        sub = billing.update_subscription(
+            client_id,
+            plan_code=payload.plan_code,
+            billing_cycle=payload.billing_cycle,
+        )
     billing.attach_razorpay_subscription(
         client_id=client_id,
         customer_id=checkout["customer_id"],
@@ -454,6 +537,8 @@ async def start_billing_checkout(
             client_id=client_id,
             subtotal_inr=subtotal,
             status="issued",
+            plan_code=payload.plan_code,
+            billing_cycle=payload.billing_cycle,
         )
         invoice_dict = _serialize_invoice(inv)
     return {
@@ -461,6 +546,37 @@ async def start_billing_checkout(
         "invoice": invoice_dict,
         "summary": billing.get_client_usage_summary(client_id),
     }
+
+
+@router.post("/api/v1/clients/{client_id}/invoices/{invoice_id}/submit-utr")
+async def submit_invoice_upi_utr(
+    client_id: str,
+    invoice_id: str,
+    payload: SubmitUtrRequest,
+    settings: SettingsDep,
+    billing: BillingStorageDep,
+    ctx: SessionCtxDep,
+) -> dict[str, Any]:
+    _require_client_admin(client_id, settings, ctx)
+    inv = billing.get_invoice(invoice_id)
+    if inv is None or inv.client_id != client_id:
+        raise HTTPException(status_code=404, detail="Invoice not found.")
+    if inv.status == "paid":
+        raise HTTPException(status_code=400, detail="Invoice is already marked paid.")
+    updated = billing.set_invoice_upi_utr(invoice_id, payload.utr)
+    assert updated is not None
+    alert_phone = settings.merchant_alert_phone.strip()
+    if alert_phone:
+        plan_note = f" ({updated.plan_code}/{updated.billing_cycle})" if updated.plan_code else ""
+        msg = (
+            f"[iReceptionist UPI] Tenant {client_id} submitted UTR {updated.upi_utr} "
+            f"for {updated.invoice_number} (INR {updated.total_inr:,.2f}){plan_note}. "
+            "Verify bank credit and tap Mark Paid in /admin."
+        )
+        await _dispatcher_for_billing(settings).send_system_alert(
+            recipient_phone=alert_phone, message=msg
+        )
+    return {**_serialize_invoice(updated), **_upi_payload_for_invoice(updated, settings)}
 
 
 @router.post("/api/v1/clients/{client_id}/billing/generate-invoice", status_code=201)
@@ -479,8 +595,14 @@ def generate_cycle_invoice(
     subtotal = float(summary["subscription"]["cycle_price_inr"]) + float(
         summary["usage"]["overage_inr"]
     )
-    inv = billing.create_invoice(client_id=client_id, subtotal_inr=subtotal, status="issued")
-    return _serialize_invoice(inv)
+    inv = billing.create_invoice(
+        client_id=client_id,
+        subtotal_inr=subtotal,
+        status="issued",
+        plan_code=str(summary["subscription"]["plan_code"]),
+        billing_cycle=str(summary["subscription"]["billing_cycle"]),
+    )
+    return {**_serialize_invoice(inv), **_upi_payload_for_invoice(inv, settings)}
 
 
 @router.get("/api/v1/invoices/{invoice_id}/receipt", response_model=None)
@@ -524,6 +646,8 @@ def get_invoice_receipt(
         supplier_name=settings.supplier_legal_name,
         supplier_gstin=settings.supplier_gstin,
         supplier_state_code=settings.supplier_state_code,
+        upi_id=settings.merchant_upi_id.strip(),
+        upi_payee_name=settings.merchant_upi_name.strip() or settings.supplier_legal_name,
     )
     return HTMLResponse(content=html_body)
 
@@ -557,10 +681,22 @@ def admin_mark_invoice_paid(
     invoice_id: str,
     billing: BillingStorageDep,
 ) -> dict[str, Any]:
-    inv = billing.mark_invoice_paid(invoice_id, razorpay_payment_id=f"manual_{invoice_id[:8]}")
-    if inv is None:
+    existing = billing.get_invoice(invoice_id)
+    if existing is None:
         raise HTTPException(status_code=404, detail="Invoice not found.")
-    billing.update_subscription(inv.client_id, status="active")
+    ref = "" if existing.upi_utr else f"manual_{invoice_id[:8]}"
+    inv = billing.mark_invoice_paid(invoice_id, razorpay_payment_id=ref)
+    assert inv is not None
+    paid_plan: PlanCode | None = inv.plan_code if inv.plan_code in PLAN_CATALOG else None  # type: ignore[assignment]
+    paid_cycle: BillingCycle | None = (
+        inv.billing_cycle if inv.billing_cycle in ("monthly", "annual") else None  # type: ignore[assignment]
+    )
+    billing.update_subscription(
+        inv.client_id,
+        plan_code=paid_plan,
+        billing_cycle=paid_cycle,
+        status="active",
+    )
     return _serialize_invoice(inv)
 
 
@@ -619,7 +755,18 @@ async def razorpay_webhook(
         return {"received": True, "duplicate": True, "event": event_name, "client_id": target_client}
 
     if event_name in ("subscription.activated", "subscription.charged"):
-        billing.update_subscription(target_client, status="active")
+        note_plan = str(notes.get("plan_code") or "").strip()
+        note_cycle = str(notes.get("billing_cycle") or "").strip()
+        paid_plan: PlanCode | None = note_plan if note_plan in PLAN_CATALOG else None  # type: ignore[assignment]
+        paid_cycle: BillingCycle | None = (
+            note_cycle if note_cycle in ("monthly", "annual") else None  # type: ignore[assignment]
+        )
+        billing.update_subscription(
+            target_client,
+            plan_code=paid_plan,
+            billing_cycle=paid_cycle,
+            status="active",
+        )
         # Mark most recent issued invoice paid, or issue + mark paid cleanly
         existing_invs = billing.list_invoices(client_id=target_client, limit=5)
         open_inv = next((i for i in existing_invs if i.status == "issued"), None)

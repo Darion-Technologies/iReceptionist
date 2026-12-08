@@ -130,6 +130,9 @@ CREATE TABLE IF NOT EXISTS invoices (
     total_inr REAL NOT NULL,
     status TEXT NOT NULL DEFAULT 'issued',
     razorpay_payment_id TEXT NOT NULL DEFAULT '',
+    plan_code TEXT NOT NULL DEFAULT '',
+    billing_cycle TEXT NOT NULL DEFAULT '',
+    upi_utr TEXT NOT NULL DEFAULT '',
     pdf_url TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 );
@@ -230,6 +233,9 @@ class InvoiceRecord:
     total_inr: float
     status: Literal["draft", "issued", "paid", "void"] = "issued"
     razorpay_payment_id: str = ""
+    plan_code: str = ""
+    billing_cycle: str = ""
+    upi_utr: str = ""
     pdf_url: str = ""
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
@@ -280,6 +286,10 @@ class BillingStorage:
         conn = sqlite3.connect(str(db_file), check_same_thread=False)
         conn.row_factory = sqlite3.Row
         conn.executescript(_SQLITE_BILLING_DDL)
+        cols = {row["name"] for row in conn.execute("PRAGMA table_info(invoices)").fetchall()}
+        for col in ("plan_code", "billing_cycle", "upi_utr"):
+            if col not in cols:
+                conn.execute(f"ALTER TABLE invoices ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
         return conn
 
     @staticmethod
@@ -833,6 +843,7 @@ class BillingStorage:
 
     @staticmethod
     def _row_to_invoice(r: Any, *, is_sqlite: bool = False) -> InvoiceRecord:
+        keys = set(r.keys()) if hasattr(r, "keys") else set()
         return InvoiceRecord(
             id=r["id"] if is_sqlite else str(r["id"]),
             invoice_number=r["invoice_number"],
@@ -844,6 +855,9 @@ class BillingStorage:
             total_inr=float(r["total_inr"]),
             status=r["status"],
             razorpay_payment_id=r["razorpay_payment_id"] or "",
+            plan_code=(r["plan_code"] or "") if "plan_code" in keys else "",
+            billing_cycle=(r["billing_cycle"] or "") if "billing_cycle" in keys else "",
+            upi_utr=(r["upi_utr"] or "") if "upi_utr" in keys else "",
             pdf_url=r["pdf_url"] or "",
             created_at=_parse_dt(r["created_at"]),
         )
@@ -901,6 +915,9 @@ class BillingStorage:
         period_end: str | None = None,
         status: Literal["draft", "issued", "paid", "void"] = "issued",
         razorpay_payment_id: str = "",
+        plan_code: str = "",
+        billing_cycle: str = "",
+        upi_utr: str = "",
     ) -> InvoiceRecord:
         sub = self.get_or_create_subscription(client_id)
         p_start = period_start or sub.current_period_start.date().isoformat()
@@ -937,11 +954,12 @@ class BillingStorage:
                             """
                             INSERT INTO invoices (
                                 id, invoice_number, client_id, period_start, period_end,
-                                subtotal_inr, gst_inr, total_inr, status, razorpay_payment_id, pdf_url, created_at
-                            ) VALUES (%s::uuid, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                                subtotal_inr, gst_inr, total_inr, status, razorpay_payment_id,
+                                plan_code, billing_cycle, upi_utr, pdf_url, created_at
+                            ) VALUES (%s::uuid, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                             RETURNING *
                             """,
-                            (inv_id, inv_num, client_id, p_start, p_end, subtotal, gst, total, status, razorpay_payment_id, pdf_url, now),
+                            (inv_id, inv_num, client_id, p_start, p_end, subtotal, gst, total, status, razorpay_payment_id, plan_code, billing_cycle, upi_utr, pdf_url, now),
                         )
                         r = cur.fetchone()
                         conn.commit()
@@ -959,10 +977,11 @@ class BillingStorage:
                             """
                             INSERT INTO invoices (
                                 id, invoice_number, client_id, period_start, period_end,
-                                subtotal_inr, gst_inr, total_inr, status, razorpay_payment_id, pdf_url, created_at
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                subtotal_inr, gst_inr, total_inr, status, razorpay_payment_id,
+                                plan_code, billing_cycle, upi_utr, pdf_url, created_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
-                            (inv_id, inv_num, client_id, p_start, p_end, subtotal, gst, total, status, razorpay_payment_id, pdf_url, now.isoformat()),
+                            (inv_id, inv_num, client_id, p_start, p_end, subtotal, gst, total, status, razorpay_payment_id, plan_code, billing_cycle, upi_utr, pdf_url, now.isoformat()),
                         )
                         conn.commit()
                         r = conn.execute("SELECT * FROM invoices WHERE id = ?", (inv_id,)).fetchone()
@@ -983,6 +1002,9 @@ class BillingStorage:
             total_inr=total,
             status=status,
             razorpay_payment_id=razorpay_payment_id,
+            plan_code=plan_code,
+            billing_cycle=billing_cycle,
+            upi_utr=upi_utr,
             pdf_url=pdf_url,
             created_at=now,
         )
@@ -1041,9 +1063,50 @@ class BillingStorage:
                 return self._row_to_invoice(r, is_sqlite=True) if r else None
         return next((i for i in self._invoices if i.id == invoice_id), None)
 
+    def set_invoice_upi_utr(self, invoice_id: str, upi_utr: str) -> InvoiceRecord | None:
+        clean_utr = upi_utr.strip().upper()
+        if self.is_postgres_enabled:
+            with (
+                pg_connection(
+                    self._database_url,
+                    row_factory=dict_row,
+                    tenant_id="*",
+                ) as conn,
+                conn.cursor() as cur,
+            ):
+                cur.execute(
+                    """
+                    UPDATE invoices
+                    SET upi_utr = %s
+                    WHERE id = %s::uuid AND status <> 'paid'
+                    RETURNING *
+                    """,
+                    (clean_utr, invoice_id),
+                )
+                r = cur.fetchone()
+                conn.commit()
+                return self._row_to_invoice(r) if r else None
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                conn.execute(
+                    "UPDATE invoices SET upi_utr = ? WHERE id = ? AND status <> 'paid'",
+                    (clean_utr, invoice_id),
+                )
+                conn.commit()
+                r = conn.execute("SELECT * FROM invoices WHERE id = ?", (invoice_id,)).fetchone()
+                return self._row_to_invoice(r, is_sqlite=True) if r else None
+        inv = self.get_invoice(invoice_id)
+        if inv and inv.status != "paid":
+            inv.upi_utr = clean_utr
+        return inv
+
     def mark_invoice_paid(
         self, invoice_id: str, razorpay_payment_id: str = ""
     ) -> InvoiceRecord | None:
+        existing = self.get_invoice(invoice_id)
+        effective_ref = razorpay_payment_id.strip() or (
+            f"upi_utr:{existing.upi_utr}" if existing and existing.upi_utr else ""
+        )
         if self.is_postgres_enabled:
             with (
                 pg_connection(
@@ -1061,7 +1124,7 @@ class BillingStorage:
                     WHERE id = %s::uuid
                     RETURNING *
                     """,
-                    (razorpay_payment_id, razorpay_payment_id, invoice_id),
+                    (effective_ref, effective_ref, invoice_id),
                 )
                 r = cur.fetchone()
                 conn.commit()
@@ -1075,7 +1138,7 @@ class BillingStorage:
                         razorpay_payment_id = CASE WHEN ? <> '' THEN ? ELSE razorpay_payment_id END
                     WHERE id = ?
                     """,
-                    (razorpay_payment_id, razorpay_payment_id, invoice_id),
+                    (effective_ref, effective_ref, invoice_id),
                 )
                 conn.commit()
                 r = conn.execute("SELECT * FROM invoices WHERE id = ?", (invoice_id,)).fetchone()
@@ -1083,8 +1146,8 @@ class BillingStorage:
         inv = self.get_invoice(invoice_id)
         if inv:
             inv.status = "paid"
-            if razorpay_payment_id:
-                inv.razorpay_payment_id = razorpay_payment_id
+            if effective_ref:
+                inv.razorpay_payment_id = effective_ref
         return inv
 
     def attach_razorpay_subscription(

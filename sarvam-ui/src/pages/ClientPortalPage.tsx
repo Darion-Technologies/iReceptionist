@@ -83,6 +83,13 @@ export function ClientPortalPage() {
   const [subEmail, setSubEmail] = useState('');
   const [subSaving, setSubSaving] = useState(false);
   const [invoices, setInvoices] = useState<InvoiceItem[]>([]);
+  const [razorpayConfigured, setRazorpayConfigured] = useState(false);
+  const [directUpiConfigured, setDirectUpiConfigured] = useState(false);
+  const [merchantUpiId, setMerchantUpiId] = useState('');
+  const [activeUpiInvoice, setActiveUpiInvoice] = useState<InvoiceItem | null>(null);
+  const [utrInput, setUtrInput] = useState('');
+  const [utrSubmitting, setUtrSubmitting] = useState(false);
+  const [isSuperadmin, setIsSuperadmin] = useState(false);
   const [checkoutBusy, setCheckoutBusy] = useState(false);
   const [members, setMembers] = useState<TeamMember[]>([]);
   const [inviteEmail, setInviteEmail] = useState('');
@@ -215,10 +222,28 @@ export function ClientPortalPage() {
     try {
       const [u, invRes] = await Promise.all([
         apiFetch<ClientUsageSummary>(`/api/v1/clients/${encodeURIComponent(id)}/usage`),
-        apiFetch<{ invoices: InvoiceItem[] }>(`/api/v1/clients/${encodeURIComponent(id)}/invoices`).catch(() => ({ invoices: [] })),
+        apiFetch<{
+          invoices: InvoiceItem[];
+          razorpay_configured?: boolean;
+          direct_upi_configured?: boolean;
+          merchant_upi_id?: string;
+        }>(`/api/v1/clients/${encodeURIComponent(id)}/invoices`).catch(() => ({
+          invoices: [],
+          razorpay_configured: false,
+          direct_upi_configured: false,
+          merchant_upi_id: '',
+        })),
       ]);
       setUsageSummary(u);
-      setInvoices(invRes.invoices || []);
+      const invList = invRes.invoices || [];
+      setInvoices(invList);
+      setRazorpayConfigured(Boolean(invRes.razorpay_configured));
+      setDirectUpiConfigured(Boolean(invRes.direct_upi_configured));
+      setMerchantUpiId(invRes.merchant_upi_id || '');
+      if (activeUpiInvoice) {
+        const refreshed = invList.find((item) => item.id === activeUpiInvoice.id) || null;
+        setActiveUpiInvoice(refreshed && refreshed.status !== 'paid' ? refreshed : null);
+      }
       setSubPlan(u.subscription.plan_code);
       setSubCycle(u.subscription.billing_cycle);
       setSubPolicy(u.subscription.overage_policy);
@@ -242,6 +267,7 @@ export function ClientPortalPage() {
   useEffect(() => {
     apiFetch<AuthMeResponse>('/api/v1/auth/me')
       .then((me) => {
+        setIsSuperadmin(me.user?.global_role === 'superadmin');
         if (me.auth_mode === 'enforced' && !me.authenticated) return;
         loadDashboard(clientId);
         loadUsage(clientId);
@@ -1938,6 +1964,7 @@ export function ClientPortalPage() {
                         const res = await apiFetch<{
                           mode: string;
                           short_url?: string | null;
+                          invoice?: InvoiceItem | null;
                           detail: string;
                         }>(`/api/v1/clients/${encodeURIComponent(data.client.client_id)}/billing/checkout`, {
                           method: 'POST',
@@ -1946,10 +1973,14 @@ export function ClientPortalPage() {
                         if (res.short_url) {
                           window.open(res.short_url, '_blank', 'noopener,noreferrer');
                         }
+                        if (res.mode === 'direct_upi' && res.invoice) {
+                          setActiveUpiInvoice(res.invoice);
+                          setUtrInput(res.invoice.upi_utr || '');
+                        }
                         await loadUsage(clientId);
                         showToast(res.detail);
                       } catch (err) {
-                        showToast(err instanceof Error ? err.message : 'Unable to start Razorpay checkout.');
+                        showToast(err instanceof Error ? err.message : 'Unable to start checkout.');
                       } finally {
                         setCheckoutBusy(false);
                       }
@@ -1958,6 +1989,8 @@ export function ClientPortalPage() {
                   >
                     {checkoutBusy
                       ? 'Connecting…'
+                      : !razorpayConfigured && directUpiConfigured
+                      ? 'Pay via UPI QR (0% Fee)'
                       : usageSummary?.subscription.razorpay_subscription_id
                       ? 'Manage / Renew Autopay'
                       : 'Activate UPI / Card Autopay'}
@@ -1966,10 +1999,14 @@ export function ClientPortalPage() {
                     type="button"
                     onClick={async () => {
                       try {
-                        await apiFetch(
+                        const createdInv = await apiFetch<InvoiceItem>(
                           `/api/v1/clients/${encodeURIComponent(data.client.client_id)}/billing/generate-invoice`,
                           { method: 'POST' }
                         );
+                        if (createdInv.qr_data_uri) {
+                          setActiveUpiInvoice(createdInv);
+                          setUtrInput('');
+                        }
                         await loadUsage(clientId);
                         showToast('Generated GST tax invoice for current cycle.');
                       } catch (err) {
@@ -1982,6 +2019,89 @@ export function ClientPortalPage() {
                   </button>
                 </div>
               </div>
+
+              {activeUpiInvoice && activeUpiInvoice.qr_data_uri && activeUpiInvoice.status !== 'paid' && (
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50/50 p-4 space-y-3">
+                  <div className="flex flex-wrap items-start gap-4">
+                    <img
+                      src={activeUpiInvoice.qr_data_uri}
+                      alt="Direct UPI Payment QR"
+                      className="w-32 h-32 rounded-lg border border-[#e4e6ef] bg-white p-1 shrink-0"
+                    />
+                    <div className="flex-1 min-w-[200px] space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10.5px] font-matter-semi-mono uppercase text-emerald-800">
+                          Direct UPI Pay · {activeUpiInvoice.invoice_number}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setActiveUpiInvoice(null)}
+                          className="text-[11px] text-tx-tertiary hover:text-tx cursor-pointer"
+                        >
+                          Dismiss
+                        </button>
+                      </div>
+                      <p className="text-sm font-semibold text-tx">
+                        Pay ₹{activeUpiInvoice.total_inr.toFixed(2)} to{' '}
+                        <span className="font-mono">{merchantUpiId}</span>
+                      </p>
+                      <p className="text-[11px] text-tx-secondary">
+                        Scan with GPay, PhonePe, Paytm, or BHIM. After paying, submit your 12-digit UTR below so our desk confirms and activates your plan.
+                      </p>
+                      {activeUpiInvoice.upi_uri && (
+                        <a
+                          href={activeUpiInvoice.upi_uri}
+                          className="inline-flex h-8 px-3 items-center rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-medium"
+                        >
+                          Open UPI App ↗
+                        </a>
+                      )}
+                    </div>
+                  </div>
+
+                  <form
+                    onSubmit={async (e) => {
+                      e.preventDefault();
+                      setUtrSubmitting(true);
+                      try {
+                        const updated = await apiFetch<InvoiceItem>(
+                          `/api/v1/clients/${encodeURIComponent(data.client.client_id)}/invoices/${encodeURIComponent(activeUpiInvoice.id)}/submit-utr`,
+                          {
+                            method: 'POST',
+                            body: JSON.stringify({ utr: utrInput.trim() }),
+                          }
+                        );
+                        setActiveUpiInvoice(updated);
+                        await loadUsage(clientId);
+                        showToast(`Submitted UTR ${updated.upi_utr} — awaiting confirmation.`);
+                      } catch (err) {
+                        showToast(err instanceof Error ? err.message : 'Unable to submit UTR.');
+                      } finally {
+                        setUtrSubmitting(false);
+                      }
+                    }}
+                    className="flex flex-wrap gap-2 pt-2 border-t border-emerald-200/70"
+                  >
+                    <input
+                      type="text"
+                      required
+                      minLength={6}
+                      maxLength={32}
+                      value={utrInput}
+                      onChange={(e) => setUtrInput(e.target.value)}
+                      placeholder="Enter 12-digit UPI UTR / Ref #"
+                      className="flex-1 min-w-[180px] h-9 px-3 rounded-lg border border-[#dcdfe9] bg-white font-mono uppercase text-xs"
+                    />
+                    <button
+                      type="submit"
+                      disabled={utrSubmitting}
+                      className="h-9 px-4 rounded-lg bg-sr-indigo-600 hover:bg-sr-indigo-500 disabled:opacity-60 text-white text-xs font-medium cursor-pointer"
+                    >
+                      {utrSubmitting ? 'Submitting…' : 'Submit UTR'}
+                    </button>
+                  </form>
+                </div>
+              )}
             </div>
 
             {/* GST Tax Invoices Table */}
@@ -2007,7 +2127,14 @@ export function ClientPortalPage() {
                   <tbody className="divide-y divide-[#eef0f6]">
                     {invoices.map((inv) => (
                       <tr key={inv.id}>
-                        <td className="py-2.5 px-4 font-mono font-medium text-tx">{inv.invoice_number}</td>
+                        <td className="py-2.5 px-4 font-mono font-medium text-tx">
+                          {inv.invoice_number}
+                          {inv.plan_code && (
+                            <span className="ml-1.5 text-[10px] font-sans uppercase text-tx-tertiary">
+                              ({inv.plan_code})
+                            </span>
+                          )}
+                        </td>
                         <td className="py-2.5 px-3 tabular-nums font-medium text-tx">₹{inv.total_inr.toFixed(2)}</td>
                         <td className="py-2.5 px-3">
                           <span
@@ -2019,8 +2146,25 @@ export function ClientPortalPage() {
                           >
                             {inv.status}
                           </span>
+                          {inv.upi_utr && inv.status !== 'paid' && (
+                            <span className="block mt-0.5 text-[10px] font-mono text-emerald-700">
+                              UTR: {inv.upi_utr}
+                            </span>
+                          )}
                         </td>
                         <td className="py-2.5 px-4 text-right space-x-2 whitespace-nowrap">
+                          {inv.status !== 'paid' && inv.qr_data_uri && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setActiveUpiInvoice(inv);
+                                setUtrInput(inv.upi_utr || '');
+                              }}
+                              className="text-emerald-700 hover:underline font-medium cursor-pointer"
+                            >
+                              Pay UPI
+                            </button>
+                          )}
                           <a
                             href={inv.pdf_url}
                             target="_blank"
@@ -2083,18 +2227,21 @@ export function ClientPortalPage() {
               e.preventDefault();
               setSubSaving(true);
               try {
+                const payload: Record<string, string> = {
+                  overage_policy: subPolicy,
+                  gstin: subGstin,
+                  billing_email: subEmail,
+                };
+                if (!(razorpayConfigured || directUpiConfigured) || isSuperadmin) {
+                  payload.plan_code = subPlan;
+                  payload.billing_cycle = subCycle;
+                }
                 await apiFetch(`/api/v1/clients/${encodeURIComponent(data.client.client_id)}/subscription`, {
                   method: 'PUT',
-                  body: JSON.stringify({
-                    plan_code: subPlan,
-                    billing_cycle: subCycle,
-                    overage_policy: subPolicy,
-                    gstin: subGstin,
-                    billing_email: subEmail,
-                  }),
+                  body: JSON.stringify(payload),
                 });
                 await loadUsage(clientId);
-                showToast('Subscription plan & quota settings updated.');
+                showToast('Subscription settings updated.');
               } catch (err) {
                 showToast(err instanceof Error ? err.message : 'Could not save plan settings.');
               } finally {
@@ -2164,12 +2311,22 @@ export function ClientPortalPage() {
                   className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9] uppercase font-mono"
                 />
               </div>
+              {(razorpayConfigured || directUpiConfigured) && !isSuperadmin && (
+                <p className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-2">
+                  Plan tier and cycle upgrades activate once payment is confirmed via{' '}
+                  {razorpayConfigured ? 'Razorpay checkout' : 'Direct UPI QR & UTR'} on the left.
+                </p>
+              )}
               <button
                 type="submit"
                 disabled={subSaving}
                 className="w-full h-9 rounded-lg bg-sr-indigo-600 hover:bg-sr-indigo-500 disabled:opacity-60 text-white font-medium cursor-pointer"
               >
-                {subSaving ? 'Updating Plan…' : 'Update Plan & Quotas'}
+                {subSaving
+                  ? 'Saving…'
+                  : (razorpayConfigured || directUpiConfigured) && !isSuperadmin
+                  ? 'Save Overage & GST Settings'
+                  : 'Update Plan & Quotas'}
               </button>
             </div>
           </form>

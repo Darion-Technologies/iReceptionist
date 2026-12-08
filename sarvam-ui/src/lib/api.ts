@@ -344,6 +344,11 @@ export interface InvoiceItem {
   total_inr: number;
   status: 'draft' | 'issued' | 'paid' | 'void';
   razorpay_payment_id: string;
+  plan_code?: string;
+  billing_cycle?: string;
+  upi_utr?: string;
+  upi_uri?: string;
+  qr_data_uri?: string;
   pdf_url: string;
   created_at: string;
 }

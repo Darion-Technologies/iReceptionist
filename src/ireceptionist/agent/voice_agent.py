@@ -566,10 +566,11 @@ async def entrypoint(ctx: agents.JobContext) -> None:
 
 
 if __name__ == "__main__":
+    _worker_settings = get_settings()
     agents.cli.run_app(
         agents.WorkerOptions(
             entrypoint_fnc=entrypoint,
             prewarm_fnc=prewarm,
-            num_idle_processes=2,
+            num_idle_processes=max(0, _worker_settings.livekit_num_idle_processes),
         )
     )

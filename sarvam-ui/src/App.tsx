@@ -62,6 +62,9 @@ const SignupPage = lazy(() =>
 const VerifyMobilePage = lazy(() =>
   import('./pages/AuthPages').then((m) => ({ default: m.VerifyMobilePage }))
 );
+const VerifyEmailPage = lazy(() =>
+  import('./pages/AuthPages').then((m) => ({ default: m.VerifyEmailPage }))
+);
 
 function LandingPage() {
   return (
@@ -183,6 +186,7 @@ export default function App() {
         <Route path="/login" element={<LoginPage />} />
         <Route path="/signup" element={<SignupPage />} />
         <Route path="/verify-mobile" element={<VerifyMobilePage />} />
+        <Route path="/verify-email" element={<VerifyEmailPage />} />
         <Route path="/forgot-password" element={<ForgotPasswordPage />} />
         <Route path="/reset-password" element={<ResetPasswordPage />} />
         <Route path="/invite/:token" element={<InviteAcceptPage />} />

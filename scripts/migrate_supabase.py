@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import secrets
 import sys
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse, urlunparse
 
 import psycopg
+from psycopg import sql
 
 from ireceptionist.config.loader import sync_yaml_tenants_to_db
 from ireceptionist.integrations.auth_storage import AuthStorage
@@ -20,6 +22,11 @@ def main() -> int:
         "--allow-local",
         action="store_true",
         help="Allow migrating a non-Supabase host in DATABASE_URL",
+    )
+    parser.add_argument(
+        "--provision-runtime-role",
+        action="store_true",
+        help="Create or rotate least-privilege 'irecep_runtime' role inheriting 'irecep_app' (FORCE RLS compliant)",
     )
     args = parser.parse_args()
 
@@ -50,10 +57,42 @@ def main() -> int:
 
     with psycopg.connect(dsn, **conn_kwargs) as conn:
         for mig in mig_files:
-            sql = mig.read_text(encoding="utf-8")
-            conn.execute(sql)
+            mig_sql = mig.read_text(encoding="utf-8")
+            conn.execute(mig_sql)
             conn.commit()
             print(f"Applied {mig.name}")
+
+    if args.provision_runtime_role:
+        runtime_password = secrets.token_urlsafe(24)
+        with psycopg.connect(dsn, **conn_kwargs) as conn, conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM pg_roles WHERE rolname = 'irecep_runtime'")
+            if cur.fetchone():
+                cur.execute(
+                    sql.SQL(
+                        "ALTER ROLE irecep_runtime WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS INHERIT PASSWORD {}"
+                    ).format(sql.Literal(runtime_password))
+                )
+            else:
+                cur.execute(
+                    sql.SQL(
+                        "CREATE ROLE irecep_runtime WITH LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS INHERIT PASSWORD {}"
+                    ).format(sql.Literal(runtime_password))
+                )
+            cur.execute("GRANT irecep_app TO irecep_runtime")
+            cur.execute("GRANT USAGE ON SCHEMA public TO irecep_runtime")
+            cur.execute("GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO irecep_runtime")
+            cur.execute("GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO irecep_runtime")
+            cur.execute("ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO irecep_runtime")
+            cur.execute("ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE, SELECT ON SEQUENCES TO irecep_runtime")
+            conn.commit()
+        parsed = urlparse(dsn)
+        netloc_host = parsed.hostname or "localhost"
+        if parsed.port:
+            netloc_host = f"{netloc_host}:{parsed.port}"
+        runtime_dsn = urlunparse(
+            (parsed.scheme, f"irecep_runtime:{quote(runtime_password, safe='')}@{netloc_host}", parsed.path, parsed.params, parsed.query, "")
+        )
+        print(f"Least-privilege RLS runtime DATABASE_URL={runtime_dsn}")
 
     synced = sync_yaml_tenants_to_db(settings.client_configs_dir, dsn, only_if_empty=True)
     if settings.bootstrap_superadmin_email and settings.bootstrap_superadmin_password:

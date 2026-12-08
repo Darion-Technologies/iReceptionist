@@ -201,3 +201,37 @@ docker compose logs -f --tail=100 voice-worker
 # Run automated test suite before deploying changes
 uv run pytest -v
 ```
+
+---
+
+## 7. Free Production-Grade Deployment (Zero Hosting Cost)
+
+To deploy the full stack (`api` + `voice-worker` + automatic HTTPS) for **₹0/month** in compute/DB hosting:
+
+### Stack Architecture (Free Tier)
+- **PostgreSQL + RLS:** Supabase Free Tier (already configured via `DATABASE_URL`)
+- **Compute & Automatic HTTPS (Recommended — Always-On, Zero Cold Start):** [`AWS_FREE_DEPLOYMENT.md`](./AWS_FREE_DEPLOYMENT.md) (`t3.micro` Mumbai `ap-south-1` Free Tier) or any Ubuntu VPS running [`docker-compose.prod.yml`](../docker-compose.prod.yml) + [`Caddyfile`](../Caddyfile) (`caddy` + `api` + `voice-worker`)
+- **Alternative PaaS Blueprints (Zero Server Ops):** [`render.yaml`](../render.yaml) (Render Free Web Service for `api`) or [`fly.toml`](../fly.toml) (`PORT`-aware container in `bom` Mumbai region)
+
+### Step A — Provision Least-Privilege RLS Database Role (One Time)
+Run migrations and generate the `irecep_runtime` (`NOSUPERUSER NOBYPASSRLS`) role inheriting `irecep_app`:
+
+```bash
+uv run python scripts/migrate_supabase.py --provision-runtime-role
+```
+
+Replace `DATABASE_URL` in `.env` with the printed `irecep_runtime` connection string so `FORCE ROW LEVEL SECURITY` is enforced at runtime.
+
+### Step B — Launch Full Production Stack with Automatic HTTPS
+Point your domain (or a free subdomain such as DuckDNS / Cloudflare DNS) to your VM IP, set `APP_DOMAIN` and `PUBLIC_BASE_URL=https://<your-domain>` in `.env`, then run:
+
+```bash
+mkdir -p data secrets/google_oauth
+APP_DOMAIN=reception.yourdomain.com docker compose -f docker-compose.prod.yml up -d --build
+```
+
+Verify release gates inside the running container:
+
+```bash
+docker compose -f docker-compose.prod.yml exec api python scripts/release_readiness_gate.py
+```

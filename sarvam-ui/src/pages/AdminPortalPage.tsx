@@ -696,7 +696,14 @@ export function AdminPortalPage() {
                   <tbody className="divide-y divide-[#eef0f6]">
                     {(adminUsage?.invoices ?? []).map((inv) => (
                       <tr key={inv.id} className="hover:bg-[#fafbfe]">
-                        <td className="py-2.5 px-4 font-mono font-medium text-tx">{inv.invoice_number}</td>
+                        <td className="py-2.5 px-4 font-mono font-medium text-tx">
+                          {inv.invoice_number}
+                          {inv.plan_code && (
+                            <span className="ml-1.5 text-[10px] font-sans uppercase text-tx-tertiary">
+                              ({inv.plan_code})
+                            </span>
+                          )}
+                        </td>
                         <td className="py-2.5 px-3 font-mono text-sr-indigo-800">{inv.client_id}</td>
                         <td className="py-2.5 px-3 tabular-nums text-tx-secondary">
                           ₹{inv.subtotal_inr.toFixed(2)} + ₹{inv.gst_inr.toFixed(2)}
@@ -712,6 +719,11 @@ export function AdminPortalPage() {
                           >
                             {inv.status}
                           </span>
+                          {inv.upi_utr && (
+                            <span className="block mt-0.5 text-[10px] font-mono text-emerald-700">
+                              UTR: {inv.upi_utr}
+                            </span>
+                          )}
                         </td>
                         <td className="py-2.5 px-4 text-right whitespace-nowrap space-x-1.5">
                           <a

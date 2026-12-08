@@ -49,6 +49,7 @@ class AppSettings(BaseSettings):
     livekit_api_key: str = ""
     livekit_api_secret: str = ""
     livekit_sip_trunk_uri: str = ""
+    livekit_num_idle_processes: int = 2
 
     # Telephony
     telephony_provider: str = "plivo"
@@ -91,7 +92,10 @@ class AppSettings(BaseSettings):
     google_oauth_state_secret: str = ""
     google_tokens_dir: Path = Path("secrets/google_oauth")
 
-    # Billing, Razorpay Subscriptions & GST Invoicing
+    # Billing, Direct UPI, Razorpay Subscriptions & GST Invoicing
+    merchant_upi_id: str = ""
+    merchant_upi_name: str = ""
+    merchant_alert_phone: str = ""
     razorpay_key_id: str = ""
     razorpay_key_secret: str = ""
     razorpay_webhook_secret: str = ""

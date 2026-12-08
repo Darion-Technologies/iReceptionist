@@ -7,8 +7,10 @@ import hmac
 import html
 import json
 from typing import Any
+from urllib.parse import urlencode
 
 import httpx
+import segno
 
 from ireceptionist.integrations.billing_storage import (
     PLAN_CATALOG,
@@ -22,6 +24,36 @@ RAZORPAY_SUBSCRIPTIONS_URL = "https://api.razorpay.com/v1/subscriptions"
 
 def is_razorpay_configured(settings: AppSettings) -> bool:
     return bool(settings.razorpay_key_id.strip() and settings.razorpay_key_secret.strip())
+
+
+def is_direct_upi_configured(settings: AppSettings) -> bool:
+    return bool(settings.merchant_upi_id.strip())
+
+
+def build_upi_payment_uri(
+    *,
+    upi_id: str,
+    payee_name: str,
+    amount_inr: float,
+    transaction_note: str,
+    transaction_ref: str = "",
+) -> str:
+    """Build a standard NPCI `upi://pay` deep link for any Indian UPI app."""
+    params: dict[str, str] = {
+        "pa": upi_id.strip(),
+        "pn": (payee_name or "iReceptionist").strip()[:60],
+        "am": f"{max(1.0, float(amount_inr)):.2f}",
+        "cu": "INR",
+        "tn": transaction_note.strip()[:50],
+    }
+    if transaction_ref.strip():
+        params["tr"] = transaction_ref.strip()[:35]
+    return f"upi://pay?{urlencode(params)}"
+
+
+def render_upi_qr_data_uri(upi_uri: str) -> str:
+    """Render an inline SVG data URI QR code for a UPI deep link."""
+    return segno.make(upi_uri, error="m").svg_data_uri(scale=5, border=2, dark="#131313")
 
 
 def verify_razorpay_signature(body: bytes, signature: str, secret: str) -> bool:
@@ -101,6 +133,8 @@ def render_gst_invoice_html(
     supplier_name: str,
     supplier_gstin: str,
     supplier_state_code: str,
+    upi_id: str = "",
+    upi_payee_name: str = "",
 ) -> str:
     """Render a clean, printable 18% GST Tax Invoice (SAC 998314)."""
     client_gstin = subscription.gstin if subscription else ""
@@ -120,11 +154,38 @@ def render_gst_invoice_html(
         """
     )
     plan_label = (
-        PLAN_CATALOG.get(subscription.plan_code, {}).get("name", "Subscription")
-        if subscription
-        else "Subscription"
+        PLAN_CATALOG.get(invoice.plan_code, {}).get("name")
+        or (PLAN_CATALOG.get(subscription.plan_code, {}).get("name") if subscription else None)
+        or "Subscription"
     )
     status_color = "#15803d" if invoice.status == "paid" else "#b45309"
+    upi_section = ""
+    if invoice.status != "paid" and upi_id.strip() and invoice.total_inr > 0:
+        upi_uri = build_upi_payment_uri(
+            upi_id=upi_id,
+            payee_name=upi_payee_name or supplier_name,
+            amount_inr=invoice.total_inr,
+            transaction_note=f"iReceptionist {invoice.invoice_number}",
+            transaction_ref=invoice.invoice_number.replace("/", "-"),
+        )
+        qr_uri = render_upi_qr_data_uri(upi_uri)
+        utr_line = (
+            f'<div class="muted" style="margin-top:6px;">Submitted UTR: <strong>{html.escape(invoice.upi_utr)}</strong> (awaiting confirmation)</div>'
+            if invoice.upi_utr
+            else '<div class="muted" style="margin-top:6px;">After paying, submit your 12-digit UTR in the Client Portal to activate.</div>'
+        )
+        upi_section = f"""
+    <div style="margin-top:24px;padding:18px;border:1px solid #e4e6ef;border-radius:12px;background:#fafbfe;display:flex;align-items:center;gap:18px;flex-wrap:wrap;">
+      <img src="{qr_uri}" alt="UPI QR Code" style="width:132px;height:132px;border-radius:8px;border:1px solid #e4e6ef;background:#fff;" />
+      <div style="flex:1;min-width:220px;">
+        <div class="muted">DIRECT UPI PAYMENT (0% GATEWAY FEE)</div>
+        <strong style="font-size:15px;">Scan &amp; Pay ₹{invoice.total_inr:,.2f} to {html.escape(upi_id.strip())}</strong>
+        <div style="margin-top:10px;">
+          <a class="no-print" href="{html.escape(upi_uri)}" style="display:inline-block;padding:8px 14px;border-radius:8px;background:#059669;color:#fff;text-decoration:none;font-size:12px;font-weight:600;">Open UPI App</a>
+        </div>
+        {utr_line}
+      </div>
+    </div>"""
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -187,8 +248,8 @@ def render_gst_invoice_html(
     </table>
 
     <p class="muted" style="margin-top:24px;">
-      Payment Reference: {html.escape(invoice.razorpay_payment_id or 'Pending / Sandbox Settlement')} · Generated electronically by iReceptionist Billing.
-    </p>
+      Payment Reference: {html.escape(invoice.razorpay_payment_id or (f"UTR {invoice.upi_utr}" if invoice.upi_utr else "Pending Settlement"))} · Generated electronically by iReceptionist Billing.
+    </p>{upi_section}
   </div>
 </body>
 </html>

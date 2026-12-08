@@ -28,6 +28,7 @@ RUN uv pip install --system --no-cache .
 
 COPY configs ./configs
 COPY migrations ./migrations
+COPY scripts ./scripts
 COPY --from=frontend-builder /frontend/dist ./sarvam-ui/dist
 
 RUN groupadd --system appgroup && useradd --system --gid appgroup --create-home appuser \
@@ -38,7 +39,7 @@ USER appuser
 
 EXPOSE 8000
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health')"
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD python -c "import os, urllib.request; port = os.environ.get('PORT', '8000'); urllib.request.urlopen(f'http://127.0.0.1:{port}/livez')"
 
-CMD ["uvicorn", "ireceptionist.api.app:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["sh", "-c", "exec uvicorn ireceptionist.api.app:app --host 0.0.0.0 --port ${PORT:-8000} --proxy-headers --forwarded-allow-ips='*'"]
