@@ -362,6 +362,10 @@ def _serialize_invoice(inv: InvoiceRecord) -> dict[str, Any]:
     return d
 
 
+def _gst_rate_for_settings(settings: AppSettings) -> float:
+    return 0.18 if settings.supplier_gstin.strip() else 0.0
+
+
 def _upi_payload_for_invoice(inv: InvoiceRecord, settings: AppSettings) -> dict[str, str]:
     if not is_direct_upi_configured(settings) or inv.status == "paid" or inv.total_inr <= 0:
         return {}
@@ -487,6 +491,7 @@ async def start_billing_checkout(
             status="issued",
             plan_code=payload.plan_code,
             billing_cycle=payload.billing_cycle,
+            gst_rate=_gst_rate_for_settings(settings),
         )
         upi_extra = _upi_payload_for_invoice(inv, settings)
         inv_dict = {**_serialize_invoice(inv), **upi_extra}
@@ -539,6 +544,7 @@ async def start_billing_checkout(
             status="issued",
             plan_code=payload.plan_code,
             billing_cycle=payload.billing_cycle,
+            gst_rate=_gst_rate_for_settings(settings),
         )
         invoice_dict = _serialize_invoice(inv)
     return {
@@ -601,6 +607,7 @@ def generate_cycle_invoice(
         status="issued",
         plan_code=str(summary["subscription"]["plan_code"]),
         billing_cycle=str(summary["subscription"]["billing_cycle"]),
+        gst_rate=_gst_rate_for_settings(settings),
     )
     return {**_serialize_invoice(inv), **_upi_payload_for_invoice(inv, settings)}
 
@@ -782,6 +789,7 @@ async def razorpay_webhook(
                 subtotal_inr=subtotal,
                 status="paid",
                 razorpay_payment_id=payment_id,
+                gst_rate=_gst_rate_for_settings(settings),
             )
     elif event_name in ("subscription.pending", "invoice.payment_failed"):
         billing.update_subscription(target_client, status="past_due")

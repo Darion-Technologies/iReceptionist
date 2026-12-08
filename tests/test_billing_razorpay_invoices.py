@@ -473,3 +473,63 @@ def test_direct_upi_qr_checkout_utr_submission_and_mark_paid_activation(tmp_path
     assert gate_report["gates"]["C"]["payment_modes"]["direct_upi_ready"] is True
 
 
+def test_non_gst_supplier_issues_zero_gst_bill_of_supply(tmp_path: Path) -> None:
+    shutil.copytree("configs/clients", tmp_path / "clients")
+    get_auth_storage.cache_clear()
+    get_billing_storage.cache_clear()
+
+    settings = AppSettings(
+        _env_file=None,
+        app_env="test",
+        auth_mode="enforced",
+        client_configs_dir=tmp_path / "clients",
+        merchant_upi_id="pavandarivemula111-3@okicici",
+        merchant_upi_name="Darion Technologies",
+        supplier_legal_name="Darion Technologies",
+        supplier_gstin="",
+        database_url="",
+    )
+    app = create_app()
+    app.dependency_overrides[get_settings] = lambda: settings
+    owner = TestClient(app)
+    signup = owner.post(
+        "/api/v1/auth/signup",
+        json={
+            "full_name": "Nagarjuna Infra",
+            "email": "ops@nagarjunainfra.in",
+            "phone": "+919848033445",
+            "password": "NagarjunaPass#2026",
+            "agency_name": "Nagarjuna Infra",
+            "vertical": "real_estate",
+            "city": "Hyderabad",
+        },
+    )
+    assert signup.status_code == 201
+    cid = signup.json()["client_id"]
+    assert (
+        owner.post(
+            "/api/v1/auth/mobile/verify-otp",
+            json={"otp": signup.json()["dev_otp_preview"]},
+        ).status_code
+        == 200
+    )
+
+    chk = owner.post(
+        f"/api/v1/clients/{cid}/billing/checkout",
+        json={"plan_code": "pilot", "billing_cycle": "monthly"},
+    )
+    assert chk.status_code == 200
+    inv = chk.json()["invoice"]
+    assert inv["subtotal_inr"] == 999.0
+    assert inv["gst_inr"] == 0.0
+    assert inv["total_inr"] == 999.0
+    assert "am=999.00" in chk.json()["upi_uri"]
+
+    receipt = owner.get(f"/api/v1/invoices/{inv['id']}/receipt")
+    assert receipt.status_code == 200
+    assert "BILL OF SUPPLY" in receipt.text
+    assert "Darion Technologies" in receipt.text
+    assert "Pending Registration" not in receipt.text
+
+
+

@@ -918,6 +918,7 @@ class BillingStorage:
         plan_code: str = "",
         billing_cycle: str = "",
         upi_utr: str = "",
+        gst_rate: float = 0.18,
     ) -> InvoiceRecord:
         sub = self.get_or_create_subscription(client_id)
         p_start = period_start or sub.current_period_start.date().isoformat()
@@ -925,7 +926,7 @@ class BillingStorage:
         subtotal_dec = Decimal(str(max(0.0, float(subtotal_inr)))).quantize(
             Decimal("0.01"), rounding=ROUND_HALF_UP
         )
-        gst_dec = (subtotal_dec * Decimal("0.18")).quantize(
+        gst_dec = (subtotal_dec * Decimal(str(max(0.0, float(gst_rate))))).quantize(
             Decimal("0.01"), rounding=ROUND_HALF_UP
         )
         total_dec = (subtotal_dec + gst_dec).quantize(

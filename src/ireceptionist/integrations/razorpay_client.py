@@ -136,22 +136,29 @@ def render_gst_invoice_html(
     upi_id: str = "",
     upi_payee_name: str = "",
 ) -> str:
-    """Render a clean, printable 18% GST Tax Invoice (SAC 998314)."""
+    """Render a clean, printable GST Tax Invoice (or Non-GST Bill of Supply)."""
     client_gstin = subscription.gstin if subscription else ""
+    gst_active = bool(supplier_gstin.strip()) or invoice.gst_inr > 0
     same_state = (
         bool(client_gstin)
         and len(client_gstin) >= 2
         and client_gstin[:2] == supplier_state_code
     )
-    tax_rows = (
-        f"""
+    if not gst_active:
+        tax_rows = '<tr><td>GST (Unregistered Supplier)</td><td style="text-align:right">₹0.00</td></tr>'
+    elif same_state:
+        tax_rows = f"""
         <tr><td>CGST @ 9% (SAC 998314)</td><td style="text-align:right">₹{invoice.gst_inr / 2:,.2f}</td></tr>
         <tr><td>SGST @ 9% (SAC 998314)</td><td style="text-align:right">₹{invoice.gst_inr / 2:,.2f}</td></tr>
         """
-        if same_state
-        else f"""
+    else:
+        tax_rows = f"""
         <tr><td>IGST @ 18% (SAC 998314)</td><td style="text-align:right">₹{invoice.gst_inr:,.2f}</td></tr>
         """
+    doc_heading = "TAX INVOICE · SAC 998314" if gst_active else "INVOICE · BILL OF SUPPLY (NON-GST)"
+    total_label = "Total Payable (incl. 18% GST)" if gst_active else "Total Payable (INR)"
+    supplier_tax_line = (
+        f"GSTIN: {html.escape(supplier_gstin)}" if supplier_gstin.strip() else "Status: Unregistered (Non-GST)"
     )
     plan_label = (
         PLAN_CATALOG.get(invoice.plan_code, {}).get("name")
@@ -209,7 +216,7 @@ def render_gst_invoice_html(
   <div class="sheet">
     <div class="row">
       <div>
-        <div class="muted">TAX INVOICE · SAC 998314</div>
+        <div class="muted">{doc_heading}</div>
         <h1>{html.escape(invoice.invoice_number)}</h1>
         <p class="muted">Billing Period: {html.escape(invoice.period_start)} to {html.escape(invoice.period_end)}</p>
       </div>
@@ -226,7 +233,7 @@ def render_gst_invoice_html(
       <div>
         <div class="muted">SUPPLIER</div>
         <strong>{html.escape(supplier_name)}</strong><br/>
-        <span class="muted">GSTIN: {html.escape(supplier_gstin or 'Pending Registration')}</span>
+        <span class="muted">{supplier_tax_line}</span>
       </div>
       <div style="text-align:right">
         <div class="muted">BILLED TO</div>
@@ -243,7 +250,7 @@ def render_gst_invoice_html(
       <tbody>
         <tr><td>iReceptionist {html.escape(plan_label)} Plan &amp; Metered Overages</td><td style="text-align:right">₹{invoice.subtotal_inr:,.2f}</td></tr>
         {tax_rows}
-        <tr class="total"><td>Total Payable (incl. 18% GST)</td><td style="text-align:right">₹{invoice.total_inr:,.2f}</td></tr>
+        <tr class="total"><td>{total_label}</td><td style="text-align:right">₹{invoice.total_inr:,.2f}</td></tr>
       </tbody>
     </table>
 
@@ -270,43 +277,50 @@ def render_gst_invoice_pdf(
     supplier_gstin: str,
     supplier_state_code: str,
 ) -> bytes:
-    """Render a valid single-page PDF 1.4 GST Tax Invoice (SAC 998314) without external deps."""
+    """Render a valid single-page PDF 1.4 invoice without external deps."""
     client_gstin = subscription.gstin if subscription else ""
+    gst_active = bool(supplier_gstin.strip()) or invoice.gst_inr > 0
     same_state = (
         bool(client_gstin)
         and len(client_gstin) >= 2
         and client_gstin[:2] == supplier_state_code
     )
     plan_label = (
-        PLAN_CATALOG.get(subscription.plan_code, {}).get("name", "Subscription")
-        if subscription
-        else "Subscription"
+        PLAN_CATALOG.get(invoice.plan_code, {}).get("name")
+        or (PLAN_CATALOG.get(subscription.plan_code, {}).get("name") if subscription else None)
+        or "Subscription"
     )
+    title_line = (
+        f"TAX INVOICE (SAC 998314) - {invoice.invoice_number}"
+        if gst_active
+        else f"INVOICE (BILL OF SUPPLY) - {invoice.invoice_number}"
+    )
+    sup_tax = supplier_gstin.strip() or "Non-GST (Unregistered)"
     lines: list[tuple[str, int, int]] = [
-        (f"TAX INVOICE (SAC 998314) - {invoice.invoice_number}", 16, 750),
+        (title_line, 15, 750),
         (f"Status: {invoice.status.upper()}    Period: {invoice.period_start} to {invoice.period_end}", 10, 728),
         ("--------------------------------------------------------------------------", 10, 710),
-        (f"Supplier: {supplier_name} | GSTIN: {supplier_gstin or 'Pending Registration'}", 10, 688),
+        (f"Supplier: {supplier_name} | GST: {sup_tax}", 10, 688),
         (f"Billed To: {agency_name} (Tenant: {invoice.client_id})", 10, 670),
         (f"Buyer GSTIN: {client_gstin or 'Unregistered / B2C'}", 10, 652),
         ("--------------------------------------------------------------------------", 10, 634),
         (f"iReceptionist {plan_label} Plan & Metered Usage:  INR {invoice.subtotal_inr:,.2f}", 11, 610),
     ]
-    if same_state:
+    if not gst_active:
+        lines.append(("GST (Unregistered Supplier):                       INR 0.00", 11, 590))
+    elif same_state:
         lines.append((f"CGST @ 9% (SAC 998314):                            INR {invoice.gst_inr / 2:,.2f}", 11, 590))
         lines.append((f"SGST @ 9% (SAC 998314):                            INR {invoice.gst_inr / 2:,.2f}", 11, 572))
     else:
         lines.append((f"IGST @ 18% (SAC 998314):                           INR {invoice.gst_inr:,.2f}", 11, 590))
+    total_pdf_label = "TOTAL PAYABLE (incl. 18% GST):" if gst_active else "TOTAL PAYABLE (NON-GST):      "
+    pay_ref = invoice.razorpay_payment_id or (f"UTR {invoice.upi_utr}" if invoice.upi_utr else "Pending Settlement")
     lines.extend(
         [
             ("--------------------------------------------------------------------------", 10, 550),
-            (f"TOTAL PAYABLE (incl. 18% GST):                     INR {invoice.total_inr:,.2f}", 13, 526),
-            (
-                f"Payment Ref: {invoice.razorpay_payment_id or 'Pending / Sandbox Settlement'}",
-                10,
-                492,
-            ),
-            ("Generated electronically by Darion Group iReceptionist Billing.", 9, 468),
+            (f"{total_pdf_label}                     INR {invoice.total_inr:,.2f}", 13, 526),
+            (f"Payment Ref: {pay_ref}", 10, 492),
+            (f"Generated electronically by {supplier_name} Billing.", 9, 468),
         ]
     )
 
