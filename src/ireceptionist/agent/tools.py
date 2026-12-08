@@ -470,25 +470,33 @@ class ReceptionistToolset:
             ctx: RunContext,
             reason: str = "caller_goodbye",
             farewell_message: str = "",
-        ) -> str:
+        ) -> None:
             """End and hang up the phone call cleanly after the caller says goodbye or wraps up.
 
             Args:
                 reason: Short reason for ending the call (for example "caller_goodbye" or "completed").
                 farewell_message: Optional short spoken goodbye if you have not already said goodbye in this turn.
             """
+            if state.hangup_requested:
+                return
+
             clean_reason = reason.strip() or "caller_goodbye"
             state.hangup_requested = True
             state.hangup_reason = clean_reason
 
             if state.call_session_id:
-                storage.append_transcript(
+                await asyncio.to_thread(
+                    storage.append_transcript,
                     call_session_id=state.call_session_id,
                     speaker="system",
                     content=f"Call ended automatically ({clean_reason}).",
                 )
 
             if ctx is not None:
+                if hasattr(ctx, "wait_for_playout"):
+                    await ctx.wait_for_playout()
+                # Check chat_items after wait_for_playout() completes because streamed LLM+TTS text
+                # is attached to speech_handle.chat_items once playout finishes.
                 speech_handle = getattr(ctx, "speech_handle", None)
                 chat_items = getattr(speech_handle, "chat_items", None) or ()
                 already_spoke_goodbye = any(
@@ -496,8 +504,6 @@ class ReceptionistToolset:
                     and bool(getattr(item, "text_content", ""))
                     for item in chat_items
                 )
-                if hasattr(ctx, "wait_for_playout"):
-                    await ctx.wait_for_playout()
                 session = getattr(ctx, "session", None)
                 if session is not None:
                     if not already_spoke_goodbye:
@@ -507,13 +513,6 @@ class ReceptionistToolset:
                         )
                         session.say(goodbye, allow_interruptions=False)
                     session.shutdown(drain=True)
-
-            return json.dumps(
-                {
-                    "status": "hanging_up",
-                    "reason": clean_reason,
-                }
-            )
 
         tools: list[Any] = [
             record_qualified_lead,

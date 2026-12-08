@@ -227,15 +227,23 @@ async def test_end_call_hangup_behavior() -> None:
             self.shutdown_drain.append(drain)
 
     class _FakeCtx:
-        def __init__(self, chat_items: list[object]) -> None:
+        def __init__(
+            self,
+            chat_items: list[object],
+            *,
+            items_on_playout: list[object] | None = None,
+        ) -> None:
             self.session = _FakeSession()
             self.speech_handle = type("Speech", (), {"chat_items": chat_items})()
+            self._items_on_playout = items_on_playout
             self.waited = False
 
         async def wait_for_playout(self) -> None:
             self.waited = True
+            if self._items_on_playout is not None:
+                self.speech_handle.chat_items = self._items_on_playout
 
-    # Case 1: Model calls end_call without prior spoken text -> queues farewell + drains
+    # Case 1: Model calls end_call without prior spoken text -> queues farewell once, returns None (no post-tool LLM reply)
     state1 = CallContextState(call_session_id=call_rec.id, caller_phone="+919900112233")
     tools1 = {
         t.info.name: t
@@ -248,18 +256,19 @@ async def test_end_call_hangup_behavior() -> None:
         ).as_tools()
     }
     ctx1 = _FakeCtx(chat_items=[])
-    res1 = json.loads(
-        await tools1["end_call"](
-            ctx1, reason="caller_goodbye", farewell_message="Take care, bye!"
-        )
+    res1 = await tools1["end_call"](
+        ctx1, reason="caller_goodbye", farewell_message="Take care, bye!"
     )
-    assert res1 == {"status": "hanging_up", "reason": "caller_goodbye"}
+    assert res1 is None
     assert state1.hangup_requested is True
     assert ctx1.waited is True
     assert ctx1.session.said == [("Take care, bye!", False)]
     assert ctx1.session.shutdown_drain == [True]
+    # Calling end_call a second time in the same call is a no-op (never repeats goodbye)
+    assert await tools1["end_call"](ctx1, reason="caller_goodbye", farewell_message="Take care, bye!") is None
+    assert ctx1.session.said == [("Take care, bye!", False)]
 
-    # Case 2: Model already spoke goodbye in the turn -> skips duplicate say, drains & closes
+    # Case 2: Model speaks in parallel and populates chat_items only once wait_for_playout finishes -> skips duplicate say
     state2 = CallContextState(call_session_id=call_rec.id, caller_phone="+919900112233")
     tools2 = {
         t.info.name: t
@@ -272,11 +281,46 @@ async def test_end_call_hangup_behavior() -> None:
         ).as_tools()
     }
     spoken_msg = type("Msg", (), {"role": "assistant", "text_content": "Thanks, bye!"})()
-    ctx2 = _FakeCtx(chat_items=[spoken_msg])
-    res2 = json.loads(await tools2["end_call"](ctx2, reason="completed"))
-    assert res2 == {"status": "hanging_up", "reason": "completed"}
+    ctx2 = _FakeCtx(chat_items=[], items_on_playout=[spoken_msg])
+    res2 = await tools2["end_call"](ctx2, reason="completed", farewell_message="Thanks, bye!")
+    assert res2 is None
+    assert ctx2.waited is True
     assert ctx2.session.said == []
     assert ctx2.session.shutdown_drain == [True]
+
+
+def test_webrtc_noise_suppression_processor_and_pipeline_defaults() -> None:
+    from livekit import rtc
+
+    from ireceptionist.agent.pipeline import (
+        WebRtcNoiseSuppressionProcessor,
+        build_stt,
+        build_vad,
+    )
+    from ireceptionist.config.schema import VoicePipelineProfile
+    from ireceptionist.settings import AppSettings
+
+    proc = WebRtcNoiseSuppressionProcessor()
+    assert proc.enabled is True
+    # 50ms frame at 24kHz mono (1200 samples = 2400 bytes) -> sliced into 5 x 10ms frames cleanly
+    frame_50ms = rtc.AudioFrame(
+        data=b"\x01\x00" * 1200,
+        sample_rate=24000,
+        num_channels=1,
+        samples_per_channel=1200,
+    )
+    cleaned = proc._process(frame_50ms)
+    assert cleaned.samples_per_channel == 1200
+    assert cleaned.sample_rate == 24000
+    assert cleaned.data.nbytes == 2400
+
+    # Verify Sarvam STT uses normal VAD sensitivity and VAD defaults filter noise cleanly
+    stt_inst = build_stt(
+        VoicePipelineProfile(stt_provider="sarvam", stt_model="saaras:v4", stt_language="unknown"),
+        AppSettings(sarvam_api_key="test-key"),
+    )
+    assert stt_inst._opts.high_vad_sensitivity is False
+    assert build_vad() is not None
 
 
 def test_farewell_detection_from_real_call_patterns() -> None:

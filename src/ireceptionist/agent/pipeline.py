@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from livekit import rtc
 from livekit.agents import llm as lk_llm
 from livekit.plugins import cartesia, deepgram, elevenlabs, groq, openai, sarvam, silero
 
@@ -44,7 +45,7 @@ def build_stt(
             "model": profile.stt_model or "saaras:v4",
             "language": profile.stt_language or "unknown",
             "flush_signal": True,
-            "high_vad_sensitivity": True,
+            "high_vad_sensitivity": False,
         }
         if keyterms:
             kwargs["keyterms"] = keyterms
@@ -170,11 +171,81 @@ def build_tts(profile: VoicePipelineProfile, settings: AppSettings) -> Any:
 
 
 def build_vad() -> silero.VAD:
-    # Tighter silence window cuts dead-air latency while higher activation threshold filters background hum.
+    # Balanced thresholds prevent distant background chatter from triggering false turns or cutting mid-pause.
     return silero.VAD.load(
-        min_speech_duration=0.08,
-        min_silence_duration=0.30,
+        min_speech_duration=0.14,
+        min_silence_duration=0.55,
         prefix_padding_duration=0.45,
-        activation_threshold=0.55,
-        deactivation_threshold=0.40,
+        activation_threshold=0.68,
+        deactivation_threshold=0.50,
     )
+
+
+class WebRtcNoiseSuppressionProcessor(rtc.FrameProcessor[rtc.AudioFrame]):
+    """In-process WebRTC noise suppression + high-pass filter for noisy telephony/mic streams."""
+
+    def __init__(self) -> None:
+        self._enabled = True
+        self._apm = rtc.AudioProcessingModule(
+            echo_cancellation=False,
+            noise_suppression=True,
+            high_pass_filter=True,
+            auto_gain_control=False,
+        )
+
+    @property
+    def enabled(self) -> bool:
+        return self._enabled
+
+    @enabled.setter
+    def enabled(self, value: bool) -> None:
+        self._enabled = bool(value)
+
+    def _process(self, frame: rtc.AudioFrame) -> rtc.AudioFrame:
+        if (
+            not self._enabled
+            or frame.sample_rate <= 0
+            or frame.sample_rate % 100 != 0
+            or frame.num_channels <= 0
+        ):
+            return frame
+
+        samples_per_10ms = frame.sample_rate // 100
+        if frame.samples_per_channel == samples_per_10ms:
+            self._apm.process_stream(frame)
+            return frame
+
+        if (
+            frame.samples_per_channel < samples_per_10ms
+            or frame.samples_per_channel % samples_per_10ms != 0
+        ):
+            return frame
+
+        raw = bytearray(frame.data.tobytes() if hasattr(frame.data, "tobytes") else frame.data)
+        chunk_bytes = samples_per_10ms * frame.num_channels * 2
+        if len(raw) < chunk_bytes:
+            return frame
+
+        for offset in range(0, len(raw) - chunk_bytes + 1, chunk_bytes):
+            sub_frame = rtc.AudioFrame(
+                data=bytearray(raw[offset : offset + chunk_bytes]),
+                sample_rate=frame.sample_rate,
+                num_channels=frame.num_channels,
+                samples_per_channel=samples_per_10ms,
+            )
+            self._apm.process_stream(sub_frame)
+            raw[offset : offset + chunk_bytes] = (
+                sub_frame.data.tobytes()
+                if hasattr(sub_frame.data, "tobytes")
+                else bytes(sub_frame.data)
+            )
+
+        return rtc.AudioFrame(
+            data=raw,
+            sample_rate=frame.sample_rate,
+            num_channels=frame.num_channels,
+            samples_per_channel=frame.samples_per_channel,
+        )
+
+    def _close(self) -> None:
+        self._enabled = False

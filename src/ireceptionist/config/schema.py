@@ -30,7 +30,7 @@ class VoicePipelineProfile(BaseModel):
     tts_model: str = "bulbul:v3"
     tts_voice: str = "priya"
     tts_language: str = "en-IN"
-    min_interruption_duration: float = Field(default=0.45, ge=0.1, le=2.0)
+    min_interruption_duration: float = Field(default=0.55, ge=0.1, le=2.0)
     allow_interruptions: bool = True
 
 

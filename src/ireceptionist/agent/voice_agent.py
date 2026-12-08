@@ -19,8 +19,15 @@ from livekit.agents import (
     BackgroundAudioPlayer,
     BuiltinAudioClip,
 )
+from livekit.agents.voice.room_io import AudioInputOptions, RoomOptions
 
-from ireceptionist.agent.pipeline import build_llm, build_stt, build_tts, build_vad
+from ireceptionist.agent.pipeline import (
+    WebRtcNoiseSuppressionProcessor,
+    build_llm,
+    build_stt,
+    build_tts,
+    build_vad,
+)
 from ireceptionist.agent.tools import CallContextState, ReceptionistToolset
 from ireceptionist.config import (
     ClientConfigNotFoundError,
@@ -249,13 +256,15 @@ async def entrypoint(ctx: agents.JobContext) -> None:
     )
     try:
         if job_meta.get("client_id"):
-            config = load_client_config(
+            config = await asyncio.to_thread(
+                load_client_config,
                 str(job_meta["client_id"]),
                 settings.client_configs_dir,
                 database_url=settings.database_url,
             )
         else:
-            config = resolve_client_by_did(
+            config = await asyncio.to_thread(
+                resolve_client_by_did,
                 called_did,
                 settings.client_configs_dir,
                 settings.active_client_id,
@@ -284,11 +293,14 @@ async def entrypoint(ctx: agents.JobContext) -> None:
 
     caller_phone = _extract_caller_phone(ctx)
     returning_caller = (
-        storage.find_returning_caller(config.client_id, caller_phone)
+        await asyncio.to_thread(
+            storage.find_returning_caller, config.client_id, caller_phone
+        )
         if caller_phone
         else None
     )
-    call_record = storage.create_call_session(
+    call_record = await asyncio.to_thread(
+        storage.create_call_session,
         client_id=config.client_id,
         room_name=ctx.room.name,
         caller_number=caller_phone,
@@ -324,15 +336,15 @@ async def entrypoint(ctx: agents.JobContext) -> None:
         tts=tts_inst,
         vad=vad_inst,
         aec_warmup_duration=0.0,
-        user_away_timeout=9.0,
+        user_away_timeout=12.0,
         tts_text_transforms=["filter_markdown", "filter_emoji", spoken_text_transform],
         turn_handling={
-            "endpointing": {"mode": "dynamic", "min_delay": 0.28, "max_delay": 1.1},
+            "endpointing": {"mode": "dynamic", "min_delay": 0.48, "max_delay": 1.45},
             "interruption": {
                 "enabled": profile.allow_interruptions,
                 "mode": "adaptive",
-                "min_duration": profile.min_interruption_duration,
-                "min_words": 1,
+                "min_duration": max(0.55, profile.min_interruption_duration),
+                "min_words": 2,
                 "resume_false_interruption": True,
                 "false_interruption_timeout": 1.5,
                 "backchannel_boundary": (1.0, 1.0),
@@ -346,7 +358,31 @@ async def entrypoint(ctx: agents.JobContext) -> None:
         },
     )
 
+    transcript_queue: asyncio.Queue[tuple[str, str, str] | None] = asyncio.Queue()
+
+    async def _drain_transcript_writes() -> None:
+        while True:
+            item = await transcript_queue.get()
+            if item is None:
+                break
+            sid, spk, body = item
+            try:
+                await asyncio.to_thread(
+                    storage.append_transcript,
+                    call_session_id=sid,
+                    speaker=spk,
+                    content=body,
+                )
+            except Exception:
+                logger.exception("Failed to persist transcript turn for session %s", sid)
+
+    transcript_writer_task = asyncio.create_task(_drain_transcript_writes())
+
+    def _enqueue_transcript(call_session_id: str, speaker: str, content: str) -> None:
+        transcript_queue.put_nowait((call_session_id, speaker, content))
+
     bg_audio: BackgroundAudioPlayer | None = None
+    noise_processor = WebRtcNoiseSuppressionProcessor()
     away_prompted = False
     away_hangup_handle: asyncio.TimerHandle | None = None
     farewell_hangup_handle: asyncio.TimerHandle | None = None
@@ -371,10 +407,10 @@ async def entrypoint(ctx: agents.JobContext) -> None:
         state.hangup_requested = True
         state.hangup_reason = reason
         if state.call_session_id:
-            storage.append_transcript(
-                call_session_id=state.call_session_id,
-                speaker="system",
-                content=f"Call ended automatically ({reason}).",
+            _enqueue_transcript(
+                state.call_session_id,
+                "system",
+                f"Call ended automatically ({reason}).",
             )
         try:
             session.shutdown(drain=True)
@@ -410,11 +446,7 @@ async def entrypoint(ctx: agents.JobContext) -> None:
             if role == "user"
             else ("agent" if role == "assistant" else "system")
         )
-        storage.append_transcript(
-            call_session_id=call_record.id,
-            speaker=speaker,
-            content=text,
-        )
+        _enqueue_transcript(call_record.id, speaker, text)
         _publish_room_event(
             ctx,
             {
@@ -494,30 +526,37 @@ async def entrypoint(ctx: agents.JobContext) -> None:
         _cancel_farewell_hangup()
         if bg_audio is not None:
             asyncio.create_task(bg_audio.aclose())
-        duration_sec = storage.complete_call_session(call_record.id)
-        try:
-            billing.record_call_duration(
-                client_id=config.client_id,
-                call_session_id=call_record.id,
-                duration_seconds=max(1, duration_sec),
-            )
-            from ireceptionist.api.billing_routes import maybe_dispatch_quota_alert
+        transcript_queue.put_nowait(None)
 
-            asyncio.create_task(
-                maybe_dispatch_quota_alert(config.client_id, settings, billing)
+        async def _finalize_call_session() -> None:
+            try:
+                await transcript_writer_task
+            except Exception:
+                logger.debug("Transcript writer task finished with warning", exc_info=True)
+            duration_sec = await asyncio.to_thread(
+                storage.complete_call_session, call_record.id
             )
-        except Exception:
-            logger.exception("Failed to record call usage for session %s", call_record.id)
-        if state.hangup_requested:
-            async def _delayed_delete_room() -> None:
+            try:
+                await asyncio.to_thread(
+                    billing.record_call_duration,
+                    client_id=config.client_id,
+                    call_session_id=call_record.id,
+                    duration_seconds=max(1, duration_sec),
+                )
+                from ireceptionist.api.billing_routes import maybe_dispatch_quota_alert
+
+                await maybe_dispatch_quota_alert(config.client_id, settings, billing)
+            except Exception:
+                logger.exception("Failed to record call usage for session %s", call_record.id)
+            if state.hangup_requested:
                 await asyncio.sleep(0.45)
                 try:
                     ctx.delete_room()
                 except Exception:
                     logger.debug("Skipping room deletion after hangup", exc_info=True)
+            logger.info("Closed call session %s for room %s", call_record.id, ctx.room.name)
 
-            asyncio.create_task(_delayed_delete_room())
-        logger.info("Closed call session %s for room %s", call_record.id, ctx.room.name)
+        asyncio.create_task(_finalize_call_session())
 
     agent = RealEstateReceptionistAgent(
         instructions=build_agent_instructions(
@@ -528,12 +567,18 @@ async def entrypoint(ctx: agents.JobContext) -> None:
         tools=toolset.as_tools(),
     )
 
-    await session.start(room=ctx.room, agent=agent)
+    await session.start(
+        room=ctx.room,
+        agent=agent,
+        room_options=RoomOptions(
+            audio_input=AudioInputOptions(noise_cancellation=noise_processor),
+        ),
+    )
     try:
         bg_audio = BackgroundAudioPlayer(
-            ambient_sound=AudioConfig(BuiltinAudioClip.OFFICE_AMBIENCE, volume=0.05),
+            ambient_sound=AudioConfig(BuiltinAudioClip.OFFICE_AMBIENCE, volume=0.03),
             thinking_sound=[
-                AudioConfig(BuiltinAudioClip.KEYBOARD_TYPING, volume=0.08, probability=0.45),
+                AudioConfig(BuiltinAudioClip.KEYBOARD_TYPING, volume=0.06, probability=0.4),
             ],
         )
         await bg_audio.start(room=ctx.room, agent_session=session)
@@ -541,7 +586,7 @@ async def entrypoint(ctx: agents.JobContext) -> None:
         bg_audio = None
         logger.debug("Skipping background ambience audio for room %s", ctx.room.name, exc_info=True)
 
-    if billing.should_failover_inbound(config.client_id):
+    if await asyncio.to_thread(billing.should_failover_inbound, config.client_id):
         state.hangup_requested = True
         state.hangup_reason = "billing_failover"
         await session.say(
