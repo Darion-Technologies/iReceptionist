@@ -1,6 +1,7 @@
 import { useState, FormEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { DEMO_INVENTORY } from '../data/sarvamData';
+import { apiFetch } from '../lib/api';
 import { BrandWordmark } from './SarvamPrimitives';
 
 interface AuthContactModalProps {
@@ -12,6 +13,8 @@ export function AuthContactModal({ mode, onClose }: AuthContactModalProps) {
   const navigate = useNavigate();
   const [submitted, setSubmitted] = useState(false);
   const [apiNotice, setApiNotice] = useState('');
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
   const [clientId, setClientId] = useState('darion_demo_realty');
   const [projectName, setProjectName] = useState(DEMO_INVENTORY[0].name);
   const [callerName, setCallerName] = useState('');
@@ -23,6 +26,7 @@ export function AuthContactModal({ mode, onClose }: AuthContactModalProps) {
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    setErrorMsg(null);
     if (isLogin) {
       const slug = encodeURIComponent(clientId.trim() || 'darion_demo_realty');
       onClose();
@@ -32,10 +36,10 @@ export function AuthContactModal({ mode, onClose }: AuthContactModalProps) {
 
     const tomorrow = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
     const scheduledStart = `${tomorrow}T11:00:00`;
+    setSubmitting(true);
     try {
-      const res = await fetch('/api/v1/bookings', {
+      await apiFetch('/api/v1/bookings', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           client_id: 'darion_demo_realty',
           project_name: projectName,
@@ -45,20 +49,22 @@ export function AuthContactModal({ mode, onClose }: AuthContactModalProps) {
           notes: 'Booked from modal',
         }),
       });
-      if (res.ok) {
-        setApiNotice(`Confirmed visit for ${projectName} on your live calendar.`);
-      } else {
-        setApiNotice(`Preview visit confirmed for ${projectName}.`);
-      }
-    } catch {
-      setApiNotice(`Preview visit confirmed for ${projectName}.`);
+      setApiNotice(`Confirmed visit for ${projectName} on your live calendar.`);
+      setSubmitted(true);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : 'Unable to schedule site visit right now.'
+      );
+    } finally {
+      setSubmitting(false);
     }
-    setSubmitted(true);
   };
 
   const resetAndClose = () => {
     setSubmitted(false);
     setApiNotice('');
+    setErrorMsg(null);
+    setSubmitting(false);
     setCallerName('');
     setCallerPhone('+91');
     onClose();
@@ -125,6 +131,12 @@ export function AuthContactModal({ mode, onClose }: AuthContactModalProps) {
                     : 'Submits straight to POST /api/v1/bookings with Google Calendar + WhatsApp sync.'}
                 </p>
               </div>
+
+              {errorMsg && (
+                <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+                  {errorMsg}
+                </div>
+              )}
 
               {isLogin ? (
                 <>
@@ -232,9 +244,10 @@ export function AuthContactModal({ mode, onClose }: AuthContactModalProps) {
                   </div>
                   <button
                     type="submit"
-                    className="w-full h-11 rounded-full bg-sr-indigo-600 hover:bg-sr-indigo-500 text-white text-sm font-medium transition-colors cursor-pointer"
+                    disabled={submitting}
+                    className="w-full h-11 rounded-full bg-sr-indigo-600 hover:bg-sr-indigo-500 disabled:opacity-60 text-white text-sm font-medium transition-colors cursor-pointer"
                   >
-                    Confirm 11:00 AM IST Slot
+                    {submitting ? 'Scheduling…' : 'Confirm 11:00 AM IST Slot'}
                   </button>
                 </>
               )}

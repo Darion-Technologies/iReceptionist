@@ -6,8 +6,6 @@ import {
   apiFetch,
   CalendarSlotItem,
   ClientSlotsResponse,
-  FALLBACK_CLIENT_CONFIG,
-  FALLBACK_DASHBOARD,
   formatSlotTime,
   SingleBookingDetailResponse,
 } from '../lib/api';
@@ -87,13 +85,9 @@ export function VisitManagePage() {
         setIsFallback(false);
         return;
       }
-      const fb = FALLBACK_DASHBOARD.bookings.find((b) => b.id === bookingId) ?? FALLBACK_DASHBOARD.bookings[0];
-      setDetail({
-        booking: fb,
-        agency: FALLBACK_CLIENT_CONFIG.agency,
-        visit_duration_minutes: 45,
-      });
-      setIsFallback(true);
+      setDetail(null);
+      setIsFallback(false);
+      setErrorMsg(msg || 'Booking not found or server unavailable.');
     } finally {
       setLoading(false);
     }
@@ -123,60 +117,37 @@ export function VisitManagePage() {
     e.preventDefault();
     if (!detail) return;
     const newIso = `${reschedDate}T${selectedSlot}:00`;
-    if (!isFallback) {
-      try {
-        await apiFetch(
-          `/api/v1/bookings/${encodeURIComponent(detail.booking.id)}${authQuerySuffix()}`,
-          {
-            method: 'PATCH',
-            body: JSON.stringify({ confirmation_status: 'rescheduled', scheduled_start: newIso }),
-          }
-        );
-        setReschedOpen(false);
-        await loadDetail();
-        setToast(`Rescheduled to ${reschedDate} at ${selectedSlot}. Calendar updated.`);
-        return;
-      } catch (err) {
-        setErrorMsg(err instanceof Error ? err.message : 'Unable to reschedule slot.');
-        return;
-      }
+    try {
+      await apiFetch(
+        `/api/v1/bookings/${encodeURIComponent(detail.booking.id)}${authQuerySuffix()}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ confirmation_status: 'rescheduled', scheduled_start: newIso }),
+        }
+      );
+      setReschedOpen(false);
+      await loadDetail();
+      setToast(`Rescheduled to ${reschedDate} at ${selectedSlot}. Calendar updated.`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to reschedule slot.');
     }
-    setDetail({
-      ...detail,
-      booking: {
-        ...detail.booking,
-        scheduled_start: newIso,
-        confirmation_status: 'rescheduled',
-      },
-    });
-    setReschedOpen(false);
-    setToast(`Preview rescheduled to ${reschedDate} at ${selectedSlot}.`);
   };
 
   const handleCancel = async () => {
     if (!detail) return;
-    if (!isFallback) {
-      try {
-        await apiFetch(
-          `/api/v1/bookings/${encodeURIComponent(detail.booking.id)}${authQuerySuffix()}`,
-          {
-            method: 'PATCH',
-            body: JSON.stringify({ confirmation_status: 'cancelled' }),
-          }
-        );
-        await loadDetail();
-        setToast('Visit cancelled and removed from Google Calendar.');
-        return;
-      } catch (err) {
-        setErrorMsg(err instanceof Error ? err.message : 'Cancel failed.');
-        return;
-      }
+    try {
+      await apiFetch(
+        `/api/v1/bookings/${encodeURIComponent(detail.booking.id)}${authQuerySuffix()}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ confirmation_status: 'cancelled' }),
+        }
+      );
+      await loadDetail();
+      setToast('Visit cancelled and removed from Google Calendar.');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Cancel failed.');
     }
-    setDetail({
-      ...detail,
-      booking: { ...detail.booking, confirmation_status: 'cancelled' },
-    });
-    setToast('Preview visit cancelled.');
   };
 
   const b = detail?.booking;

@@ -90,37 +90,28 @@ export function PublicBookingPage() {
     setErrorMsg(null);
     const scheduledStart = `${dateStr}T${selectedSlot}:00`;
 
-    if (!isFallback) {
-      try {
-        const res = await apiFetch<EnrichedBooking>('/api/v1/bookings', {
-          method: 'POST',
-          body: JSON.stringify({
-            client_id: config.client_id,
-            project_name: selectedProject,
-            prospect_name: prospectName,
-            prospect_phone: prospectPhone,
-            scheduled_start: scheduledStart,
-            notes,
-          }),
-        });
-        setBookedResult(res);
-        await loadSlots(dateStr);
-        return;
-      } catch (err) {
-        setErrorMsg(err instanceof Error ? err.message : 'Unable to reserve slot.');
-        await loadSlots(dateStr);
-        return;
-      }
+    try {
+      const res = await apiFetch<EnrichedBooking>('/api/v1/bookings', {
+        method: 'POST',
+        body: JSON.stringify({
+          client_id: config.client_id,
+          project_name: selectedProject,
+          prospect_name: prospectName,
+          prospect_phone: prospectPhone,
+          scheduled_start: scheduledStart,
+          notes,
+        }),
+      });
+      setBookedResult(res);
+      await loadSlots(dateStr);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error
+          ? err.message
+          : 'Unable to reserve slot. Please check your connection and try again.'
+      );
+      await loadSlots(dateStr);
     }
-
-    setBookedResult({
-      id: `bk-preview-${Date.now()}`,
-      project_name: selectedProject,
-      scheduled_start: scheduledStart,
-      prospect_name: prospectName,
-      prospect_phone: prospectPhone,
-      confirmation_status: 'confirmed',
-    });
   };
 
   return (
