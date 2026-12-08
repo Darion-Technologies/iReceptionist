@@ -12,6 +12,7 @@ export interface DashboardNavItem {
 
 interface DashboardShellProps {
   roleLabel: 'Client Portal' | 'Superadmin';
+  clientId?: string;
   workspaceName: string;
   workspaceSub: string;
   breadcrumbSection: string;
@@ -29,6 +30,7 @@ interface DashboardShellProps {
 
 export function DashboardShell({
   roleLabel,
+  clientId,
   workspaceName,
   workspaceSub,
   breadcrumbSection,
@@ -54,10 +56,18 @@ export function DashboardShell({
         setAuthMe(res);
         if (res.auth_mode === 'enforced' && !res.authenticated) {
           navigate(`/login?next=${encodeURIComponent(location.pathname)}`);
+          return;
+        }
+        if (res.user && res.user.global_role !== 'superadmin' && !res.user.phone_verified) {
+          navigate(`/verify-mobile?next=${encodeURIComponent(location.pathname)}`);
+          return;
+        }
+        if (roleLabel === 'Superadmin' && res.authenticated && res.user?.global_role !== 'superadmin') {
+          navigate('/client');
         }
       })
       .catch(() => {});
-  }, [location.pathname, navigate]);
+  }, [location.pathname, navigate, roleLabel]);
 
   const sidebarBody = (
     <div className="flex flex-col h-full bg-white border-r border-[#e4e6ef]">
@@ -126,46 +136,54 @@ export function DashboardShell({
 
         <div className="pt-4 mt-4 border-t border-[#eceef4] space-y-1">
           <p className="px-2.5 pb-1 font-matter-semi-mono text-[10px] uppercase tracking-wider text-tx-tertiary">
-            Switch Surface
+            Workspace Tools
           </p>
-          <Link
-            to="/client/darion_demo_realty"
-            onClick={() => setMobileSidebarOpen(false)}
-            className={`flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg text-[12.5px] font-matter ${
-              roleLabel === 'Client Portal'
-                ? 'text-sr-indigo-800 font-medium bg-sr-indigo-50/40'
-                : 'text-tx-secondary hover:bg-[#f4f5f8] hover:text-tx'
-            }`}
-          >
-            <NavMenuIcon iconKey="calendar" className="w-3.5 h-3.5" />
-            <span>Client Portal</span>
-          </Link>
-          <Link
-            to="/admin"
-            onClick={() => setMobileSidebarOpen(false)}
-            className={`flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg text-[12.5px] font-matter ${
-              roleLabel === 'Superadmin'
-                ? 'text-sr-indigo-800 font-medium bg-sr-indigo-50/40'
-                : 'text-tx-secondary hover:bg-[#f4f5f8] hover:text-tx'
-            }`}
-          >
-            <NavMenuIcon iconKey="server" className="w-3.5 h-3.5" />
-            <span>Superadmin Console</span>
-          </Link>
-          <Link
-            to="/demo"
-            className="flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg text-[12.5px] font-matter text-tx-secondary hover:bg-[#f4f5f8] hover:text-tx"
-          >
-            <NavMenuIcon iconKey="voice" className="w-3.5 h-3.5" />
-            <span>Voice Sandbox ↗</span>
-          </Link>
-          <Link
-            to="/book/darion_demo_realty"
-            className="flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg text-[12.5px] font-matter text-tx-secondary hover:bg-[#f4f5f8] hover:text-tx"
-          >
-            <NavMenuIcon iconKey="doc" className="w-3.5 h-3.5" />
-            <span>Public Booking ↗</span>
-          </Link>
+          {(clientId || authMe?.user?.default_client_id) && (
+            <Link
+              to={`/client/${clientId || authMe?.user?.default_client_id}`}
+              onClick={() => setMobileSidebarOpen(false)}
+              className={`flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg text-[12.5px] font-matter ${
+                roleLabel === 'Client Portal'
+                  ? 'text-sr-indigo-800 font-medium bg-sr-indigo-50/40'
+                  : 'text-tx-secondary hover:bg-[#f4f5f8] hover:text-tx'
+              }`}
+            >
+              <NavMenuIcon iconKey="calendar" className="w-3.5 h-3.5" />
+              <span>Client Portal</span>
+            </Link>
+          )}
+          {authMe?.user?.global_role === 'superadmin' && (
+            <Link
+              to="/admin"
+              onClick={() => setMobileSidebarOpen(false)}
+              className={`flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg text-[12.5px] font-matter ${
+                roleLabel === 'Superadmin'
+                  ? 'text-sr-indigo-800 font-medium bg-sr-indigo-50/40'
+                  : 'text-tx-secondary hover:bg-[#f4f5f8] hover:text-tx'
+              }`}
+            >
+              <NavMenuIcon iconKey="server" className="w-3.5 h-3.5" />
+              <span>Superadmin Console</span>
+            </Link>
+          )}
+          {(clientId || authMe?.user?.default_client_id) && (
+            <>
+              <Link
+                to={`/demo/${clientId || authMe?.user?.default_client_id}`}
+                className="flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg text-[12.5px] font-matter text-tx-secondary hover:bg-[#f4f5f8] hover:text-tx"
+              >
+                <NavMenuIcon iconKey="voice" className="w-3.5 h-3.5" />
+                <span>Voice Sandbox ↗</span>
+              </Link>
+              <Link
+                to={`/book/${clientId || authMe?.user?.default_client_id}`}
+                className="flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg text-[12.5px] font-matter text-tx-secondary hover:bg-[#f4f5f8] hover:text-tx"
+              >
+                <NavMenuIcon iconKey="doc" className="w-3.5 h-3.5" />
+                <span>Public Booking ↗</span>
+              </Link>
+            </>
+          )}
         </div>
       </nav>
 

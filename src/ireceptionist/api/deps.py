@@ -7,8 +7,15 @@ from typing import Annotated
 
 from fastapi import Depends
 
+from ireceptionist.evals import EvaluationStorage
 from ireceptionist.integrations import CallStorage
-from ireceptionist.settings import AppSettings, get_settings
+from ireceptionist.knowledge import KnowledgeStorage
+from ireceptionist.operations import OperationsStorage
+from ireceptionist.settings import (
+    AppSettings,
+    get_settings,
+    resolve_runtime_storage_args,
+)
 
 
 @lru_cache(maxsize=4)
@@ -17,9 +24,57 @@ def _cached_storage(database_url: str, sqlite_path: str) -> CallStorage:
 
 
 def get_storage(settings: Annotated[AppSettings, Depends(get_settings)]) -> CallStorage:
-    sqlite_path = "" if settings.app_env == "test" else str(settings.sqlite_db_path)
-    return _cached_storage(settings.database_url, sqlite_path)
+    db_url, sqlite_path = resolve_runtime_storage_args(settings)
+    return _cached_storage(db_url, sqlite_path)
 
 
 get_storage.cache_clear = _cached_storage.cache_clear  # type: ignore[attr-defined]
 StorageDep = Annotated[CallStorage, Depends(get_storage)]
+
+
+@lru_cache(maxsize=4)
+def _cached_operations_storage(database_url: str, sqlite_path: str) -> OperationsStorage:
+    return OperationsStorage(database_url=database_url, sqlite_path=sqlite_path)
+
+
+def get_operations_storage(
+    settings: Annotated[AppSettings, Depends(get_settings)],
+) -> OperationsStorage:
+    db_url, sqlite_path = resolve_runtime_storage_args(settings)
+    return _cached_operations_storage(db_url, sqlite_path)
+
+
+get_operations_storage.cache_clear = _cached_operations_storage.cache_clear  # type: ignore[attr-defined]
+OperationsStorageDep = Annotated[OperationsStorage, Depends(get_operations_storage)]
+
+
+@lru_cache(maxsize=4)
+def _cached_knowledge_storage(database_url: str, sqlite_path: str) -> KnowledgeStorage:
+    return KnowledgeStorage(database_url=database_url, sqlite_path=sqlite_path)
+
+
+def get_knowledge_storage(
+    settings: Annotated[AppSettings, Depends(get_settings)],
+) -> KnowledgeStorage:
+    db_url, sqlite_path = resolve_runtime_storage_args(settings)
+    return _cached_knowledge_storage(db_url, sqlite_path)
+
+
+get_knowledge_storage.cache_clear = _cached_knowledge_storage.cache_clear  # type: ignore[attr-defined]
+KnowledgeStorageDep = Annotated[KnowledgeStorage, Depends(get_knowledge_storage)]
+
+
+@lru_cache(maxsize=4)
+def _cached_evaluation_storage(database_url: str, sqlite_path: str) -> EvaluationStorage:
+    return EvaluationStorage(database_url=database_url, sqlite_path=sqlite_path)
+
+
+def get_evaluation_storage(
+    settings: Annotated[AppSettings, Depends(get_settings)],
+) -> EvaluationStorage:
+    db_url, sqlite_path = resolve_runtime_storage_args(settings)
+    return _cached_evaluation_storage(db_url, sqlite_path)
+
+
+get_evaluation_storage.cache_clear = _cached_evaluation_storage.cache_clear  # type: ignore[attr-defined]
+EvaluationStorageDep = Annotated[EvaluationStorage, Depends(get_evaluation_storage)]

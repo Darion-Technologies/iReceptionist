@@ -14,19 +14,19 @@ const STEP_TITLES = [
 export function OnboardingWizardPage() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
-  const [clientId, setClientId] = useState(searchParams.get('client_id') || 'darion_demo_realty');
+  const [clientId, setClientId] = useState(searchParams.get('client_id') || '');
   const [step, setStep] = useState(0);
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   // Step 1
-  const [agencyName, setAgencyName] = useState('Darion Signature Estates');
+  const [agencyName, setAgencyName] = useState('');
   const [city, setCity] = useState('Hyderabad');
   const [vertical, setVertical] = useState<VerticalType>('real_estate');
   const [weekdays, setWeekdays] = useState('09:00-20:00');
   const [weekends, setWeekends] = useState('09:30-19:00');
-  const [rmName, setRmName] = useState('Pavan Darivemula');
-  const [rmPhone, setRmPhone] = useState('+919876543210');
+  const [rmName, setRmName] = useState('');
+  const [rmPhone, setRmPhone] = useState('+91');
 
   // Step 2
   const [language, setLanguage] = useState('en-IN');
@@ -55,7 +55,15 @@ export function OnboardingWizardPage() {
           navigate('/login?next=/onboarding');
           return;
         }
-        const targetId = searchParams.get('client_id') || me.user?.default_client_id || 'darion_demo_realty';
+        if (me.user && me.user.global_role !== 'superadmin' && !me.user.phone_verified) {
+          navigate('/verify-mobile?next=/onboarding');
+          return;
+        }
+        const targetId = searchParams.get('client_id') || me.user?.default_client_id || '';
+        if (!targetId) {
+          setErrorMsg('No workspace found yet. Please create an account to initialize your workspace.');
+          return;
+        }
         setClientId(targetId);
         return apiFetch<ClientConfig>(`/api/v1/clients/${encodeURIComponent(targetId)}/config`)
           .then((cfg) => {

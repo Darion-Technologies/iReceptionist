@@ -1,5 +1,6 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { Link, useLocation } from 'react-router-dom';
+import { apiFetch, AuthMeResponse } from '../lib/api';
 import { BrandWordmark, FourPointStar } from './SarvamPrimitives';
 
 interface PortalShellProps {
@@ -11,14 +12,6 @@ interface PortalShellProps {
   children: React.ReactNode;
 }
 
-const PORTAL_NAV = [
-  { label: 'Overview', to: '/' },
-  { label: 'Voice Demo', to: '/demo' },
-  { label: 'Self-Serve Booking', to: '/book/darion_demo_realty' },
-  { label: 'Client Portal', to: '/client/darion_demo_realty' },
-  { label: 'Superadmin', to: '/admin' },
-];
-
 export function PortalShell({
   title,
   subtitle,
@@ -28,6 +21,29 @@ export function PortalShell({
   children,
 }: PortalShellProps) {
   const { pathname } = useLocation();
+  const [authMe, setAuthMe] = useState<AuthMeResponse | null>(null);
+
+  useEffect(() => {
+    apiFetch<AuthMeResponse>('/api/v1/auth/me').then(setAuthMe).catch(() => {});
+  }, []);
+
+  const navLinks = [
+    { label: 'Home', to: '/' },
+    ...(authMe?.authenticated && authMe.user
+      ? [
+          ...(authMe.user.default_client_id
+            ? [{ label: 'Workspace', to: `/client/${authMe.user.default_client_id}` }]
+            : []),
+          ...(authMe.user.global_role === 'superadmin'
+            ? [{ label: 'Superadmin', to: '/admin' }]
+            : []),
+          { label: 'Account', to: '/account' },
+        ]
+      : [
+          { label: 'Sign in', to: '/login' },
+          { label: 'Create account', to: '/signup' },
+        ]),
+  ];
 
   return (
     <div className="min-h-screen bg-[#f4f5f8] text-tx font-matter flex flex-col">
@@ -40,7 +56,7 @@ export function PortalShell({
             </Link>
 
             <nav className="hidden md:flex items-center gap-1" aria-label="App navigation">
-              {PORTAL_NAV.map((item) => {
+              {navLinks.map((item) => {
                 const active =
                   item.to === '/'
                     ? pathname === '/'

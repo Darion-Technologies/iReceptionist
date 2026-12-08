@@ -61,6 +61,12 @@ BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'irecep_app') THEN
         CREATE ROLE irecep_app NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS;
     END IF;
+    BEGIN
+        EXECUTE format('GRANT irecep_app TO %I WITH SET TRUE', current_user);
+    EXCEPTION
+        WHEN syntax_error OR insufficient_privilege THEN
+            NULL;
+    END;
     GRANT USAGE ON SCHEMA public TO irecep_app;
     GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO irecep_app;
     GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO irecep_app;

@@ -28,8 +28,8 @@ export function IndusCoworkAccordion() {
           </p>
         </div>
 
-        <SmartLink href="/client/darion_demo_realty">
-          <GlowButton variant="secondary">Open Client Portal</GlowButton>
+        <SmartLink href="/login">
+          <GlowButton variant="secondary">Sign in to Workspace</GlowButton>
         </SmartLink>
       </header>
 

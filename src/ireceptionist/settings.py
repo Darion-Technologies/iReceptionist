@@ -115,3 +115,17 @@ class AppSettings(BaseSettings):
 def get_settings() -> AppSettings:
     """Return cached application settings instance."""
     return AppSettings()
+
+
+def resolve_runtime_storage_args(settings: AppSettings) -> tuple[str, str]:
+    """Enforce PostgreSQL outside `APP_ENV=test`; return `(database_url, sqlite_path)`."""
+    db_url = settings.database_url.strip()
+    if db_url:
+        if not db_url.lower().startswith(("postgresql://", "postgres://")):
+            raise RuntimeError("DATABASE_URL must be a valid PostgreSQL connection string.")
+        return db_url, ""
+    if settings.app_env.lower() == "test":
+        return "", ""
+    raise RuntimeError(
+        "PostgreSQL DATABASE_URL is required (SQLite/memory fallback is disabled outside APP_ENV=test)."
+    )

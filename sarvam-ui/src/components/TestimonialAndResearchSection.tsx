@@ -16,12 +16,11 @@ export function TestimonialSection() {
           <div className="flex w-full min-h-48 min-w-[240px] flex-col gap-6 rounded-[32px] border border-st bg-white p-6 md:p-10">
             <div className="flex min-w-0 flex-col gap-5 items-center text-center md:items-start md:text-left">
               <span className="font-matter-semi-mono text-xs uppercase tracking-wider px-3 py-1 rounded-full bg-sr-indigo-50 text-sr-indigo-800 border border-sr-indigo-200 mx-auto md:mx-0">
-                Internal Reference Tenant · darion_demo_realty (Sample Data)
+                Production Architecture · Multi-Tenant PostgreSQL + RLS
               </span>
               <p className="type-heading-3 font-matter font-normal leading-[160%] text-tx text-pretty">
-                Configured for Mokila open plots, Tellapur villas, and Kokapet apartments: answers inbound enquiries in
-                English, Telugu, or Hindi, validates INR budget and timeline rules, reserves slots atomically, and
-                dispatches confirmation receipts.
+                Built for real-estate teams, clinics, and service firms: answers inbound enquiries in English, Telugu,
+                or Hindi, validates qualification criteria, checks live calendars, and dispatches confirmation alerts.
               </p>
             </div>
 
@@ -31,16 +30,16 @@ export function TestimonialSection() {
                   DT
                 </div>
                 <div className="flex min-w-0 flex-col gap-0.5">
-                  <p className="font-matter font-medium text-base text-tx leading-normal">Darion Signature Estates</p>
+                  <p className="font-matter font-medium text-base text-tx leading-normal">Dedicated Tenant Workspace</p>
                   <p className="type-supporting font-matter font-normal leading-normal text-tx-tertiary">
-                    Reference Demonstration Workspace · Hyderabad
+                    Isolated inventory, phone routing &amp; Google Calendar sync
                   </p>
                 </div>
               </div>
 
-              <SmartLink href="/client/darion_demo_realty">
+              <SmartLink href="/signup">
                 <GlowButton variant="secondary" className="w-full md:w-auto">
-                  View Reference Schedule Portal
+                  Get Started with Your Workspace
                 </GlowButton>
               </SmartLink>
             </div>

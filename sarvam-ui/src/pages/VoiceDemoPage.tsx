@@ -3,8 +3,7 @@ import { Link, useParams } from 'react-router-dom';
 import { RemoteTrack, Room, RoomEvent, Track } from 'livekit-client';
 import { PortalShell } from '../components/PortalShell';
 import { GlowButton } from '../components/SarvamPrimitives';
-import { VOICE_AGENTS } from '../data/sarvamData';
-import { apiFetch, ClientConfig, FALLBACK_CLIENT_CONFIG } from '../lib/api';
+import { apiFetch, ClientConfig, createEmptyClientConfig } from '../lib/api';
 
 const TEST_PROMPTS = [
   'Ask about Mokila HMDA open plots under ₹75 Lakhs',
@@ -23,8 +22,8 @@ interface DemoTokenResponse {
 }
 
 export function VoiceDemoPage() {
-  const { clientId = 'darion_demo_realty' } = useParams();
-  const [config, setConfig] = useState<ClientConfig>(FALLBACK_CLIENT_CONFIG);
+  const { clientId = '' } = useParams();
+  const [config, setConfig] = useState<ClientConfig>(() => createEmptyClientConfig(clientId));
   const [isFallback, setIsFallback] = useState(false);
 
   const [callState, setCallState] = useState<'idle' | 'connecting' | 'live' | 'sandbox'>('idle');
@@ -33,13 +32,8 @@ export function VoiceDemoPage() {
   const [roomName, setRoomName] = useState<string>('');
   const [muted, setMuted] = useState(false);
   const [lang, setLang] = useState<'en-IN' | 'te-IN' | 'hi-IN'>('en-IN');
-  const [transcript, setTranscript] = useState<{ speaker: 'agent' | 'user'; text: string }[]>(
-    VOICE_AGENTS[0].transcript
-  );
-  const [toolsInvoked, setToolsInvoked] = useState<string[]>([
-    'hydrate_client_config("darion_demo_realty")',
-    'load_inventory_keyterms(3 projects)',
-  ]);
+  const [transcript, setTranscript] = useState<{ speaker: 'agent' | 'user'; text: string }[]>([]);
+  const [toolsInvoked, setToolsInvoked] = useState<string[]>([]);
 
   const roomRef = useRef<Room | null>(null);
   const audioContainerRef = useRef<HTMLDivElement | null>(null);
@@ -50,9 +44,10 @@ export function VoiceDemoPage() {
         const cfg = await apiFetch<ClientConfig>(`/api/v1/public/clients/${encodeURIComponent(clientId)}`);
         setConfig(cfg);
         setIsFallback(false);
-      } catch {
-        setConfig(FALLBACK_CLIENT_CONFIG);
+      } catch (err) {
+        setConfig(createEmptyClientConfig(clientId));
         setIsFallback(true);
+        setStatusNote(err instanceof Error ? err.message : 'Unable to load tenant config from database.');
       }
     })();
 

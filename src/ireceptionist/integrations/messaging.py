@@ -283,3 +283,9 @@ class MessagingDispatcher:
             "Unsupported or unconfigured %s provider: %s", channel, self._provider
         )
         return False
+
+    async def send_otp(self, *, to_phone: str, otp: str) -> bool:
+        """Dispatch a mobile verification OTP over SMS (or Gupshup WhatsApp fallback)."""
+        channel: Literal["whatsapp", "sms"] = "whatsapp" if self._provider == "gupshup" else "sms"
+        msg = f"Your iReceptionist verification code is {otp}. It expires in 10 minutes."
+        return await self._dispatch_channel(channel=channel, recipient=to_phone, message=msg)

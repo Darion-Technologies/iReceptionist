@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS users (
     global_role TEXT NOT NULL DEFAULT 'user',
     is_active INTEGER NOT NULL DEFAULT 1,
     email_verified_at TEXT,
+    phone_verified_at TEXT,
     failed_login_attempts INTEGER NOT NULL DEFAULT 0,
     locked_until TEXT,
     created_at TEXT NOT NULL
@@ -77,6 +78,16 @@ CREATE TABLE IF NOT EXISTS email_verification_tokens (
     user_id TEXT NOT NULL,
     expires_at TEXT NOT NULL,
     used_at TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mobile_verification_otps (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    phone TEXT NOT NULL,
+    otp_hash TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    expires_at TEXT NOT NULL,
+    verified_at TEXT,
     created_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS branches (
@@ -156,6 +167,7 @@ class UserRecord:
     global_role: GlobalRole = "user"
     is_active: bool = True
     email_verified_at: datetime | None = None
+    phone_verified_at: datetime | None = None
     failed_login_attempts: int = 0
     locked_until: datetime | None = None
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
@@ -238,6 +250,7 @@ class AuthStorage:
         self._invites: dict[str, InviteRecord] = {}
         self._reset_tokens: dict[str, dict[str, Any]] = {}
         self._verification_tokens: dict[str, dict[str, Any]] = {}
+        self._mobile_otps: dict[str, list[dict[str, Any]]] = {}
         self._branches: list[BranchRecord] = []
         self._departments: list[DepartmentRecord] = []
         self._audit_logs: list[SecurityAuditRecord] = []
@@ -258,6 +271,7 @@ class AuthStorage:
         conn.executescript(_SQLITE_AUTH_DDL)
         for stmt in (
             "ALTER TABLE users ADD COLUMN email_verified_at TEXT",
+            "ALTER TABLE users ADD COLUMN phone_verified_at TEXT",
             "ALTER TABLE users ADD COLUMN failed_login_attempts INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE users ADD COLUMN locked_until TEXT",
             "ALTER TABLE team_invites ADD COLUMN revoked_at TEXT",
@@ -272,6 +286,7 @@ class AuthStorage:
     def _row_to_user(r: Any, *, is_sqlite: bool = False) -> UserRecord:
         keys = set(r.keys()) if hasattr(r, "keys") else set()
         verified_raw = r["email_verified_at"] if "email_verified_at" in keys else None
+        phone_verified_raw = r["phone_verified_at"] if "phone_verified_at" in keys else None
         failed_raw = r["failed_login_attempts"] if "failed_login_attempts" in keys else 0
         locked_raw = r["locked_until"] if "locked_until" in keys else None
         return UserRecord(
@@ -284,6 +299,7 @@ class AuthStorage:
             global_role=r["global_role"],
             is_active=bool(r["is_active"]) if is_sqlite else r["is_active"],
             email_verified_at=_parse_dt(verified_raw) if verified_raw else None,
+            phone_verified_at=_parse_dt(phone_verified_raw) if phone_verified_raw else None,
             failed_login_attempts=int(failed_raw or 0),
             locked_until=_parse_dt(locked_raw) if locked_raw else None,
             created_at=_parse_dt(r["created_at"]),
@@ -339,10 +355,12 @@ class AuthStorage:
         phone: str = "",
         global_role: GlobalRole = "user",
         google_sub: str | None = None,
+        phone_verified: bool = False,
     ) -> UserRecord:
         norm_email = email.strip().lower()
         pw_hash = hash_password(password) if password else ""
         now = datetime.now(UTC)
+        pv_at = now if phone_verified else None
 
         if self.is_postgres_enabled:
             with (
@@ -355,11 +373,11 @@ class AuthStorage:
             ):
                 cur.execute(
                     """
-                    INSERT INTO users (email, password_hash, full_name, phone, google_sub, global_role)
-                    VALUES (%s, %s, %s, %s, %s, %s)
+                    INSERT INTO users (email, password_hash, full_name, phone, google_sub, global_role, phone_verified_at)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s)
                     RETURNING *
                     """,
-                    (norm_email, pw_hash, full_name.strip(), phone.strip(), google_sub, global_role),
+                    (norm_email, pw_hash, full_name.strip(), phone.strip(), google_sub, global_role, pv_at),
                 )
                 row = cur.fetchone()
                 conn.commit()
@@ -370,10 +388,20 @@ class AuthStorage:
             with self._sqlite_conn() as conn:
                 conn.execute(
                     """
-                    INSERT INTO users (id, email, password_hash, full_name, phone, google_sub, global_role, is_active, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)
+                    INSERT INTO users (id, email, password_hash, full_name, phone, google_sub, global_role, is_active, phone_verified_at, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
                     """,
-                    (uid, norm_email, pw_hash, full_name.strip(), phone.strip(), google_sub, global_role, now.isoformat()),
+                    (
+                        uid,
+                        norm_email,
+                        pw_hash,
+                        full_name.strip(),
+                        phone.strip(),
+                        google_sub,
+                        global_role,
+                        pv_at.isoformat() if pv_at else None,
+                        now.isoformat(),
+                    ),
                 )
                 conn.commit()
             return UserRecord(
@@ -384,6 +412,7 @@ class AuthStorage:
                 phone=phone.strip(),
                 google_sub=google_sub,
                 global_role=global_role,
+                phone_verified_at=pv_at,
                 created_at=now,
             )
 
@@ -398,6 +427,7 @@ class AuthStorage:
             phone=phone.strip(),
             google_sub=google_sub,
             global_role=global_role,
+            phone_verified_at=pv_at,
             created_at=now,
         )
         self._users[uid] = rec
@@ -1162,6 +1192,263 @@ class AuthStorage:
             return None
         self.mark_email_verified(user_id)
         return self.get_user_by_id(user_id)
+
+    def create_mobile_otp(
+        self,
+        user_id: str,
+        phone: str,
+        *,
+        ttl_minutes: int = 10,
+    ) -> str:
+        """Create and persist a 6-digit single-use SMS OTP challenge for `user_id`."""
+        raw_otp = f"{secrets.randbelow(900000) + 100000}"
+        otp_hash = _hash_session_token(f"{user_id}:{phone.strip()}:{raw_otp}")
+        otp_id = str(uuid4())
+        now = datetime.now(UTC)
+        expires_at = now + timedelta(minutes=ttl_minutes)
+        clean_phone = phone.strip()
+
+        if self.is_postgres_enabled:
+            with pg_connection(self._database_url, tenant_id="*") as conn, conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE users SET phone = %s WHERE id = %s::uuid",
+                    (clean_phone, user_id),
+                )
+                cur.execute(
+                    """
+                    INSERT INTO mobile_verification_otps (id, user_id, phone, otp_hash, attempts, expires_at, created_at)
+                    VALUES (%s::uuid, %s::uuid, %s, %s, 0, %s, %s)
+                    """,
+                    (otp_id, user_id, clean_phone, otp_hash, expires_at, now),
+                )
+                conn.commit()
+        elif self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                conn.execute("UPDATE users SET phone = ? WHERE id = ?", (clean_phone, user_id))
+                conn.execute(
+                    """
+                    INSERT INTO mobile_verification_otps (id, user_id, phone, otp_hash, attempts, expires_at, created_at)
+                    VALUES (?, ?, ?, ?, 0, ?, ?)
+                    """,
+                    (otp_id, user_id, clean_phone, otp_hash, expires_at.isoformat(), now.isoformat()),
+                )
+                conn.commit()
+        else:
+            if user_id in self._users:
+                self._users[user_id].phone = clean_phone
+            self._mobile_otps.setdefault(user_id, []).append(
+                {
+                    "id": otp_id,
+                    "phone": clean_phone,
+                    "otp_hash": otp_hash,
+                    "attempts": 0,
+                    "expires_at": expires_at,
+                    "verified_at": None,
+                }
+            )
+        return raw_otp
+
+    def verify_mobile_otp(
+        self,
+        user_id: str,
+        otp: str,
+        *,
+        max_attempts: int = 5,
+    ) -> UserRecord | None:
+        """Verify the latest unexpired SMS OTP challenge and set `phone_verified_at`."""
+        user = self.get_user_by_id(user_id)
+        if user is None:
+            return None
+        cleaned_otp = otp.strip()
+        if not cleaned_otp:
+            return None
+        now = datetime.now(UTC)
+
+        if self.is_postgres_enabled:
+            with (
+                pg_connection(self._database_url, row_factory=dict_row, tenant_id="*") as conn,
+                conn.cursor() as cur,
+            ):
+                cur.execute(
+                    """
+                    SELECT * FROM mobile_verification_otps
+                    WHERE user_id = %s::uuid AND verified_at IS NULL
+                    ORDER BY created_at DESC LIMIT 1
+                    """,
+                    (user_id,),
+                )
+                row = cur.fetchone()
+                if not row or _parse_dt(row["expires_at"]) <= now or int(row["attempts"]) >= max_attempts:
+                    return None
+                expected_hash = _hash_session_token(f"{user_id}:{row['phone']}:{cleaned_otp}")
+                if not hmac.compare_digest(expected_hash, str(row["otp_hash"])):
+                    cur.execute(
+                        "UPDATE mobile_verification_otps SET attempts = attempts + 1 WHERE id = %s::uuid",
+                        (str(row["id"]),),
+                    )
+                    conn.commit()
+                    return None
+                cur.execute(
+                    "UPDATE mobile_verification_otps SET verified_at = %s WHERE id = %s::uuid",
+                    (now, str(row["id"])),
+                )
+                cur.execute(
+                    "UPDATE users SET phone = %s, phone_verified_at = %s WHERE id = %s::uuid RETURNING *",
+                    (row["phone"], now, user_id),
+                )
+                updated_user = cur.fetchone()
+                conn.commit()
+                return self._row_to_user(updated_user) if updated_user else None
+
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                row = conn.execute(
+                    """
+                    SELECT * FROM mobile_verification_otps
+                    WHERE user_id = ? AND verified_at IS NULL
+                    ORDER BY created_at DESC LIMIT 1
+                    """,
+                    (user_id,),
+                ).fetchone()
+                if not row or _parse_dt(row["expires_at"]) <= now or int(row["attempts"]) >= max_attempts:
+                    return None
+                expected_hash = _hash_session_token(f"{user_id}:{row['phone']}:{cleaned_otp}")
+                if not hmac.compare_digest(expected_hash, str(row["otp_hash"])):
+                    conn.execute(
+                        "UPDATE mobile_verification_otps SET attempts = attempts + 1 WHERE id = ?",
+                        (row["id"],),
+                    )
+                    conn.commit()
+                    return None
+                conn.execute(
+                    "UPDATE mobile_verification_otps SET verified_at = ? WHERE id = ?",
+                    (now.isoformat(), row["id"]),
+                )
+                conn.execute(
+                    "UPDATE users SET phone = ?, phone_verified_at = ? WHERE id = ?",
+                    (row["phone"], now.isoformat(), user_id),
+                )
+                conn.commit()
+            return self.get_user_by_id(user_id)
+
+        challenges = [c for c in self._mobile_otps.get(user_id, []) if c["verified_at"] is None]
+        if not challenges:
+            return None
+        latest = challenges[-1]
+        if latest["expires_at"] <= now or latest["attempts"] >= max_attempts:
+            return None
+        expected_hash = _hash_session_token(f"{user_id}:{latest['phone']}:{cleaned_otp}")
+        if not hmac.compare_digest(expected_hash, str(latest["otp_hash"])):
+            latest["attempts"] += 1
+            return None
+        latest["verified_at"] = now
+        user.phone = str(latest["phone"])
+        user.phone_verified_at = now
+        return user
+
+    def update_member_role(
+        self, client_id: str, membership_id: str, role: ClientRole
+    ) -> MembershipRecord | None:
+        if self.is_postgres_enabled:
+            with (
+                pg_connection(self._database_url, row_factory=dict_row, tenant_id=client_id) as conn,
+                conn.cursor() as cur,
+            ):
+                cur.execute(
+                    """
+                    UPDATE client_memberships
+                    SET role = %s
+                    WHERE id = %s::uuid AND client_id = %s
+                    RETURNING *
+                    """,
+                    (role, membership_id, client_id),
+                )
+                row = cur.fetchone()
+                conn.commit()
+                return self._row_to_membership(row) if row else None
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                cur = conn.execute(
+                    "UPDATE client_memberships SET role = ? WHERE id = ? AND client_id = ?",
+                    (role, membership_id, client_id),
+                )
+                conn.commit()
+                if cur.rowcount == 0:
+                    return None
+                r = conn.execute("SELECT * FROM client_memberships WHERE id = ?", (membership_id,)).fetchone()
+                return self._row_to_membership(r, is_sqlite=True) if r else None
+        for m in self._memberships:
+            if m.id == membership_id and m.client_id == client_id:
+                m.role = role
+                return m
+        return None
+
+    def remove_member(self, client_id: str, membership_id: str) -> bool:
+        if self.is_postgres_enabled:
+            with pg_connection(self._database_url, tenant_id=client_id) as conn, conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM client_memberships WHERE id = %s::uuid AND client_id = %s",
+                    (membership_id, client_id),
+                )
+                conn.commit()
+                return (cur.rowcount or 0) > 0
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                cur = conn.execute(
+                    "DELETE FROM client_memberships WHERE id = ? AND client_id = ?",
+                    (membership_id, client_id),
+                )
+                conn.commit()
+                return cur.rowcount > 0
+        before = len(self._memberships)
+        self._memberships = [
+            m for m in self._memberships if not (m.id == membership_id and m.client_id == client_id)
+        ]
+        return len(self._memberships) < before
+
+    def delete_branch(self, client_id: str, branch_id: str) -> bool:
+        if self.is_postgres_enabled:
+            with pg_connection(self._database_url, tenant_id=client_id) as conn, conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM branches WHERE id = %s::uuid AND client_id = %s",
+                    (branch_id, client_id),
+                )
+                conn.commit()
+                return (cur.rowcount or 0) > 0
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                cur = conn.execute(
+                    "DELETE FROM branches WHERE id = ? AND client_id = ?",
+                    (branch_id, client_id),
+                )
+                conn.commit()
+                return cur.rowcount > 0
+        before = len(self._branches)
+        self._branches = [b for b in self._branches if not (b.id == branch_id and b.client_id == client_id)]
+        return len(self._branches) < before
+
+    def delete_department(self, client_id: str, department_id: str) -> bool:
+        if self.is_postgres_enabled:
+            with pg_connection(self._database_url, tenant_id=client_id) as conn, conn.cursor() as cur:
+                cur.execute(
+                    "DELETE FROM departments WHERE id = %s::uuid AND client_id = %s",
+                    (department_id, client_id),
+                )
+                conn.commit()
+                return (cur.rowcount or 0) > 0
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                cur = conn.execute(
+                    "DELETE FROM departments WHERE id = ? AND client_id = ?",
+                    (department_id, client_id),
+                )
+                conn.commit()
+                return cur.rowcount > 0
+        before = len(self._departments)
+        self._departments = [
+            d for d in self._departments if not (d.id == department_id and d.client_id == client_id)
+        ]
+        return len(self._departments) < before
 
     def list_invites_for_client(self, client_id: str) -> list[InviteRecord]:
         if self.is_postgres_enabled:

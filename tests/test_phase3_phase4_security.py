@@ -108,6 +108,7 @@ def test_brute_force_lockout_email_verification_invites_org_and_audit(tmp_path: 
     client_id = signup.json()["client_id"]
     user_id = user_payload["id"]
     assert user_payload["email_verified"] is False
+    assert client.post("/api/v1/auth/mobile/verify-otp", json={"otp": signup.json()["dev_otp_preview"]}).status_code == 200
 
     # Verify email via verification token
     verify_tok = store.create_email_verification_token(user_id)

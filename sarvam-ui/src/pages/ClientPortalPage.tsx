@@ -1,6 +1,9 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { DashboardNavItem, DashboardShell } from '../components/DashboardShell';
+import { KnowledgeEvalPanel } from '../components/portal/KnowledgeEvalPanel';
+import { OrgSecurityPanel } from '../components/portal/OrgSecurityPanel';
+import { RecoveryAndBiPanel } from '../components/portal/RecoveryAndBiPanel';
 import {
   apiFetch,
   BookingConfirmationStatus,
@@ -9,16 +12,19 @@ import {
   ClientSlotsResponse,
   ClientSupportResponse,
   ClientUsageSummary,
-  FALLBACK_DASHBOARD,
-  FALLBACK_TRANSCRIPT,
+  createEmptyDashboard,
+  EnrichedBooking,
   formatInr,
   formatSlotTime,
   InvoiceItem,
+  LeadRecord,
+  PropertyListing,
   QualificationStatus,
   SupportTicketItem,
   TeamMember,
   TranscriptEntry,
 } from '../lib/api';
+import { operationsApi } from '../lib/operationsApi';
 
 const VERTICAL_LABELS = {
   real_estate: {
@@ -54,13 +60,14 @@ function generateDaySlots(startHour: number, endHour: number, stepMin: number): 
 }
 
 export function ClientPortalPage() {
-  const { clientId = 'darion_demo_realty' } = useParams();
+  const { clientId = '' } = useParams();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
 
-  const [data, setData] = useState<ClientDashboardResponse>(FALLBACK_DASHBOARD);
+  const [data, setData] = useState<ClientDashboardResponse>(() => createEmptyDashboard(clientId));
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
-  const [activeNav, setActiveNav] = useState<'schedule' | 'leads' | 'calls' | 'inventory' | 'calendar' | 'team' | 'usage' | 'support'>('schedule');
+  const [activeNav, setActiveNav] = useState<'schedule' | 'recovery' | 'knowledge' | 'leads' | 'calls' | 'inventory' | 'calendar' | 'team' | 'security' | 'usage' | 'support'>('schedule');
   const [supportData, setSupportData] = useState<ClientSupportResponse | null>(null);
   const [ticketCat, setTicketCat] = useState<SupportTicketItem['category']>('voice_tuning');
   const [ticketPriority, setTicketPriority] = useState<SupportTicketItem['priority']>('p2');
@@ -118,6 +125,44 @@ export function ClientPortalPage() {
   const [dpdpBusy, setDpdpBusy] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
+  // Modification & Delete Modals (Bookings, Leads, Inventory, FAQs)
+  const [editingBooking, setEditingBooking] = useState<EnrichedBooking | null>(null);
+  const [editBkProject, setEditBkProject] = useState('');
+  const [editBkTime, setEditBkTime] = useState('');
+  const [editBkStatus, setEditBkStatus] = useState<BookingConfirmationStatus>('confirmed');
+
+  const [editingLead, setEditingLead] = useState<LeadRecord | null>(null);
+  const [editLdName, setEditLdName] = useState('');
+  const [editLdPhone, setEditLdPhone] = useState('');
+  const [editLdBudgetMin, setEditLdBudgetMin] = useState('');
+  const [editLdBudgetMax, setEditLdBudgetMax] = useState('');
+  const [editLdLocalities, setEditLdLocalities] = useState('');
+  const [editLdTimeline, setEditLdTimeline] = useState('');
+  const [editLdStatus, setEditLdStatus] = useState<QualificationStatus>('nurture');
+  const [editLdNotes, setEditLdNotes] = useState('');
+
+  const [invModalOpen, setInvModalOpen] = useState(false);
+  const [invEditIndex, setInvEditIndex] = useState<number | null>(null);
+  const [invName, setInvName] = useState('');
+  const [invCategory, setInvCategory] = useState('open_plots');
+  const [invLocality, setInvLocality] = useState('');
+  const [invArea, setInvArea] = useState('');
+  const [invPrice, setInvPrice] = useState('');
+  const [invHighlights, setInvHighlights] = useState('');
+
+  const [faqModalOpen, setFaqModalOpen] = useState(false);
+  const [faqEditIndex, setFaqEditIndex] = useState<number | null>(null);
+  const [faqQ, setFaqQ] = useState('');
+  const [faqA, setFaqA] = useState('');
+
+  const [wsName, setWsName] = useState('');
+  const [wsCity, setWsCity] = useState('');
+  const [wsRmName, setWsRmName] = useState('');
+  const [wsRmPhone, setWsRmPhone] = useState('');
+  const [wsMinBudget, setWsMinBudget] = useState(0);
+  const [wsLocalitiesCsv, setWsLocalitiesCsv] = useState('');
+  const [cfgSaving, setCfgSaving] = useState(false);
+
   const loadSlots = async (id: string, dateStr: string) => {
     setSlotsLoading(true);
     try {
@@ -134,12 +179,19 @@ export function ClientPortalPage() {
 
   const loadDashboard = async (id: string) => {
     setLoading(true);
+    setLoadError(null);
     try {
       const res = await apiFetch<ClientDashboardResponse>(
         `/api/v1/clients/${encodeURIComponent(id)}/dashboard`
       );
       setData({ ...res, isFallback: false });
       setBookProject(res.client.inventory[0]?.name ?? '');
+      setWsName(res.client.agency.name);
+      setWsCity(res.client.agency.city);
+      setWsRmName(res.client.agency.failover_agent_name);
+      setWsRmPhone(res.client.agency.failover_agent_phone);
+      setWsMinBudget(res.client.qualification.min_budget_inr);
+      setWsLocalitiesCsv(res.client.qualification.target_localities.join(', '));
       setCalId(res.client.integrations.google_calendar_id || 'primary');
       setCalCredsFile(res.client.integrations.google_credentials_file || '');
       setCalDuration(res.client.integrations.visit_duration_minutes || 60);
@@ -148,13 +200,12 @@ export function ClientPortalPage() {
       if (res.calls.length > 0 && !selectedCallId) {
         selectCallTranscript(res.calls[0].id, false);
       }
-    } catch {
-      setData(FALLBACK_DASHBOARD);
-      setBookProject(FALLBACK_DASHBOARD.client.inventory[0]?.name ?? '');
-      if (!selectedCallId) {
-        setSelectedCallId(FALLBACK_DASHBOARD.calls[0]?.id ?? null);
-        setTranscriptEntries(FALLBACK_TRANSCRIPT);
-      }
+    } catch (err) {
+      setData(createEmptyDashboard(id));
+      setBookProject('');
+      setSelectedCallId(null);
+      setTranscriptEntries([]);
+      setLoadError(err instanceof Error ? err.message : 'Unable to load dashboard from PostgreSQL API.');
     } finally {
       setLoading(false);
     }
@@ -311,123 +362,259 @@ export function ClientPortalPage() {
   const selectCallTranscript = async (callSessionId: string, switchTab = true) => {
     setSelectedCallId(callSessionId);
     if (switchTab) setActiveNav('calls');
-    if (!data.isFallback) {
-      try {
-        const entries = await apiFetch<TranscriptEntry[]>(`/api/v1/calls/${callSessionId}/transcript`);
-        setTranscriptEntries(entries);
-        return;
-      } catch {
-        setTranscriptEntries(FALLBACK_TRANSCRIPT);
-        return;
-      }
+    try {
+      const entries = await apiFetch<TranscriptEntry[]>(`/api/v1/calls/${callSessionId}/transcript`);
+      setTranscriptEntries(entries);
+    } catch (err) {
+      setTranscriptEntries([]);
+      showToast(err instanceof Error ? err.message : 'Failed to load transcript from PostgreSQL.');
     }
-    setTranscriptEntries(FALLBACK_TRANSCRIPT);
   };
 
   const handleBookingStatus = async (bookingId: string, nextStatus: BookingConfirmationStatus) => {
-    if (!data.isFallback) {
-      try {
-        await apiFetch(`/api/v1/bookings/${bookingId}`, {
-          method: 'PATCH',
-          body: JSON.stringify({ confirmation_status: nextStatus }),
-        });
-        await Promise.all([loadDashboard(clientId), loadSlots(clientId, timelineDate), loadUsage(clientId)]);
-        showToast(`Booking updated to ${nextStatus}.`);
-        return;
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : 'Failed to update booking.');
-        return;
-      }
+    try {
+      await apiFetch(`/api/v1/bookings/${bookingId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ confirmation_status: nextStatus }),
+      });
+      await Promise.all([loadDashboard(clientId), loadSlots(clientId, timelineDate), loadUsage(clientId)]);
+      showToast(`Booking updated to ${nextStatus}.`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to update booking.');
     }
-    setData((prev) => ({
-      ...prev,
-      bookings: prev.bookings.map((b) =>
-        b.id === bookingId ? { ...b, confirmation_status: nextStatus } : b
-      ),
-    }));
-    showToast(`Preview: booking updated to ${nextStatus}.`);
   };
 
   const handleLeadStatus = async (leadId: string, status: QualificationStatus) => {
-    if (!data.isFallback) {
-      try {
-        await apiFetch(`/api/v1/leads/${leadId}`, {
-          method: 'PATCH',
-          body: JSON.stringify({ qualification_status: status }),
-        });
-        await loadDashboard(clientId);
-        showToast(`Lead status updated to ${status}.`);
-        return;
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : 'Failed to update lead.');
-        return;
-      }
+    try {
+      await apiFetch(`/api/v1/leads/${leadId}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ qualification_status: status }),
+      });
+      await loadDashboard(clientId);
+      showToast(`Lead status updated to ${status}.`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to update lead.');
     }
-    setData((prev) => ({
-      ...prev,
-      leads: prev.leads.map((l) => (l.id === leadId ? { ...l, qualification_status: status } : l)),
-    }));
-    showToast(`Preview: lead status updated to ${status}.`);
   };
 
   const handleCreateBooking = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!data.isFallback) {
-      try {
-        await apiFetch('/api/v1/bookings', {
-          method: 'POST',
-          body: JSON.stringify({
-            client_id: data.client.client_id,
-            project_name: bookProject,
-            prospect_name: bookName,
-            prospect_phone: bookPhone,
-            scheduled_start: bookTime,
-            notes: bookNotes,
-          }),
-        });
-        setBookOpen(false);
-        setBookName('');
-        setBookNotes('');
-        await Promise.all([loadDashboard(clientId), loadSlots(clientId, timelineDate), loadUsage(clientId)]);
-        showToast(`Confirmed ${bookProject} visit.`);
-        return;
-      } catch (err) {
-        showToast(err instanceof Error ? err.message : 'Booking failed.');
-        return;
-      }
-    }
-    const newId = `bk-preview-${Date.now()}`;
-    setData((prev) => ({
-      ...prev,
-      bookings: [
-        {
-          id: newId,
-          client_id: prev.client.client_id,
+    try {
+      await apiFetch('/api/v1/bookings', {
+        method: 'POST',
+        body: JSON.stringify({
+          client_id: data.client.client_id,
           project_name: bookProject,
-          scheduled_start: `${bookTime}:00+05:30`,
-          scheduled_end: `${bookTime}:00+05:30`,
-          calendar_event_id: 'preview-cal',
-          confirmation_status: 'confirmed',
-          whatsapp_dispatched: true,
-          sms_dispatched: true,
           prospect_name: bookName,
           prospect_phone: bookPhone,
-          qualification_status: 'qualified',
-          notes: bookNotes || 'Scheduled via Client Portal',
-          calendar_link: '',
+          scheduled_start: bookTime,
+          notes: bookNotes,
+        }),
+      });
+      setBookOpen(false);
+      setBookName('');
+      setBookNotes('');
+      await Promise.all([loadDashboard(clientId), loadSlots(clientId, timelineDate), loadUsage(clientId)]);
+      showToast(`Confirmed ${bookProject} visit.`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Booking failed.');
+    }
+  };
+
+  const handleSaveBookingEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingBooking) return;
+    try {
+      await apiFetch(`/api/v1/bookings/${editingBooking.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          project_name: editBkProject,
+          confirmation_status: editBkStatus,
+          ...(editBkTime ? { scheduled_start: editBkTime } : {}),
+        }),
+      });
+      setEditingBooking(null);
+      await Promise.all([loadDashboard(clientId), loadSlots(clientId, timelineDate), loadUsage(clientId)]);
+      showToast('Booking updated.');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to update booking.');
+    }
+  };
+
+  const handleDeleteBooking = async (bookingId: string) => {
+    if (!window.confirm('Delete this booking permanently from PostgreSQL?')) return;
+    try {
+      await apiFetch(`/api/v1/bookings/${encodeURIComponent(bookingId)}`, { method: 'DELETE' });
+      await Promise.all([loadDashboard(clientId), loadSlots(clientId, timelineDate), loadUsage(clientId)]);
+      showToast('Booking deleted.');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to delete booking.');
+    }
+  };
+
+  const openLeadEditor = (lead: LeadRecord) => {
+    setEditingLead(lead);
+    setEditLdName(lead.caller_name || '');
+    setEditLdPhone(lead.caller_phone || '');
+    setEditLdBudgetMin(lead.budget_min_inr ? String(lead.budget_min_inr) : '');
+    setEditLdBudgetMax(lead.budget_max_inr ? String(lead.budget_max_inr) : '');
+    setEditLdLocalities(lead.preferred_locations.join(', '));
+    setEditLdTimeline(lead.acquisition_timeline || '');
+    setEditLdStatus(lead.qualification_status);
+    setEditLdNotes(lead.qualification_notes || '');
+  };
+
+  const handleSaveLeadEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingLead) return;
+    try {
+      await apiFetch(`/api/v1/leads/${editingLead.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          caller_name: editLdName,
+          caller_phone: editLdPhone,
+          budget_min_inr: editLdBudgetMin ? Number(editLdBudgetMin) : null,
+          budget_max_inr: editLdBudgetMax ? Number(editLdBudgetMax) : null,
+          preferred_locations: editLdLocalities
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean),
+          acquisition_timeline: editLdTimeline,
+          qualification_status: editLdStatus,
+          qualification_notes: editLdNotes,
+        }),
+      });
+      setEditingLead(null);
+      await loadDashboard(clientId);
+      showToast('Lead details updated.');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to update lead.');
+    }
+  };
+
+  const handleDeleteLead = async (leadId: string) => {
+    if (!window.confirm('Delete this lead permanently?')) return;
+    try {
+      await apiFetch(`/api/v1/leads/${encodeURIComponent(leadId)}`, { method: 'DELETE' });
+      await loadDashboard(clientId);
+      showToast('Lead deleted.');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to delete lead.');
+    }
+  };
+
+  const handleDeleteCall = async (callSessionId: string) => {
+    if (!window.confirm('Delete this call session and its transcript permanently?')) return;
+    try {
+      await apiFetch(`/api/v1/calls/${encodeURIComponent(callSessionId)}`, { method: 'DELETE' });
+      if (selectedCallId === callSessionId) {
+        setSelectedCallId(null);
+        setTranscriptEntries([]);
+      }
+      await loadDashboard(clientId);
+      showToast('Call session deleted.');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to delete call.');
+    }
+  };
+
+  const saveUpdatedConfig = async (nextConfig: ClientDashboardResponse['client'], successMsg: string) => {
+    setCfgSaving(true);
+    try {
+      await apiFetch(`/api/v1/clients/${encodeURIComponent(clientId)}/config`, {
+        method: 'PUT',
+        body: JSON.stringify(nextConfig),
+      });
+      await loadDashboard(clientId);
+      showToast(successMsg);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Failed to save workspace config.');
+    } finally {
+      setCfgSaving(false);
+    }
+  };
+
+  const handleSaveInventoryItem = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const item: PropertyListing = {
+      project_id:
+        invEditIndex !== null && data.client.inventory[invEditIndex]
+          ? data.client.inventory[invEditIndex].project_id
+          : `${clientId}-${Date.now()}`,
+      name: invName.trim(),
+      asset_category: invCategory.trim() || 'open_plots',
+      locality: invLocality.trim(),
+      area_range_sqft: invArea.trim(),
+      price_band_inr: invPrice.trim(),
+      highlights: invHighlights
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean),
+    };
+    const nextInv = [...data.client.inventory];
+    if (invEditIndex !== null) {
+      nextInv[invEditIndex] = item;
+    } else {
+      nextInv.push(item);
+    }
+    setInvModalOpen(false);
+    await saveUpdatedConfig(
+      { ...data.client, inventory: nextInv },
+      invEditIndex !== null ? 'Catalog item updated.' : 'Catalog item added.'
+    );
+  };
+
+  const handleDeleteInventoryItem = async (idx: number) => {
+    if (!window.confirm('Delete this project / service item?')) return;
+    const nextInv = data.client.inventory.filter((_, i) => i !== idx);
+    await saveUpdatedConfig({ ...data.client, inventory: nextInv }, 'Catalog item deleted.');
+  };
+
+  const handleSaveFaqItem = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const nextFaqs = [...data.client.faqs];
+    const item = { question: faqQ.trim(), answer: faqA.trim() };
+    if (faqEditIndex !== null) {
+      nextFaqs[faqEditIndex] = item;
+    } else {
+      nextFaqs.push(item);
+    }
+    setFaqModalOpen(false);
+    await saveUpdatedConfig(
+      { ...data.client, faqs: nextFaqs },
+      faqEditIndex !== null ? 'FAQ updated.' : 'FAQ added.'
+    );
+  };
+
+  const handleDeleteFaqItem = async (idx: number) => {
+    if (!window.confirm('Delete this FAQ entry?')) return;
+    const nextFaqs = data.client.faqs.filter((_, i) => i !== idx);
+    await saveUpdatedConfig({ ...data.client, faqs: nextFaqs }, 'FAQ deleted.');
+  };
+
+  const handleSaveWorkspaceSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await saveUpdatedConfig(
+      {
+        ...data.client,
+        agency: {
+          ...data.client.agency,
+          name: wsName.trim(),
+          city: wsCity.trim(),
+          failover_agent_name: wsRmName.trim(),
+          failover_agent_phone: wsRmPhone.trim(),
         },
-        ...prev.bookings,
-      ],
-      stats: {
-        ...prev.stats,
-        total_bookings: prev.stats.total_bookings + 1,
-        confirmed_bookings: prev.stats.confirmed_bookings + 1,
+        qualification: {
+          ...data.client.qualification,
+          min_budget_inr: Number(wsMinBudget) || 0,
+          target_localities: wsLocalitiesCsv
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean),
+        },
       },
-    }));
-    setBookOpen(false);
-    setBookName('');
-    setBookNotes('');
-    showToast(`Preview scheduled ${bookProject} for ${bookName}.`);
+      'Workspace settings saved.'
+    );
   };
 
   const copyBookingLink = () => {
@@ -503,6 +690,8 @@ export function ClientPortalPage() {
 
   const navItems: DashboardNavItem[] = [
     { id: 'schedule', label: `${terms.visitNoun} & Slots`, iconKey: 'calendar', badge: data.bookings.length },
+    { id: 'recovery', label: 'BI & Recovery', iconKey: 'studio' },
+    { id: 'knowledge', label: 'Knowledge & Evals', iconKey: 'doc' },
     { id: 'leads', label: 'Leads CRM', iconKey: 'work', badge: data.leads.length },
     { id: 'calls', label: 'Call Logs', iconKey: 'phone', badge: data.calls.length },
     { id: 'inventory', label: `${terms.itemPlural} & FAQs`, iconKey: 'doc', badge: data.client.inventory.length },
@@ -513,6 +702,7 @@ export function ClientPortalPage() {
       badge: liveSlots?.google_sync.connected ? 'Live' : 'Local',
     },
     { id: 'team', label: 'Team & Setup', iconKey: 'shield', badge: members.length || undefined },
+    { id: 'security', label: 'Org & Audit', iconKey: 'shield' },
     {
       id: 'usage',
       label: 'Usage & Plan',
@@ -532,6 +722,7 @@ export function ClientPortalPage() {
   return (
     <DashboardShell
       roleLabel="Client Portal"
+      clientId={clientId}
       workspaceName={data.client.agency.name}
       workspaceSub={`${data.client.agency.city} · ${terms.ownerNoun}: ${data.client.agency.failover_agent_name}`}
       breadcrumbSection={`${data.client.agency.name} / ${sectionTitle}`}
@@ -596,6 +787,15 @@ export function ClientPortalPage() {
             className="font-semibold underline cursor-pointer shrink-0 ml-3"
           >
             Review Plan
+          </button>
+        </div>
+      )}
+
+      {loadError && (
+        <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-2.5 text-xs text-red-900 flex items-center justify-between">
+          <span>API / Database error: {loadError}</span>
+          <button type="button" onClick={() => loadDashboard(clientId)} className="underline cursor-pointer">
+            Retry
           </button>
         </div>
       )}
@@ -758,6 +958,18 @@ export function ClientPortalPage() {
                             >
                               Manage
                             </Link>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingBooking(b);
+                                setEditBkProject(b.project_name);
+                                setEditBkStatus(b.confirmation_status);
+                                setEditBkTime(b.scheduled_start.slice(0, 16));
+                              }}
+                              className="px-2 py-1 rounded border border-[#dcdfe9] hover:bg-[#f4f5f8] text-[11px] text-tx cursor-pointer"
+                            >
+                              Edit
+                            </button>
                             {b.call_session_id && (
                               <button
                                 type="button"
@@ -776,15 +988,13 @@ export function ClientPortalPage() {
                                 Complete
                               </button>
                             )}
-                            {b.confirmation_status !== 'cancelled' && (
-                              <button
-                                type="button"
-                                onClick={() => handleBookingStatus(b.id, 'cancelled')}
-                                className="px-2 py-1 rounded border border-[#dcdfe9] hover:bg-red-50 hover:text-red-700 text-[11px] text-tx-secondary cursor-pointer"
-                              >
-                                Cancel
-                              </button>
-                            )}
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteBooking(b.id)}
+                              className="px-2 py-1 rounded border border-red-200 hover:bg-red-50 text-[11px] text-red-700 cursor-pointer"
+                            >
+                              Delete
+                            </button>
                           </div>
                         </td>
                       </tr>
@@ -942,7 +1152,8 @@ export function ClientPortalPage() {
                   <th className="py-2.5 px-3">Areas &amp; Category</th>
                   <th className="py-2.5 px-3">Timeline</th>
                   <th className="py-2.5 px-3">Qualification Notes</th>
-                  <th className="py-2.5 px-4">Status</th>
+                  <th className="py-2.5 px-3">Status</th>
+                  <th className="py-2.5 px-4 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#eef0f6]">
@@ -960,7 +1171,7 @@ export function ClientPortalPage() {
                     </td>
                     <td className="py-3 px-3 text-tx-tertiary">{lead.acquisition_timeline || '—'}</td>
                     <td className="py-3 px-3 text-tx-tertiary max-w-xs">{lead.qualification_notes || '—'}</td>
-                    <td className="py-3 px-4">
+                    <td className="py-3 px-3">
                       <select
                         aria-label={`Status for ${lead.caller_name}`}
                         value={lead.qualification_status}
@@ -971,6 +1182,22 @@ export function ClientPortalPage() {
                         <option value="nurture">nurture</option>
                         <option value="unqualified">unqualified</option>
                       </select>
+                    </td>
+                    <td className="py-3 px-4 text-right whitespace-nowrap space-x-1">
+                      <button
+                        type="button"
+                        onClick={() => openLeadEditor(lead)}
+                        className="px-2 py-1 rounded border border-[#dcdfe9] hover:bg-[#f4f5f8] text-[11px] text-tx cursor-pointer"
+                      >
+                        Edit
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteLead(lead.id)}
+                        className="px-2 py-1 rounded border border-red-200 hover:bg-red-50 text-[11px] text-red-700 cursor-pointer"
+                      >
+                        Delete
+                      </button>
                     </td>
                   </tr>
                 ))}
@@ -1021,19 +1248,28 @@ export function ClientPortalPage() {
               <div className="flex items-center gap-2">
                 <span className="font-mono text-[11px] text-tx-tertiary">{selectedCallId ?? 'Select a call'}</span>
                 {selectedCallId && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setTicketCallId(selectedCallId);
-                      setTicketCat('voice_tuning');
-                      setTicketSubject(`Review call ${selectedCallId.slice(0, 8)}`);
-                      setTicketDesc('');
-                      setActiveNav('support');
-                    }}
-                    className="px-2.5 py-1 rounded-md border border-[#dcdfe9] bg-white hover:bg-[#f4f5f8] text-[11px] font-medium text-tx cursor-pointer"
-                  >
-                    ⚑ Report Call Issue
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTicketCallId(selectedCallId);
+                        setTicketCat('voice_tuning');
+                        setTicketSubject(`Review call ${selectedCallId.slice(0, 8)}`);
+                        setTicketDesc('');
+                        setActiveNav('support');
+                      }}
+                      className="px-2.5 py-1 rounded-md border border-[#dcdfe9] bg-white hover:bg-[#f4f5f8] text-[11px] font-medium text-tx cursor-pointer"
+                    >
+                      ⚑ Report Issue
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteCall(selectedCallId)}
+                      className="px-2.5 py-1 rounded-md border border-red-200 bg-white hover:bg-red-50 text-[11px] font-medium text-red-700 cursor-pointer"
+                    >
+                      Delete Call
+                    </button>
+                  </>
                 )}
               </div>
             </div>
@@ -1064,42 +1300,168 @@ export function ClientPortalPage() {
         </div>
       )}
 
-      {/* INVENTORY & FAQS */}
+      {/* INVENTORY, FAQS & WORKSPACE SETTINGS */}
       {activeNav === 'inventory' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
-          <div className="lg:col-span-7 rounded-xl border border-[#e4e6ef] bg-white overflow-hidden">
-            <div className="px-4 py-3 border-b border-[#e4e6ef] bg-[#fafbfe]">
-              <h2 className="font-matter font-semibold text-sm text-tx">Active {terms.itemPlural}</h2>
+        <div className="space-y-4">
+          <form onSubmit={handleSaveWorkspaceSettings} className="rounded-xl border border-[#e4e6ef] bg-white p-5 space-y-3 text-xs">
+            <div className="flex items-center justify-between">
+              <div>
+                <h2 className="font-matter font-semibold text-sm text-tx">Workspace Profile &amp; Qualification Rules</h2>
+                <p className="text-[11px] text-tx-tertiary">Changes save directly to PostgreSQL for your voice agent.</p>
+              </div>
+              <button
+                type="submit"
+                disabled={cfgSaving}
+                className="h-8 px-3.5 rounded-lg bg-sr-indigo-600 text-white font-medium cursor-pointer disabled:opacity-60"
+              >
+                {cfgSaving ? 'Saving…' : 'Save Profile'}
+              </button>
             </div>
-            <div className="divide-y divide-[#eef0f6]">
-              {data.client.inventory.map((item) => (
-                <div key={item.project_id} className="p-4 space-y-1.5">
-                  <div className="flex items-center justify-between">
-                    <span className="font-semibold text-sm text-tx">{item.name}</span>
-                    <span className="font-matter-semi-mono text-[11px] px-2 py-0.5 rounded bg-[#f1f3f7] text-tx-secondary">
-                      {item.locality}
-                    </span>
-                  </div>
-                  <p className="text-xs text-tx-secondary">
-                    {item.asset_category.replace(/_/g, ' ')} · {item.area_range_sqft} · <strong>{item.price_band_inr}</strong>
-                  </p>
-                  <p className="text-[11px] text-tx-tertiary">{item.highlights.join(' · ')}</p>
-                </div>
-              ))}
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              <div>
+                <label className="block text-tx-secondary mb-1">Business Name</label>
+                <input type="text" required value={wsName} onChange={(e) => setWsName(e.target.value)} className="w-full h-8 px-2.5 rounded-lg border border-[#dcdfe9]" />
+              </div>
+              <div>
+                <label className="block text-tx-secondary mb-1">Primary City</label>
+                <input type="text" required value={wsCity} onChange={(e) => setWsCity(e.target.value)} className="w-full h-8 px-2.5 rounded-lg border border-[#dcdfe9]" />
+              </div>
+              <div>
+                <label className="block text-tx-secondary mb-1">Min Budget (INR)</label>
+                <input type="number" min={0} value={wsMinBudget} onChange={(e) => setWsMinBudget(Number(e.target.value))} className="w-full h-8 px-2.5 rounded-lg border border-[#dcdfe9]" />
+              </div>
+              <div>
+                <label className="block text-tx-secondary mb-1">Escalation Contact Name</label>
+                <input type="text" value={wsRmName} onChange={(e) => setWsRmName(e.target.value)} className="w-full h-8 px-2.5 rounded-lg border border-[#dcdfe9]" />
+              </div>
+              <div>
+                <label className="block text-tx-secondary mb-1">Escalation Phone</label>
+                <input type="text" value={wsRmPhone} onChange={(e) => setWsRmPhone(e.target.value)} className="w-full h-8 px-2.5 rounded-lg border border-[#dcdfe9]" />
+              </div>
+              <div>
+                <label className="block text-tx-secondary mb-1">Target Localities (comma-separated)</label>
+                <input type="text" value={wsLocalitiesCsv} onChange={(e) => setWsLocalitiesCsv(e.target.value)} className="w-full h-8 px-2.5 rounded-lg border border-[#dcdfe9]" />
+              </div>
             </div>
-          </div>
+          </form>
 
-          <div className="lg:col-span-5 rounded-xl border border-[#e4e6ef] bg-white overflow-hidden">
-            <div className="px-4 py-3 border-b border-[#e4e6ef] bg-[#fafbfe]">
-              <h2 className="font-matter font-semibold text-sm text-tx">Approved FAQ Guardrails</h2>
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+            <div className="lg:col-span-7 rounded-xl border border-[#e4e6ef] bg-white overflow-hidden">
+              <div className="px-4 py-3 border-b border-[#e4e6ef] bg-[#fafbfe] flex items-center justify-between">
+                <h2 className="font-matter font-semibold text-sm text-tx">Active {terms.itemPlural}</h2>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setInvEditIndex(null);
+                    setInvName('');
+                    setInvCategory('open_plots');
+                    setInvLocality(data.client.agency.city);
+                    setInvArea('');
+                    setInvPrice('');
+                    setInvHighlights('');
+                    setInvModalOpen(true);
+                  }}
+                  className="h-7 px-2.5 rounded-md bg-sr-indigo-600 text-white text-[11px] font-medium cursor-pointer"
+                >
+                  + Add Item
+                </button>
+              </div>
+              <div className="divide-y divide-[#eef0f6]">
+                {data.client.inventory.map((item, idx) => (
+                  <div key={item.project_id} className="p-4 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-sm text-tx">{item.name}</span>
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-matter-semi-mono text-[11px] px-2 py-0.5 rounded bg-[#f1f3f7] text-tx-secondary">
+                          {item.locality}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setInvEditIndex(idx);
+                            setInvName(item.name);
+                            setInvCategory(item.asset_category);
+                            setInvLocality(item.locality);
+                            setInvArea(item.area_range_sqft);
+                            setInvPrice(item.price_band_inr);
+                            setInvHighlights(item.highlights.join(', '));
+                            setInvModalOpen(true);
+                          }}
+                          className="px-2 py-0.5 rounded border border-[#dcdfe9] text-[11px] text-tx cursor-pointer"
+                        >
+                          Edit
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteInventoryItem(idx)}
+                          className="px-2 py-0.5 rounded border border-red-200 text-red-700 hover:bg-red-50 text-[11px] cursor-pointer"
+                        >
+                          Delete
+                        </button>
+                      </div>
+                    </div>
+                    <p className="text-xs text-tx-secondary">
+                      {item.asset_category.replace(/_/g, ' ')} · {item.area_range_sqft} · <strong>{item.price_band_inr}</strong>
+                    </p>
+                    <p className="text-[11px] text-tx-tertiary">{item.highlights.join(' · ')}</p>
+                  </div>
+                ))}
+                {data.client.inventory.length === 0 && (
+                  <p className="p-6 text-xs text-tx-tertiary text-center">No catalog items configured yet. Click + Add Item above.</p>
+                )}
+              </div>
             </div>
-            <div className="divide-y divide-[#eef0f6]">
-              {data.client.faqs.map((faq, idx) => (
-                <div key={idx} className="p-4 space-y-1">
-                  <p className="font-medium text-xs text-tx">{faq.question}</p>
-                  <p className="text-xs text-tx-secondary leading-relaxed">{faq.answer}</p>
-                </div>
-              ))}
+
+            <div className="lg:col-span-5 rounded-xl border border-[#e4e6ef] bg-white overflow-hidden">
+              <div className="px-4 py-3 border-b border-[#e4e6ef] bg-[#fafbfe] flex items-center justify-between">
+                <h2 className="font-matter font-semibold text-sm text-tx">Approved FAQ Guardrails</h2>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFaqEditIndex(null);
+                    setFaqQ('');
+                    setFaqA('');
+                    setFaqModalOpen(true);
+                  }}
+                  className="h-7 px-2.5 rounded-md bg-sr-indigo-600 text-white text-[11px] font-medium cursor-pointer"
+                >
+                  + Add FAQ
+                </button>
+              </div>
+              <div className="divide-y divide-[#eef0f6]">
+                {data.client.faqs.map((faq, idx) => (
+                  <div key={idx} className="p-4 space-y-1">
+                    <div className="flex items-start justify-between gap-2">
+                      <p className="font-medium text-xs text-tx">{faq.question}</p>
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setFaqEditIndex(idx);
+                            setFaqQ(faq.question);
+                            setFaqA(faq.answer);
+                            setFaqModalOpen(true);
+                          }}
+                          className="px-2 py-0.5 rounded border border-[#dcdfe9] text-[10px] text-tx cursor-pointer"
+                        >
+                          Edit
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteFaqItem(idx)}
+                          className="px-2 py-0.5 rounded border border-red-200 text-red-700 hover:bg-red-50 text-[10px] cursor-pointer"
+                        >
+                          Delete
+                        </button>
+                      </div>
+                    </div>
+                    <p className="text-xs text-tx-secondary leading-relaxed">{faq.answer}</p>
+                  </div>
+                ))}
+                {data.client.faqs.length === 0 && (
+                  <p className="p-6 text-xs text-tx-tertiary text-center">No FAQ guardrails added yet.</p>
+                )}
+              </div>
             </div>
           </div>
         </div>
@@ -1382,9 +1744,49 @@ export function ClientPortalPage() {
                       <p className="font-medium text-tx">{m.full_name}</p>
                       <p className="text-[11px] text-tx-tertiary">{m.email}{m.phone ? ` · ${m.phone}` : ''}</p>
                     </div>
-                    <span className="px-2 py-0.5 rounded-md bg-[#f4f5f8] border border-[#dcdfe9] text-[10.5px] font-matter-semi-mono uppercase text-tx-secondary">
-                      {m.role.replace(/_/g, ' ')}
-                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <select
+                        aria-label={`Role for ${m.full_name}`}
+                        value={m.role}
+                        onChange={async (e) => {
+                          try {
+                            await operationsApi.updateMemberRole(data.client.client_id, m.id, e.target.value);
+                            const refreshed = await apiFetch<TeamMember[]>(
+                              `/api/v1/clients/${encodeURIComponent(data.client.client_id)}/members`
+                            );
+                            setMembers(refreshed);
+                            showToast(`Updated role for ${m.full_name}.`);
+                          } catch (err) {
+                            showToast(err instanceof Error ? err.message : 'Unable to update role.');
+                          }
+                        }}
+                        className="h-7 px-2 rounded-md border border-[#dcdfe9] bg-white text-[11px]"
+                      >
+                        <option value="client_owner">client_owner</option>
+                        <option value="client_manager">client_manager</option>
+                        <option value="rm_coordinator">rm_coordinator</option>
+                        <option value="viewer">viewer</option>
+                      </select>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          if (!window.confirm(`Remove ${m.full_name} from this workspace?`)) return;
+                          try {
+                            await operationsApi.removeMember(data.client.client_id, m.id);
+                            const refreshed = await apiFetch<TeamMember[]>(
+                              `/api/v1/clients/${encodeURIComponent(data.client.client_id)}/members`
+                            );
+                            setMembers(refreshed);
+                            showToast(`Removed ${m.full_name}.`);
+                          } catch (err) {
+                            showToast(err instanceof Error ? err.message : 'Unable to remove member.');
+                          }
+                        }}
+                        className="px-2 py-1 rounded border border-red-200 text-red-700 hover:bg-red-50 text-[11px] cursor-pointer"
+                      >
+                        Remove
+                      </button>
+                    </div>
                   </div>
                 ))}
               </div>
@@ -2029,6 +2431,10 @@ export function ClientPortalPage() {
         </div>
       )}
 
+      {activeNav === 'recovery' && <RecoveryAndBiPanel clientId={clientId} onNotify={showToast} />}
+      {activeNav === 'knowledge' && <KnowledgeEvalPanel clientId={clientId} onNotify={showToast} />}
+      {activeNav === 'security' && <OrgSecurityPanel clientId={clientId} onNotify={showToast} />}
+
       {/* Book Visit Modal */}
       {bookOpen && (
         <div
@@ -2110,6 +2516,189 @@ export function ClientPortalPage() {
               className="w-full h-9 rounded-lg bg-sr-indigo-600 hover:bg-sr-indigo-500 text-white text-xs font-medium cursor-pointer"
             >
               Confirm Booking &amp; Notify
+            </button>
+          </form>
+        </div>
+      )}
+
+      {/* Edit Booking Modal */}
+      {editingBooking && (
+        <div
+          className="fixed inset-0 z-50 bg-black/40 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setEditingBooking(null)}
+        >
+          <form
+            onSubmit={handleSaveBookingEdit}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-xl bg-white border border-[#dcdfe9] shadow-2xl p-5 space-y-3.5 text-xs"
+          >
+            <div className="flex items-center justify-between pb-2 border-b border-[#eef0f6]">
+              <h3 className="font-matter font-semibold text-base text-tx">Modify Booking</h3>
+              <button type="button" onClick={() => setEditingBooking(null)} className="cursor-pointer">✕</button>
+            </div>
+            <div>
+              <label className="block text-tx-secondary mb-1">{terms.itemNoun}</label>
+              <input type="text" required value={editBkProject} onChange={(e) => setEditBkProject(e.target.value)} className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9]" />
+            </div>
+            <div>
+              <label className="block text-tx-secondary mb-1">Scheduled Date &amp; Time</label>
+              <input type="datetime-local" value={editBkTime} onChange={(e) => setEditBkTime(e.target.value)} className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9]" />
+            </div>
+            <div>
+              <label className="block text-tx-secondary mb-1">Status</label>
+              <select value={editBkStatus} onChange={(e) => setEditBkStatus(e.target.value as BookingConfirmationStatus)} className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9] bg-white">
+                <option value="confirmed">confirmed</option>
+                <option value="rescheduled">rescheduled</option>
+                <option value="completed">completed</option>
+                <option value="cancelled">cancelled</option>
+              </select>
+            </div>
+            <button type="submit" className="w-full h-9 rounded-lg bg-sr-indigo-600 text-white font-medium cursor-pointer">
+              Save Booking Changes
+            </button>
+          </form>
+        </div>
+      )}
+
+      {/* Edit Lead Modal */}
+      {editingLead && (
+        <div
+          className="fixed inset-0 z-50 bg-black/40 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setEditingLead(null)}
+        >
+          <form
+            onSubmit={handleSaveLeadEdit}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-xl bg-white border border-[#dcdfe9] shadow-2xl p-5 space-y-3 text-xs"
+          >
+            <div className="flex items-center justify-between pb-2 border-b border-[#eef0f6]">
+              <h3 className="font-matter font-semibold text-base text-tx">Modify Lead</h3>
+              <button type="button" onClick={() => setEditingLead(null)} className="cursor-pointer">✕</button>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="block text-tx-secondary mb-1">Caller Name</label>
+                <input type="text" required value={editLdName} onChange={(e) => setEditLdName(e.target.value)} className="w-full h-8 px-2.5 rounded-lg border border-[#dcdfe9]" />
+              </div>
+              <div>
+                <label className="block text-tx-secondary mb-1">Phone</label>
+                <input type="text" required value={editLdPhone} onChange={(e) => setEditLdPhone(e.target.value)} className="w-full h-8 px-2.5 rounded-lg border border-[#dcdfe9]" />
+              </div>
+              <div>
+                <label className="block text-tx-secondary mb-1">Min Budget (INR)</label>
+                <input type="number" value={editLdBudgetMin} onChange={(e) => setEditLdBudgetMin(e.target.value)} className="w-full h-8 px-2.5 rounded-lg border border-[#dcdfe9]" />
+              </div>
+              <div>
+                <label className="block text-tx-secondary mb-1">Max Budget (INR)</label>
+                <input type="number" value={editLdBudgetMax} onChange={(e) => setEditLdBudgetMax(e.target.value)} className="w-full h-8 px-2.5 rounded-lg border border-[#dcdfe9]" />
+              </div>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="block text-tx-secondary mb-1">Preferred Areas</label>
+                <input type="text" value={editLdLocalities} onChange={(e) => setEditLdLocalities(e.target.value)} className="w-full h-8 px-2.5 rounded-lg border border-[#dcdfe9]" />
+              </div>
+              <div>
+                <label className="block text-tx-secondary mb-1">Timeline</label>
+                <input type="text" value={editLdTimeline} onChange={(e) => setEditLdTimeline(e.target.value)} className="w-full h-8 px-2.5 rounded-lg border border-[#dcdfe9]" />
+              </div>
+            </div>
+            <div>
+              <label className="block text-tx-secondary mb-1">Status</label>
+              <select value={editLdStatus} onChange={(e) => setEditLdStatus(e.target.value as QualificationStatus)} className="w-full h-8 px-2.5 rounded-lg border border-[#dcdfe9] bg-white">
+                <option value="qualified">qualified</option>
+                <option value="nurture">nurture</option>
+                <option value="unqualified">unqualified</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-tx-secondary mb-1">Qualification Notes</label>
+              <textarea rows={2} value={editLdNotes} onChange={(e) => setEditLdNotes(e.target.value)} className="w-full p-2 rounded-lg border border-[#dcdfe9]" />
+            </div>
+            <button type="submit" className="w-full h-9 rounded-lg bg-sr-indigo-600 text-white font-medium cursor-pointer">
+              Save Lead Changes
+            </button>
+          </form>
+        </div>
+      )}
+
+      {/* Add / Edit Inventory Modal */}
+      {invModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/40 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setInvModalOpen(false)}
+        >
+          <form
+            onSubmit={handleSaveInventoryItem}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-xl bg-white border border-[#dcdfe9] shadow-2xl p-5 space-y-3 text-xs"
+          >
+            <div className="flex items-center justify-between pb-2 border-b border-[#eef0f6]">
+              <h3 className="font-matter font-semibold text-base text-tx">
+                {invEditIndex !== null ? `Edit ${terms.itemNoun}` : `Add ${terms.itemNoun}`}
+              </h3>
+              <button type="button" onClick={() => setInvModalOpen(false)} className="cursor-pointer">✕</button>
+            </div>
+            <div>
+              <label className="block text-tx-secondary mb-1">Name</label>
+              <input type="text" required value={invName} onChange={(e) => setInvName(e.target.value)} className="w-full h-8 px-2.5 rounded-lg border border-[#dcdfe9]" />
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <div>
+                <label className="block text-tx-secondary mb-1">Category</label>
+                <input type="text" required value={invCategory} onChange={(e) => setInvCategory(e.target.value)} className="w-full h-8 px-2.5 rounded-lg border border-[#dcdfe9]" />
+              </div>
+              <div>
+                <label className="block text-tx-secondary mb-1">Locality</label>
+                <input type="text" required value={invLocality} onChange={(e) => setInvLocality(e.target.value)} className="w-full h-8 px-2.5 rounded-lg border border-[#dcdfe9]" />
+              </div>
+              <div>
+                <label className="block text-tx-secondary mb-1">Area / Duration</label>
+                <input type="text" required value={invArea} onChange={(e) => setInvArea(e.target.value)} className="w-full h-8 px-2.5 rounded-lg border border-[#dcdfe9]" />
+              </div>
+              <div>
+                <label className="block text-tx-secondary mb-1">Price Band</label>
+                <input type="text" required value={invPrice} onChange={(e) => setInvPrice(e.target.value)} className="w-full h-8 px-2.5 rounded-lg border border-[#dcdfe9]" />
+              </div>
+            </div>
+            <div>
+              <label className="block text-tx-secondary mb-1">Highlights (comma-separated)</label>
+              <input type="text" value={invHighlights} onChange={(e) => setInvHighlights(e.target.value)} className="w-full h-8 px-2.5 rounded-lg border border-[#dcdfe9]" />
+            </div>
+            <button type="submit" className="w-full h-9 rounded-lg bg-sr-indigo-600 text-white font-medium cursor-pointer">
+              {invEditIndex !== null ? 'Save Item Changes' : 'Add to Catalog'}
+            </button>
+          </form>
+        </div>
+      )}
+
+      {/* Add / Edit FAQ Modal */}
+      {faqModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-black/40 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setFaqModalOpen(false)}
+        >
+          <form
+            onSubmit={handleSaveFaqItem}
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-xl bg-white border border-[#dcdfe9] shadow-2xl p-5 space-y-3 text-xs"
+          >
+            <div className="flex items-center justify-between pb-2 border-b border-[#eef0f6]">
+              <h3 className="font-matter font-semibold text-base text-tx">
+                {faqEditIndex !== null ? 'Edit FAQ' : 'Add FAQ'}
+              </h3>
+              <button type="button" onClick={() => setFaqModalOpen(false)} className="cursor-pointer">✕</button>
+            </div>
+            <div>
+              <label className="block text-tx-secondary mb-1">Question</label>
+              <input type="text" required value={faqQ} onChange={(e) => setFaqQ(e.target.value)} className="w-full h-8 px-2.5 rounded-lg border border-[#dcdfe9]" />
+            </div>
+            <div>
+              <label className="block text-tx-secondary mb-1">Approved Answer</label>
+              <textarea rows={3} required value={faqA} onChange={(e) => setFaqA(e.target.value)} className="w-full p-2 rounded-lg border border-[#dcdfe9]" />
+            </div>
+            <button type="submit" className="w-full h-9 rounded-lg bg-sr-indigo-600 text-white font-medium cursor-pointer">
+              {faqEditIndex !== null ? 'Save FAQ' : 'Add FAQ'}
             </button>
           </form>
         </div>

@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { DashboardNavItem, DashboardShell } from '../components/DashboardShell';
+import { AdminUnitEconomicsPanel } from '../components/portal/AdminUnitEconomicsPanel';
 import {
   AdminOverviewResponse,
   AdminSupportResponse,
@@ -8,22 +9,21 @@ import {
   apiFetch,
   AuthMeResponse,
   ClientConfig,
+  createEmptyAdminOverview,
   EnrichedBooking,
-  FALLBACK_ADMIN_OVERVIEW,
-  FALLBACK_CLIENT_CONFIG,
-  FALLBACK_DASHBOARD,
   formatSlotTime,
 } from '../lib/api';
 
 export function AdminPortalPage() {
-  const [overview, setOverview] = useState<AdminOverviewResponse>(FALLBACK_ADMIN_OVERVIEW);
+  const [overview, setOverview] = useState<AdminOverviewResponse>(createEmptyAdminOverview);
   const [adminUsage, setAdminUsage] = useState<AdminUsageOverview | null>(null);
   const [adminSupport, setAdminSupport] = useState<AdminSupportResponse | null>(null);
-  const [activeNav, setActiveNav] = useState<'overview' | 'clients' | 'config' | 'schedules' | 'usage' | 'support'>('overview');
+  const [activeNav, setActiveNav] = useState<'overview' | 'clients' | 'config' | 'schedules' | 'usage' | 'economics' | 'support' | 'audit'>('overview');
   const [searchQuery, setSearchQuery] = useState('');
-  const [selectedClientId, setSelectedClientId] = useState('darion_demo_realty');
-  const [configJson, setConfigJson] = useState(JSON.stringify(FALLBACK_CLIENT_CONFIG, null, 2));
-  const [globalBookings, setGlobalBookings] = useState<EnrichedBooking[]>(FALLBACK_DASHBOARD.bookings);
+  const [selectedClientId, setSelectedClientId] = useState('');
+  const [configJson, setConfigJson] = useState('');
+  const [globalBookings, setGlobalBookings] = useState<EnrichedBooking[]>([]);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
   // New Client Modal
@@ -41,26 +41,32 @@ export function AdminPortalPage() {
   };
 
   const loadOverview = async () => {
+    setLoadError(null);
     try {
       const ov = await apiFetch<AdminOverviewResponse>('/api/v1/admin/overview');
       setOverview({ ...ov, isFallback: false });
       setSelectedClientId(ov.active_client_id);
       const bks = await apiFetch<EnrichedBooking[]>('/api/v1/bookings?enriched=true');
       setGlobalBookings(bks);
-      const cfg = await apiFetch<ClientConfig>(
-        `/api/v1/clients/${encodeURIComponent(ov.active_client_id)}/config`
-      );
-      setConfigJson(JSON.stringify(cfg, null, 2));
+      if (ov.active_client_id) {
+        const cfg = await apiFetch<ClientConfig>(
+          `/api/v1/clients/${encodeURIComponent(ov.active_client_id)}/config`
+        );
+        setConfigJson(JSON.stringify(cfg, null, 2));
+      } else {
+        setConfigJson('');
+      }
       const [usageRes, supRes] = await Promise.all([
         apiFetch<AdminUsageOverview>('/api/v1/admin/usage').catch(() => null),
         apiFetch<AdminSupportResponse>('/api/v1/admin/support/tickets').catch(() => null),
       ]);
       setAdminUsage(usageRes);
       setAdminSupport(supRes);
-    } catch {
-      setOverview(FALLBACK_ADMIN_OVERVIEW);
-      setGlobalBookings(FALLBACK_DASHBOARD.bookings);
-      setConfigJson(JSON.stringify(FALLBACK_CLIENT_CONFIG, null, 2));
+    } catch (err) {
+      setOverview(createEmptyAdminOverview());
+      setGlobalBookings([]);
+      setConfigJson('');
+      setLoadError(err instanceof Error ? err.message : 'Unable to load Control Plane from PostgreSQL.');
     }
   };
 
@@ -77,52 +83,36 @@ export function AdminPortalPage() {
 
   const loadConfigForClient = async (id: string) => {
     setSelectedClientId(id);
-    if (!overview.isFallback) {
-      try {
-        const cfg = await apiFetch<ClientConfig>(`/api/v1/clients/${encodeURIComponent(id)}/config`);
-        setConfigJson(JSON.stringify(cfg, null, 2));
-      } catch (err) {
-        notify(err instanceof Error ? err.message : 'Failed to load client config.');
-      }
+    try {
+      const cfg = await apiFetch<ClientConfig>(`/api/v1/clients/${encodeURIComponent(id)}/config`);
+      setConfigJson(JSON.stringify(cfg, null, 2));
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to load client config.');
     }
   };
 
   const handleSetActive = async (clientId: string) => {
-    if (!overview.isFallback) {
-      try {
-        await apiFetch('/api/v1/admin/active-client', {
-          method: 'POST',
-          body: JSON.stringify({ client_id: clientId }),
-        });
-        await loadOverview();
-        notify(`Switched active helpline tenant to ${clientId}.`);
-        return;
-      } catch (err) {
-        notify(err instanceof Error ? err.message : 'Switch failed.');
-        return;
-      }
+    try {
+      await apiFetch('/api/v1/admin/active-client', {
+        method: 'POST',
+        body: JSON.stringify({ client_id: clientId }),
+      });
+      await loadOverview();
+      notify(`Switched active helpline tenant to ${clientId}.`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Switch failed.');
     }
-    setOverview((prev) => ({
-      ...prev,
-      active_client_id: clientId,
-      clients: prev.clients.map((c) => ({ ...c, is_active: c.client_id === clientId })),
-    }));
-    notify(`Preview active client switched to ${clientId}.`);
   };
 
   const handleSaveConfig = async () => {
     try {
       const parsed = JSON.parse(configJson);
-      if (!overview.isFallback) {
-        await apiFetch(`/api/v1/clients/${encodeURIComponent(selectedClientId)}/config`, {
-          method: 'PUT',
-          body: JSON.stringify(parsed),
-        });
-        await loadOverview();
-        notify(`Saved configuration for ${selectedClientId}.`);
-      } else {
-        notify(`JSON validated cleanly for ${selectedClientId} (preview mode).`);
-      }
+      await apiFetch(`/api/v1/clients/${encodeURIComponent(selectedClientId)}/config`, {
+        method: 'PUT',
+        body: JSON.stringify(parsed),
+      });
+      await loadOverview();
+      notify(`Saved configuration for ${selectedClientId}.`);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Invalid JSON syntax.');
     }
@@ -140,43 +130,43 @@ export function AdminPortalPage() {
         failover_agent_phone: newRmPhone.trim(),
       },
     };
-    if (!overview.isFallback) {
-      try {
-        await apiFetch('/api/v1/clients', {
-          method: 'POST',
-          body: JSON.stringify(payload),
-        });
-        setNewOpen(false);
-        setNewId('');
-        setNewName('');
-        await loadOverview();
-        notify(`Created tenant ${payload.client_id}.`);
-        return;
-      } catch (err) {
-        notify(err instanceof Error ? err.message : 'Failed to create client.');
-        return;
-      }
+    try {
+      await apiFetch('/api/v1/clients', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      setNewOpen(false);
+      setNewId('');
+      setNewName('');
+      await loadOverview();
+      notify(`Created tenant ${payload.client_id}.`);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Failed to create client.');
     }
-    setOverview((prev) => ({
-      ...prev,
-      counts: { ...prev.counts, clients: prev.counts.clients + 1 },
-      clients: [
-        ...prev.clients,
-        {
-          client_id: payload.client_id,
-          name: payload.agency.name,
-          city: payload.agency.city,
-          vertical: payload.vertical,
-          projects_count: 0,
-          voice_pipeline: FALLBACK_CLIENT_CONFIG.voice_pipeline,
-          is_active: false,
-        },
-      ],
-    }));
-    setNewOpen(false);
-    setNewId('');
-    setNewName('');
-    notify(`Preview created tenant ${payload.client_id}.`);
+  };
+
+  const handleDeleteTenant = async (clientId: string) => {
+    if (!window.confirm(`Delete tenant workspace "${clientId}" permanently from PostgreSQL?`)) {
+      return;
+    }
+    try {
+      await apiFetch(`/api/v1/clients/${encodeURIComponent(clientId)}`, { method: 'DELETE' });
+      notify(`Deleted tenant ${clientId}.`);
+      await loadOverview();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Unable to delete tenant.');
+    }
+  };
+
+  const handleDeleteBooking = async (bookingId: string) => {
+    if (!window.confirm('Delete this booking record permanently?')) return;
+    try {
+      await apiFetch(`/api/v1/bookings/${encodeURIComponent(bookingId)}`, { method: 'DELETE' });
+      notify('Booking deleted.');
+      await loadOverview();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'Unable to delete booking.');
+    }
   };
 
   const q = searchQuery.trim().toLowerCase();
@@ -205,7 +195,9 @@ export function AdminPortalPage() {
     { id: 'config', label: 'Config Studio', iconKey: 'code' },
     { id: 'schedules', label: 'Global Schedules', iconKey: 'calendar', badge: globalBookings.length },
     { id: 'usage', label: 'Plans & Usage', iconKey: 'pricing', badge: adminUsage ? `₹${Math.round(adminUsage.totals.mrr_inr / 1000)}k` : undefined },
+    { id: 'economics', label: 'Unit Economics', iconKey: 'pricing' },
     { id: 'support', label: 'Support Queue', iconKey: 'shield', badge: adminSupport?.counts.open || undefined },
+    { id: 'audit', label: 'Audit & Sweep', iconKey: 'shield' },
   ];
 
   const sectionLabel = navItems.find((n) => n.id === activeNav)?.label ?? 'Operations';
@@ -213,6 +205,7 @@ export function AdminPortalPage() {
   return (
     <DashboardShell
       roleLabel="Superadmin"
+      clientId={overview.active_client_id || undefined}
       workspaceName="Control Plane"
       workspaceSub={`Active: ${overview.active_client_id} · ${overview.storage_backend}`}
       breadcrumbSection={`Control Plane / ${sectionLabel}`}
@@ -233,6 +226,15 @@ export function AdminPortalPage() {
         </button>
       }
     >
+      {loadError && (
+        <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-2.5 text-xs text-red-900 flex items-center justify-between">
+          <span>API / Database error: {loadError}</span>
+          <button type="button" onClick={loadOverview} className="underline cursor-pointer">
+            Retry
+          </button>
+        </div>
+      )}
+
       {toast && (
         <div className="rounded-xl border border-sr-indigo-200 bg-sr-indigo-50 px-4 py-2.5 text-xs text-sr-indigo-900 flex items-center justify-between">
           <span>{toast}</span>
@@ -457,7 +459,14 @@ export function AdminPortalPage() {
                         }}
                         className="px-2.5 py-1 rounded border border-[#dcdfe9] hover:bg-[#f4f5f8] text-[11px] text-tx-secondary cursor-pointer"
                       >
-                        Edit Config
+                        Modify
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteTenant(c.client_id)}
+                        className="px-2.5 py-1 rounded border border-red-200 hover:bg-red-50 text-[11px] text-red-700 cursor-pointer"
+                      >
+                        Delete
                       </button>
                     </td>
                   </tr>
@@ -540,7 +549,8 @@ export function AdminPortalPage() {
                   <th className="py-2.5 px-3">Project / Service</th>
                   <th className="py-2.5 px-3">Prospect</th>
                   <th className="py-2.5 px-3">Scheduled</th>
-                  <th className="py-2.5 px-4">Status</th>
+                  <th className="py-2.5 px-3">Status</th>
+                  <th className="py-2.5 px-4 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#eef0f6]">
@@ -552,10 +562,25 @@ export function AdminPortalPage() {
                       {b.prospect_name} ({b.prospect_phone})
                     </td>
                     <td className="py-3 px-3 text-tx-tertiary tabular-nums">{formatSlotTime(b.scheduled_start)}</td>
-                    <td className="py-3 px-4">
+                    <td className="py-3 px-3">
                       <span className="px-2 py-0.5 rounded bg-[#f1f3f7] text-[10px] font-matter-semi-mono uppercase text-tx">
                         {b.confirmation_status}
                       </span>
+                    </td>
+                    <td className="py-3 px-4 text-right whitespace-nowrap space-x-1.5">
+                      <Link
+                        to={`/visit/${b.id}`}
+                        className="px-2 py-1 rounded border border-[#dcdfe9] hover:bg-[#f4f5f8] text-[11px] text-tx-secondary"
+                      >
+                        Modify
+                      </Link>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteBooking(b.id)}
+                        className="px-2 py-1 rounded border border-red-200 hover:bg-red-50 text-[11px] text-red-700 cursor-pointer"
+                      >
+                        Delete
+                      </button>
                     </td>
                   </tr>
                 ))}
@@ -818,6 +843,10 @@ export function AdminPortalPage() {
             </div>
           )}
         </div>
+      )}
+
+      {(activeNav === 'economics' || activeNav === 'audit') && (
+        <AdminUnitEconomicsPanel mode={activeNav} onNotify={notify} />
       )}
 
       {/* Onboard New Client Modal */}

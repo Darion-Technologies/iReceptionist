@@ -46,6 +46,7 @@ from ireceptionist.api.billing_routes import (
 )
 from ireceptionist.api.deps import StorageDep
 from ireceptionist.api.deps import get_storage as get_storage  # noqa: PLC0414
+from ireceptionist.api.knowledge_routes import router as knowledge_router
 from ireceptionist.api.operations_routes import (
     execute_due_workflows,
     get_operations_storage,
@@ -68,6 +69,7 @@ from ireceptionist.config import (
     ClientConfigNotFoundError,
     DuplicateDIDError,
     UnknownDIDError,
+    delete_client_config,
     list_client_configs,
     load_client_config,
     resolve_client_by_did,
@@ -147,10 +149,12 @@ class ActiveClientRequest(BaseModel):
 
 
 class BookingStatusPatch(BaseModel):
-    confirmation_status: str = Field(
-        pattern="^(confirmed|completed|cancelled|rescheduled)$"
+    confirmation_status: str | None = Field(
+        default=None,
+        pattern="^(confirmed|completed|cancelled|rescheduled)$",
     )
     scheduled_start: str | None = None
+    project_name: str | None = Field(default=None, min_length=1, max_length=160)
 
 
 class CalendarSyncUpdate(BaseModel):
@@ -174,8 +178,15 @@ def _calendar_for_client(config: ClientConfig, settings: AppSettings) -> Calenda
 
 
 class LeadPatch(BaseModel):
-    qualification_status: QualificationStatus
+    qualification_status: QualificationStatus | None = None
     qualification_notes: str | None = None
+    caller_name: str | None = Field(default=None, max_length=120)
+    caller_phone: str | None = Field(default=None, max_length=32)
+    budget_min_inr: int | None = Field(default=None, ge=0)
+    budget_max_inr: int | None = Field(default=None, ge=0)
+    preferred_locations: list[str] | None = None
+    asset_category: str | None = Field(default=None, max_length=80)
+    acquisition_timeline: str | None = Field(default=None, max_length=80)
 
 
 class ManualBookingRequest(BaseModel):
@@ -271,22 +282,29 @@ _APP_LOGGER = logging.getLogger(__name__)
 
 
 def _validate_production_settings(settings: AppSettings) -> None:
-    if settings.app_env.lower() != "production":
+    env = settings.app_env.lower()
+    if env == "test":
         return
     missing: list[str] = []
-    if settings.auth_mode.lower() != "enforced":
-        missing.append("AUTH_MODE=enforced")
-    secret = settings.auth_session_secret.strip()
-    if not secret or len(secret) < 24:
-        missing.append("AUTH_SESSION_SECRET (>= 24 chars)")
     db_url = settings.database_url.strip().lower()
     if not db_url or not db_url.startswith(("postgresql://", "postgres://")):
         missing.append("DATABASE_URL (PostgreSQL)")
-    if is_razorpay_configured(settings) and not settings.razorpay_webhook_secret.strip():
-        missing.append("RAZORPAY_WEBHOOK_SECRET")
+    if env == "production":
+        if settings.auth_mode.lower() != "enforced":
+            missing.append("AUTH_MODE=enforced")
+        secret = settings.auth_session_secret.strip()
+        if not secret or len(secret) < 24:
+            missing.append("AUTH_SESSION_SECRET (>= 24 chars)")
+        if is_razorpay_configured(settings) and not settings.razorpay_webhook_secret.strip():
+            missing.append("RAZORPAY_WEBHOOK_SECRET")
     if missing:
+        prefix = (
+            "Production startup blocked"
+            if env == "production"
+            else "Startup blocked"
+        )
         raise RuntimeError(
-            "Production startup blocked; missing required configuration: "
+            f"{prefix}; missing required configuration: "
             + ", ".join(missing)
         )
 
@@ -303,7 +321,11 @@ def create_app() -> FastAPI:
         _validate_production_settings(settings)
         if settings.database_url:
             try:
-                sync_yaml_tenants_to_db(settings.client_configs_dir, settings.database_url)
+                sync_yaml_tenants_to_db(
+                    settings.client_configs_dir,
+                    settings.database_url,
+                    only_if_empty=True,
+                )
             except Exception:
                 _APP_LOGGER.warning("Skipping initial YAML-to-DB tenant sync", exc_info=True)
         interval = settings.billing_sweep_interval_seconds
@@ -436,6 +458,7 @@ def create_app() -> FastAPI:
     app.include_router(billing_router)
     app.include_router(support_router)
     app.include_router(operations_router)
+    app.include_router(knowledge_router)
 
     if FRONTEND_DIST_DIR.is_dir():
         for mount_name in ("assets", "cdn-assets", "fonts"):
@@ -462,21 +485,19 @@ def create_app() -> FastAPI:
     @app.get("/visit/{booking_id}", response_class=HTMLResponse)
     @app.get("/login", response_class=HTMLResponse)
     @app.get("/signup", response_class=HTMLResponse)
+    @app.get("/verify-mobile", response_class=HTMLResponse)
     @app.get("/forgot-password", response_class=HTMLResponse)
     @app.get("/reset-password", response_class=HTMLResponse)
     @app.get("/onboarding", response_class=HTMLResponse)
     @app.get("/account", response_class=HTMLResponse)
     @app.get("/invite/{token}", response_class=HTMLResponse)
+    @app.get("/client", response_class=HTMLResponse)
     def spa_public_routes() -> HTMLResponse:
         return HTMLResponse(_read_spa_html(fallback_file="admin.html"))
 
     @app.get("/admin", response_class=HTMLResponse)
     def admin_ui() -> HTMLResponse:
         return HTMLResponse(_read_spa_html("Superadmin Control Plane", fallback_file="admin.html"))
-
-    @app.get("/client")
-    def client_ui_redirect(settings: SettingsDep) -> RedirectResponse:
-        return RedirectResponse(url=f"/client/{settings.active_client_id}")
 
     @app.get("/client/{client_id}", response_class=HTMLResponse)
     def client_ui(client_id: str, settings: SettingsDep) -> HTMLResponse:
@@ -494,7 +515,6 @@ def create_app() -> FastAPI:
 
     @app.get("/readyz", response_model=None)
     def readyz(settings: SettingsDep) -> dict[str, Any] | Response:
-        db_status = "sqlite_or_memory"
         if settings.database_url:
             if not check_pg_health(settings.database_url):
                 return JSONResponse(
@@ -502,6 +522,13 @@ def create_app() -> FastAPI:
                     content={"status": "not_ready", "database": "unreachable"},
                 )
             db_status = "ok"
+        elif settings.app_env.lower() == "test":
+            db_status = "test_memory"
+        else:
+            return JSONResponse(
+                status_code=503,
+                content={"status": "not_ready", "database": "postgresql_required"},
+            )
         tenants_count = len(
             list_client_configs(settings.client_configs_dir, database_url=settings.database_url)
         )
@@ -662,6 +689,18 @@ def create_app() -> FastAPI:
         except DuplicateDIDError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return cfg.model_dump()
+
+    @app.delete("/api/v1/clients/{client_id}", dependencies=[Depends(require_superadmin)])
+    def delete_client(
+        client_id: str,
+        settings: SettingsDep,
+    ) -> dict[str, Any]:
+        deleted = delete_client_config(
+            client_id, settings.client_configs_dir, database_url=settings.database_url
+        )
+        if not deleted:
+            raise HTTPException(status_code=404, detail=f"Client {client_id!r} not found.")
+        return {"deleted": True, "client_id": client_id}
 
     @app.get("/api/v1/clients/{client_id}/dashboard", dependencies=[Depends(require_client_access)])
     def client_dashboard(
@@ -893,14 +932,49 @@ def create_app() -> FastAPI:
         if existing_lead is None:
             raise HTTPException(status_code=404, detail="Lead not found.")
         require_client_access(existing_lead.client_id, settings, ctx)
-        updated = storage.update_lead_status(
+        updated = storage.update_lead_details(
             lead_id,
-            payload.qualification_status,
-            payload.qualification_notes,
+            caller_name=payload.caller_name,
+            caller_phone=payload.caller_phone,
+            budget_min_inr=payload.budget_min_inr,
+            budget_max_inr=payload.budget_max_inr,
+            preferred_locations=payload.preferred_locations,
+            asset_category=payload.asset_category,
+            acquisition_timeline=payload.acquisition_timeline,
+            qualification_status=payload.qualification_status,
+            qualification_notes=payload.qualification_notes,
         )
         if updated is None:
             raise HTTPException(status_code=404, detail="Lead not found.")
         return asdict(updated)
+
+    @app.delete("/api/v1/leads/{lead_id}")
+    def delete_lead(
+        lead_id: str,
+        settings: SettingsDep,
+        storage: StorageDep,
+        ctx: SessionCtxDep,
+    ) -> dict[str, Any]:
+        existing_lead = next((x for x in storage.list_leads() if x.id == lead_id), None)
+        if existing_lead is None:
+            raise HTTPException(status_code=404, detail="Lead not found.")
+        _require_client_admin(existing_lead.client_id, settings, ctx)
+        storage.delete_lead(lead_id)
+        return {"deleted": True, "lead_id": lead_id}
+
+    @app.delete("/api/v1/calls/{call_session_id}")
+    def delete_call(
+        call_session_id: str,
+        settings: SettingsDep,
+        storage: StorageDep,
+        ctx: SessionCtxDep,
+    ) -> dict[str, Any]:
+        existing_call = storage.get_call_session(call_session_id)
+        if existing_call is None:
+            raise HTTPException(status_code=404, detail="Call session not found.")
+        _require_client_admin(existing_call.client_id, settings, ctx)
+        storage.delete_call_session(call_session_id)
+        return {"deleted": True, "call_session_id": call_session_id}
 
     @app.get("/api/v1/bookings")
     def list_bookings(
@@ -1504,21 +1578,51 @@ def create_app() -> FastAPI:
                     booking_id,
                     new_start,
                     new_end,
-                    confirmation_status=payload.confirmation_status,
+                    confirmation_status=payload.confirmation_status or existing.confirmation_status,
                 )
             except BookingConflictError as exc:
                 raise HTTPException(status_code=409, detail=str(exc)) from exc
             if updated is None:
                 raise HTTPException(status_code=404, detail="Booking not found.")
+            if payload.project_name:
+                updated = storage.update_booking_fields(booking_id, project_name=payload.project_name) or updated
             return asdict(updated)
 
         if payload.confirmation_status == "cancelled" and calendar is not None:
             calendar.cancel_event(event_id=existing.calendar_event_id, calendar_id=cal_id)
 
-        updated = storage.update_booking_status(booking_id, payload.confirmation_status)
+        updated = storage.update_booking_fields(
+            booking_id,
+            project_name=payload.project_name,
+            confirmation_status=payload.confirmation_status,
+        )
         if updated is None:
             raise HTTPException(status_code=404, detail="Booking not found.")
         return asdict(updated)
+
+    @app.delete("/api/v1/bookings/{booking_id}")
+    def delete_booking(
+        booking_id: str,
+        settings: SettingsDep,
+        storage: StorageDep,
+        ctx: SessionCtxDep,
+    ) -> dict[str, Any]:
+        existing = storage.get_booking(booking_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail="Booking not found.")
+        _require_client_admin(existing.client_id, settings, ctx)
+        try:
+            cfg = load_client_config(
+                existing.client_id, settings.client_configs_dir, database_url=settings.database_url
+            )
+            cal = _calendar_for_client(cfg, settings)
+            cal_id = cfg.integrations.google_calendar_id or settings.google_calendar_default_id
+            if existing.calendar_event_id:
+                cal.cancel_event(event_id=existing.calendar_event_id, calendar_id=cal_id)
+        except ClientConfigNotFoundError:
+            pass
+        storage.delete_booking(booking_id)
+        return {"deleted": True, "booking_id": booking_id}
 
     @app.get("/api/v1/calls/{call_session_id}/transcript")
     def get_call_transcript(

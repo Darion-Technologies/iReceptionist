@@ -70,6 +70,9 @@ def load_client_config(
             row = cur.fetchone()
             if row:
                 return ClientConfig.model_validate(row["config_json"])
+        raise ClientConfigNotFoundError(
+            f"No active tenant profile found in PostgreSQL for client_id={client_id!r}"
+        )
     return _load_file_config(client_id, configs_dir)
 
 
@@ -98,7 +101,7 @@ def list_client_configs(
     *,
     database_url: str = "",
 ) -> list[ClientConfig]:
-    """Return all valid client profiles from PostgreSQL and/or `configs_dir`."""
+    """Return all valid active client profiles from PostgreSQL (when configured) or `configs_dir`."""
     seen: dict[str, ClientConfig] = {}
     if database_url:
         with (
@@ -114,6 +117,7 @@ def list_client_configs(
                     seen[cfg.client_id] = cfg
                 except (ValueError, TypeError):
                     logger.warning("Skipping invalid tenant config_json for %s", row.get("client_id"))
+        return sorted(seen.values(), key=lambda c: c.client_id)
     for cfg in _list_file_configs(configs_dir):
         seen.setdefault(cfg.client_id, cfg)
     return sorted(seen.values(), key=lambda c: c.client_id)
@@ -178,10 +182,20 @@ def _upsert_tenant_db(
         ) from exc
 
 
-def sync_yaml_tenants_to_db(configs_dir: Path, database_url: str) -> int:
-    """Seed any file-defined tenant configs into PostgreSQL `tenants` if absent."""
+def sync_yaml_tenants_to_db(
+    configs_dir: Path,
+    database_url: str,
+    *,
+    only_if_empty: bool = False,
+) -> int:
+    """Seed file-defined tenant configs into PostgreSQL `tenants` if absent."""
     if not database_url:
         return 0
+    if only_if_empty:
+        with pg_connection(database_url, tenant_id="*") as conn, conn.cursor() as cur:
+            cur.execute("SELECT 1 FROM tenants LIMIT 1")
+            if cur.fetchone() is not None:
+                return 0
     synced = 0
     for cfg in _list_file_configs(configs_dir):
         try:
@@ -202,9 +216,10 @@ def save_client_config(
     *,
     database_url: str = "",
 ) -> Path:
-    """Persist a validated ClientConfig to PostgreSQL (if configured) and YAML under `configs_dir`."""
+    """Persist a validated ClientConfig to PostgreSQL (sole store when configured) or YAML."""
     if database_url:
         _upsert_tenant_db(config, database_url, overwrite=True)
+        return configs_dir / f"{config.client_id}.yaml"
     configs_dir.mkdir(parents=True, exist_ok=True)
     target = configs_dir / f"{config.client_id}.yaml"
     dumped = yaml.safe_dump(
@@ -214,6 +229,28 @@ def save_client_config(
     )
     target.write_text(dumped, encoding="utf-8")
     return target
+
+
+def delete_client_config(
+    client_id: str,
+    configs_dir: Path,
+    *,
+    database_url: str = "",
+) -> bool:
+    """Remove a tenant configuration from PostgreSQL (when configured) or YAML files."""
+    if database_url:
+        with pg_connection(database_url, tenant_id="*") as conn, conn.cursor() as cur:
+            cur.execute("DELETE FROM tenants WHERE client_id = %s", (client_id,))
+            deleted = (cur.rowcount or 0) > 0
+            conn.commit()
+            return deleted
+    removed = False
+    for ext in ("yaml", "yml", "json"):
+        p = configs_dir / f"{client_id}.{ext}"
+        if p.is_file():
+            p.unlink()
+            removed = True
+    return removed
 
 
 def normalize_did(phone: str) -> str:

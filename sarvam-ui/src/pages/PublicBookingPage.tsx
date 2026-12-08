@@ -6,13 +6,13 @@ import {
   apiFetch,
   ClientConfig,
   ClientSlotsResponse,
+  createEmptyClientConfig,
   EnrichedBooking,
-  FALLBACK_CLIENT_CONFIG,
 } from '../lib/api';
 
 export function PublicBookingPage() {
-  const { clientId = 'darion_demo_realty' } = useParams();
-  const [config, setConfig] = useState<ClientConfig>(FALLBACK_CLIENT_CONFIG);
+  const { clientId = '' } = useParams();
+  const [config, setConfig] = useState<ClientConfig>(() => createEmptyClientConfig(clientId));
   const [isFallback, setIsFallback] = useState(false);
 
   const [selectedProject, setSelectedProject] = useState('');
@@ -33,10 +33,11 @@ export function PublicBookingPage() {
         setConfig(cfg);
         setSelectedProject(cfg.inventory[0]?.name ?? '');
         setIsFallback(false);
-      } catch {
-        setConfig(FALLBACK_CLIENT_CONFIG);
-        setSelectedProject(FALLBACK_CLIENT_CONFIG.inventory[0]?.name ?? '');
+      } catch (err) {
+        setConfig(createEmptyClientConfig(clientId));
+        setSelectedProject('');
         setIsFallback(true);
+        setErrorMsg(err instanceof Error ? err.message : 'Unable to load tenant configuration.');
       }
     })();
   }, [clientId]);

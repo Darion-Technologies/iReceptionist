@@ -23,6 +23,26 @@ SubscriptionStatus = Literal["trialing", "active", "past_due", "paused", "cancel
 OveragePolicy = Literal["auto_overage", "failover_cap"]
 MetricType = Literal["voice_minute", "whatsapp_msg", "sms_msg", "did_addon"]
 
+CostCategory = Literal[
+    "telephony_did_rental",
+    "inbound_voice",
+    "outbound_voice",
+    "stt",
+    "llm",
+    "tts",
+    "voice_cloning",
+    "livekit",
+    "whatsapp",
+    "sms",
+    "hosting",
+    "database",
+    "payment_processing",
+    "support",
+    "onboarding",
+    "sales_cac",
+]
+CostSource = Literal["invoice_reconciled", "rate_card_estimate"]
+
 PLAN_CATALOG: dict[str, dict[str, Any]] = {
     "pilot": {
         "name": "14-Day Guided Pilot",
@@ -128,6 +148,20 @@ CREATE TABLE IF NOT EXISTS webhook_events (
     event_name TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS provider_cost_entries (
+    id TEXT PRIMARY KEY,
+    client_id TEXT NOT NULL DEFAULT '*',
+    cost_category TEXT NOT NULL,
+    provider_name TEXT NOT NULL DEFAULT '',
+    amount_inr REAL NOT NULL,
+    cost_source TEXT NOT NULL DEFAULT 'invoice_reconciled',
+    period_start TEXT NOT NULL,
+    period_end TEXT NOT NULL,
+    external_reference TEXT NOT NULL DEFAULT '',
+    idempotency_key TEXT NOT NULL UNIQUE,
+    notes TEXT NOT NULL DEFAULT '',
+    recorded_at TEXT NOT NULL
+);
 """
 
 
@@ -200,6 +234,22 @@ class InvoiceRecord:
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
 
+@dataclass
+class ProviderCostEntry:
+    id: str
+    client_id: str
+    cost_category: CostCategory
+    provider_name: str
+    amount_inr: float
+    cost_source: CostSource
+    period_start: str
+    period_end: str
+    external_reference: str = ""
+    idempotency_key: str = ""
+    notes: str = ""
+    recorded_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+
+
 class BillingStorage:
     """Persists tenant subscriptions, usage ledger events, and GST invoices."""
 
@@ -212,6 +262,8 @@ class BillingStorage:
         self._seen_keys: set[str] = set()
         self._alerts: list[dict[str, str]] = []
         self._seen_alert_keys: set[str] = set()
+        self._costs: list[ProviderCostEntry] = []
+        self._seen_cost_keys: set[str] = set()
         self._next_id = 1
 
     @property
@@ -1209,3 +1261,166 @@ class BillingStorage:
             return False
         self._seen_alert_keys.add(mem_key)
         return True
+
+    @staticmethod
+    def _row_to_cost(r: Any) -> ProviderCostEntry:
+        return ProviderCostEntry(
+            id=str(r["id"]),
+            client_id=r["client_id"],
+            cost_category=r["cost_category"],
+            provider_name=r["provider_name"] or "",
+            amount_inr=float(r["amount_inr"] or 0.0),
+            cost_source=r["cost_source"],
+            period_start=str(r["period_start"]),
+            period_end=str(r["period_end"]),
+            external_reference=r["external_reference"] or "",
+            idempotency_key=r["idempotency_key"],
+            notes=r["notes"] or "",
+            recorded_at=_parse_dt(r["recorded_at"]),
+        )
+
+    def record_provider_cost(
+        self,
+        *,
+        client_id: str = "*",
+        cost_category: CostCategory,
+        provider_name: str,
+        amount_inr: float,
+        cost_source: CostSource = "invoice_reconciled",
+        period_start: str,
+        period_end: str,
+        external_reference: str = "",
+        idempotency_key: str = "",
+        notes: str = "",
+    ) -> tuple[ProviderCostEntry, bool]:
+        """Record an invoiced or rate-card vendor cost item idempotently."""
+        cid = client_id.strip() or "*"
+        clean_amt = _money(max(0.0, float(amount_inr)))
+        eff_key = idempotency_key.strip() or f"cost:{cid}:{cost_category}:{provider_name}:{period_start}:{period_end}:{external_reference or uuid4().hex[:8]}"
+        cost_id = str(uuid4())
+        now = datetime.now(UTC)
+
+        if self.is_postgres_enabled:
+            with (
+                pg_connection(self._database_url, row_factory=dict_row, tenant_id=cid) as conn,
+                conn.cursor() as cur,
+            ):
+                cur.execute(
+                    """
+                    INSERT INTO provider_cost_entries (
+                        id, client_id, cost_category, provider_name, amount_inr, cost_source,
+                        period_start, period_end, external_reference, idempotency_key, notes, recorded_at
+                    ) VALUES (%s::uuid, %s, %s, %s, %s, %s, %s::date, %s::date, %s, %s, %s, %s)
+                    ON CONFLICT (idempotency_key) DO NOTHING
+                    RETURNING *
+                    """,
+                    (
+                        cost_id,
+                        cid,
+                        cost_category,
+                        provider_name.strip(),
+                        clean_amt,
+                        cost_source,
+                        period_start,
+                        period_end,
+                        external_reference.strip(),
+                        eff_key,
+                        notes.strip(),
+                        now,
+                    ),
+                )
+                r = cur.fetchone()
+                created = r is not None
+                if not r:
+                    cur.execute("SELECT * FROM provider_cost_entries WHERE idempotency_key = %s", (eff_key,))
+                    r = cur.fetchone()
+                conn.commit()
+                return self._row_to_cost(r), created
+
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                existing = conn.execute(
+                    "SELECT * FROM provider_cost_entries WHERE idempotency_key = ?", (eff_key,)
+                ).fetchone()
+                if existing:
+                    return self._row_to_cost(existing), False
+                conn.execute(
+                    """
+                    INSERT INTO provider_cost_entries (
+                        id, client_id, cost_category, provider_name, amount_inr, cost_source,
+                        period_start, period_end, external_reference, idempotency_key, notes, recorded_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        cost_id,
+                        cid,
+                        cost_category,
+                        provider_name.strip(),
+                        clean_amt,
+                        cost_source,
+                        period_start,
+                        period_end,
+                        external_reference.strip(),
+                        eff_key,
+                        notes.strip(),
+                        now.isoformat(),
+                    ),
+                )
+                conn.commit()
+                row = conn.execute("SELECT * FROM provider_cost_entries WHERE id = ?", (cost_id,)).fetchone()
+                return self._row_to_cost(row), True
+
+        for rec in self._costs:
+            if rec.idempotency_key == eff_key:
+                return rec, False
+        rec = ProviderCostEntry(
+            id=cost_id,
+            client_id=cid,
+            cost_category=cost_category,
+            provider_name=provider_name.strip(),
+            amount_inr=clean_amt,
+            cost_source=cost_source,
+            period_start=period_start,
+            period_end=period_end,
+            external_reference=external_reference.strip(),
+            idempotency_key=eff_key,
+            notes=notes.strip(),
+            recorded_at=now,
+        )
+        self._costs.append(rec)
+        return rec, True
+
+    def list_provider_costs(
+        self, *, client_id: str | None = None, limit: int = 200
+    ) -> list[ProviderCostEntry]:
+        if self.is_postgres_enabled:
+            with (
+                pg_connection(self._database_url, row_factory=dict_row, tenant_id=client_id or "*") as conn,
+                conn.cursor() as cur,
+            ):
+                if client_id:
+                    cur.execute(
+                        "SELECT * FROM provider_cost_entries WHERE client_id = %s ORDER BY recorded_at DESC LIMIT %s",
+                        (client_id, limit),
+                    )
+                else:
+                    cur.execute(
+                        "SELECT * FROM provider_cost_entries ORDER BY recorded_at DESC LIMIT %s",
+                        (limit,),
+                    )
+                return [self._row_to_cost(r) for r in cur.fetchall()]
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                if client_id:
+                    rows = conn.execute(
+                        "SELECT * FROM provider_cost_entries WHERE client_id = ? ORDER BY recorded_at DESC LIMIT ?",
+                        (client_id, limit),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT * FROM provider_cost_entries ORDER BY recorded_at DESC LIMIT ?",
+                        (limit,),
+                    ).fetchall()
+                return [self._row_to_cost(r) for r in rows]
+        items = [c for c in self._costs if not client_id or c.client_id == client_id]
+        return list(reversed(items[-limit:]))

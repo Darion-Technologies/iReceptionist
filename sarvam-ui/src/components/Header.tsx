@@ -3,10 +3,10 @@ import { NAV_MENUS, type NavMenuConfig } from '../data/sarvamData';
 import { BrandWordmark, FourPointStar, GlowButton, NavMenuIcon, SmartLink } from './SarvamPrimitives';
 
 interface HeaderProps {
-  onOpenModal: (mode: 'login' | 'contact') => void;
+  onOpenModal?: (mode: 'login' | 'contact') => void;
 }
 
-export function Header({ onOpenModal }: HeaderProps) {
+export function Header(_props: HeaderProps) {
   const [scrolled, setScrolled] = useState(false);
   const [activeMenu, setActiveMenu] = useState<NavMenuConfig['id'] | null>(null);
   const [mobileOpen, setMobileOpen] = useState(false);
@@ -130,26 +130,16 @@ export function Header({ onOpenModal }: HeaderProps) {
                 </nav>
 
                 <div className="flex flex-1 justify-end items-center gap-2">
-                  <GlowButton
-                    variant="primary"
-                    className="!px-5 !py-2 !text-[15px]"
-                    onClick={() => {
-                      setActiveMenu(null);
-                      onOpenModal('login');
-                    }}
-                  >
-                    Client Portal
-                  </GlowButton>
-                  <GlowButton
-                    variant="secondary"
-                    className="!px-5 !py-2 !text-[15px]"
-                    onClick={() => {
-                      setActiveMenu(null);
-                      onOpenModal('contact');
-                    }}
-                  >
-                    Book Visit
-                  </GlowButton>
+                  <SmartLink href="/login" onClick={() => setActiveMenu(null)}>
+                    <GlowButton variant="secondary" className="!px-5 !py-2 !text-[15px]">
+                      Sign in
+                    </GlowButton>
+                  </SmartLink>
+                  <SmartLink href="/signup" onClick={() => setActiveMenu(null)}>
+                    <GlowButton variant="primary" className="!px-5 !py-2 !text-[15px]">
+                      Create account
+                    </GlowButton>
+                  </SmartLink>
                 </div>
               </div>
             </div>
@@ -307,13 +297,11 @@ export function Header({ onOpenModal }: HeaderProps) {
                   <BrandWordmark />
                 </a>
                 <div className="flex items-center gap-3">
-                  <GlowButton
-                    variant="secondary"
-                    className="!px-4 !py-1.5 !text-sm !min-h-[36px]"
-                    onClick={() => onOpenModal('login')}
-                  >
-                    Portal
-                  </GlowButton>
+                  <SmartLink href="/login" onClick={() => setMobileOpen(false)}>
+                    <GlowButton variant="secondary" className="!px-4 !py-1.5 !text-sm !min-h-[36px]">
+                      Sign in
+                    </GlowButton>
+                  </SmartLink>
                   <button
                     type="button"
                     aria-label="Toggle menu"
@@ -353,16 +341,18 @@ export function Header({ onOpenModal }: HeaderProps) {
                     </div>
                   </div>
                 ))}
-                <GlowButton
-                  variant="primary"
-                  className="w-full"
-                  onClick={() => {
-                    setMobileOpen(false);
-                    onOpenModal('contact');
-                  }}
-                >
-                  Book Site Visit
-                </GlowButton>
+                <div className="flex flex-col gap-2">
+                  <SmartLink href="/login" onClick={() => setMobileOpen(false)}>
+                    <GlowButton variant="secondary" className="w-full">
+                      Sign in
+                    </GlowButton>
+                  </SmartLink>
+                  <SmartLink href="/signup" onClick={() => setMobileOpen(false)}>
+                    <GlowButton variant="primary" className="w-full">
+                      Create account
+                    </GlowButton>
+                  </SmartLink>
+                </div>
               </div>
             )}
           </div>

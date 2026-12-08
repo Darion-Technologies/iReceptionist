@@ -3,10 +3,10 @@ import { STACK_MARQUEE_ITEMS } from '../data/sarvamData';
 import { GlowButton, SmartLink } from './SarvamPrimitives';
 
 interface HeroSectionProps {
-  onOpenModal: (mode: 'login' | 'contact') => void;
+  onOpenModal?: (mode: 'login' | 'contact') => void;
 }
 
-export function HeroSection({ onOpenModal }: HeroSectionProps) {
+export function HeroSection(_props: HeroSectionProps) {
   return (
     <section className="relative flex flex-col gap-8 md:gap-0 pt-36 md:pt-40 md:h-fit min-h-screen 2xl:min-h-[75vh] lg:max-h-[1080px] overflow-x-clip">
       <div
@@ -68,12 +68,12 @@ export function HeroSection({ onOpenModal }: HeroSectionProps) {
         </p>
 
         <div className="flex flex-wrap justify-center items-center gap-4 md:gap-5 mt-5 md:mt-8">
-          <SmartLink href="/demo" ariaLabel="Talk to Kavya live voice demo">
-            <GlowButton variant="blur-filled">Talk to Kavya</GlowButton>
+          <SmartLink href="/signup" ariaLabel="Create your business account">
+            <GlowButton variant="blur-filled">Create account</GlowButton>
           </SmartLink>
-          <GlowButton variant="blur-outline" onClick={() => onOpenModal('contact')}>
-            Book Live Visit
-          </GlowButton>
+          <SmartLink href="/login" ariaLabel="Sign in to workspace">
+            <GlowButton variant="blur-outline">Sign in</GlowButton>
+          </SmartLink>
         </div>
       </div>
 

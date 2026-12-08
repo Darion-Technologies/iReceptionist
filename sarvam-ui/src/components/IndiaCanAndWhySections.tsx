@@ -337,8 +337,8 @@ export function FullStackSection() {
         </div>
 
         <div className="flex justify-center">
-          <SmartLink href="/client/darion_demo_realty">
-            <GlowButton variant="primary">Launch Client Portal</GlowButton>
+          <SmartLink href="/signup">
+            <GlowButton variant="primary">Create Workspace Account</GlowButton>
           </SmartLink>
         </div>
       </div>

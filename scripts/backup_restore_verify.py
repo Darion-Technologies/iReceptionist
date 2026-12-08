@@ -37,7 +37,7 @@ def _pg_env_and_args(dsn: str) -> tuple[dict[str, str], list[str]]:
     if parsed.password:
         env["PGPASSWORD"] = unquote(parsed.password)
     query = parse_qs(parsed.query)
-    if "sslmode" in query and query["sslmode"]:
+    if query.get("sslmode"):
         env["PGSSLMODE"] = query["sslmode"][0]
 
     args: list[str] = []

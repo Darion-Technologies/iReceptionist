@@ -17,6 +17,7 @@ from fastapi.testclient import TestClient
 from ireceptionist.api.app import create_app
 from ireceptionist.api.rate_limit import SlidingWindowRateLimiter
 from ireceptionist.config import (
+    ClientConfigNotFoundError,
     DuplicateDIDError,
     list_client_configs,
     load_client_config,
@@ -33,7 +34,11 @@ from ireceptionist.observability import (
     correlation_id_ctx,
     redact_sensitive_text,
 )
-from ireceptionist.settings import AppSettings, get_settings
+from ireceptionist.settings import (
+    AppSettings,
+    get_settings,
+    resolve_runtime_storage_args,
+)
 
 
 def _isolated_settings(tmp_path: Path, *, database_url: str = "") -> AppSettings:
@@ -313,4 +318,33 @@ def test_live_postgres_rls_pooling_tenant_registry_and_rate_limits(tmp_path: Pat
                 cur.execute("DELETE FROM users WHERE id = %s::uuid", (user_id,))
             cur.execute("DELETE FROM rate_limit_buckets WHERE bucket_key = %s", (rate_key,))
             conn.commit()
+        close_all_pg_pools()
+
+
+def test_postgresql_required_outside_test_env_and_db_source_of_truth(tmp_path: Path) -> None:
+    dev_no_db = AppSettings(_env_file=None, app_env="development", database_url="")
+    with pytest.raises(RuntimeError, match="PostgreSQL DATABASE_URL is required"):
+        resolve_runtime_storage_args(dev_no_db)
+
+    app = create_app()
+    app.dependency_overrides[get_settings] = lambda: dev_no_db
+    client = TestClient(app)
+    res = client.get("/readyz")
+    assert res.status_code == 503
+    assert res.json() == {"status": "not_ready", "database": "postgresql_required"}
+
+    dsn = _live_postgres_url()
+    if dsn:
+        # Even when YAML exists on disk, missing DB tenant must fail closed instead of falling back to disk
+        configs_dir = tmp_path / "clients"
+        configs_dir.mkdir(parents=True, exist_ok=True)
+        base = load_client_config("darion_demo_realty", Path("configs/clients"))
+        disk_only = base.model_copy(update={"client_id": f"yaml_only_{uuid4().hex[:6]}"})
+        save_client_config(disk_only, configs_dir)
+        with pytest.raises(ClientConfigNotFoundError):
+            load_client_config(disk_only.client_id, configs_dir, database_url=dsn)
+        assert all(
+            c.client_id != disk_only.client_id
+            for c in list_client_configs(configs_dir, database_url=dsn)
+        )
         close_all_pg_pools()

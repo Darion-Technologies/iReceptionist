@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { PortalShell } from '../components/PortalShell';
 import { apiFetch, AuthMeResponse, VerticalType } from '../lib/api';
 
@@ -45,7 +45,7 @@ export function LoginPage() {
   const handleGoogleLogin = async () => {
     setErrorMsg(null);
     try {
-      const target = nextPath && nextPath.startsWith('/') ? nextPath : '/client/darion_demo_realty';
+      const target = nextPath && nextPath.startsWith('/') ? nextPath : '/client';
       const res = await apiFetch<{ auth_url: string | null; detail?: string }>(
         `/api/v1/auth/google/start?mode=json&next_path=${encodeURIComponent(target)}`
       );
@@ -158,10 +158,19 @@ export function SignupPage() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    const digits = phone.replace(/\D+/g, '');
+    if (digits.length < 10 || digits.length > 15) {
+      setErrorMsg('Please enter a valid 10 to 15 digit mobile number (e.g. +919848011223).');
+      return;
+    }
     setSubmitting(true);
     setErrorMsg(null);
     try {
-      const res = await apiFetch<{ redirect_to: string }>('/api/v1/auth/signup', {
+      const res = await apiFetch<{
+        redirect_to: string;
+        dev_otp_preview?: string;
+        client_id?: string;
+      }>('/api/v1/auth/signup', {
         method: 'POST',
         body: JSON.stringify({
           full_name: fullName,
@@ -173,7 +182,7 @@ export function SignupPage() {
           city,
         }),
       });
-      navigate(res.redirect_to);
+      navigate(res.redirect_to, { state: { devOtpPreview: res.dev_otp_preview || '' } });
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Signup failed.');
     } finally {
@@ -183,9 +192,9 @@ export function SignupPage() {
 
   return (
     <PortalShell
-      badge="New Workspace · Guided Onboarding"
+      badge="New Workspace · Step 1 of 3"
       title="Create your business account"
-      subtitle="Launch your 24/7 AI phone receptionist in under 15 minutes."
+      subtitle="Verify your mobile number and configure your AI receptionist from scratch."
     >
       <div className="max-w-lg mx-auto rounded-2xl border border-[#e4e6ef] bg-white p-6 md:p-8 space-y-5 shadow-xs">
         {errorMsg && (
@@ -212,12 +221,13 @@ export function SignupPage() {
             </div>
             <div>
               <label htmlFor="signup-phone" className="block font-medium text-tx mb-1">
-                Mobile (WhatsApp Alerts)
+                Mobile Number <span className="text-red-600">*</span> (OTP Required)
               </label>
               <input
                 id="signup-phone"
                 type="tel"
                 required
+                minLength={10}
                 value={phone}
                 onChange={(e) => setPhone(e.target.value)}
                 placeholder="+919848011223"
@@ -350,15 +360,20 @@ export function InviteAcceptPage() {
   const handleAccept = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
+    const digits = phone.replace(/\D+/g, '');
+    if (digits.length < 10 || digits.length > 15) {
+      setErrorMsg('A valid 10 to 15 digit mobile number is required.');
+      return;
+    }
     try {
-      const res = await apiFetch<{ redirect_to: string }>(
+      const res = await apiFetch<{ redirect_to: string; dev_otp_preview?: string }>(
         `/api/v1/auth/invites/${encodeURIComponent(token)}/accept`,
         {
           method: 'POST',
           body: JSON.stringify({ full_name: fullName, phone, password }),
         }
       );
-      navigate(res.redirect_to);
+      navigate(res.redirect_to, { state: { devOtpPreview: res.dev_otp_preview || '' } });
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not accept invite.');
     }
@@ -389,11 +404,16 @@ export function InviteAcceptPage() {
               />
             </div>
             <div>
-              <label className="block font-medium text-tx mb-1">Mobile Number</label>
+              <label className="block font-medium text-tx mb-1">
+                Mobile Number <span className="text-red-600">*</span>
+              </label>
               <input
                 type="tel"
+                required
+                minLength={10}
                 value={phone}
                 onChange={(e) => setPhone(e.target.value)}
+                placeholder="+919848011223"
                 className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9]"
               />
             </div>
@@ -715,6 +735,165 @@ export function ResetPasswordPage() {
             className="w-full h-10 rounded-xl bg-sr-indigo-600 hover:bg-sr-indigo-500 disabled:opacity-60 text-white font-semibold cursor-pointer"
           >
             {submitting ? 'Updating password…' : 'Update Password & Sign In'}
+          </button>
+        </form>
+      </div>
+    </PortalShell>
+  );
+}
+
+export function VerifyMobilePage() {
+  const navigate = useNavigate();
+  const location = useLocation();
+  const [searchParams] = useSearchParams();
+  const nextPath = searchParams.get('next') || '';
+  const initialPreview =
+    ((location.state as { devOtpPreview?: string } | null)?.devOtpPreview ?? '').trim();
+
+  const [phone, setPhone] = useState('');
+  const [otp, setOtp] = useState('');
+  const [devPreview, setDevPreview] = useState(initialPreview);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [sending, setSending] = useState(false);
+  const [verifying, setVerifying] = useState(false);
+
+  useEffect(() => {
+    apiFetch<AuthMeResponse>('/api/v1/auth/me')
+      .then((me) => {
+        if (!me.authenticated || !me.user) {
+          navigate('/login?next=/verify-mobile');
+          return;
+        }
+        setPhone(me.user.phone || '+91');
+        if (me.user.phone_verified || me.user.global_role === 'superadmin') {
+          navigate(
+            me.user.global_role === 'superadmin'
+              ? '/admin'
+              : me.user.default_client_id
+              ? `/client/${me.user.default_client_id}`
+              : '/onboarding'
+          );
+        }
+      })
+      .catch(() => navigate('/login'));
+  }, [navigate]);
+
+  const handleSendOtp = async () => {
+    const digits = phone.replace(/\D+/g, '');
+    if (digits.length < 10 || digits.length > 15) {
+      setErrorMsg('Enter a valid 10 to 15 digit mobile number first.');
+      return;
+    }
+    setSending(true);
+    setErrorMsg(null);
+    setNotice(null);
+    try {
+      const res = await apiFetch<{ sent: boolean; phone: string; dev_otp_preview?: string }>(
+        '/api/v1/auth/mobile/send-otp',
+        { method: 'POST', body: JSON.stringify({ phone }) }
+      );
+      setPhone(res.phone);
+      if (res.dev_otp_preview) {
+        setDevPreview(res.dev_otp_preview);
+      }
+      setNotice(`Verification code dispatched to ${res.phone}.`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to send OTP.');
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handleVerifyOtp = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setVerifying(true);
+    setErrorMsg(null);
+    try {
+      const res = await apiFetch<{ verified: boolean; redirect_to: string }>(
+        '/api/v1/auth/mobile/verify-otp',
+        { method: 'POST', body: JSON.stringify({ otp }) }
+      );
+      navigate(nextPath && nextPath.startsWith('/') ? nextPath : res.redirect_to);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Invalid verification code.');
+    } finally {
+      setVerifying(false);
+    }
+  };
+
+  return (
+    <PortalShell
+      badge="Mandatory Mobile Verification"
+      title="Verify your mobile number"
+      subtitle="A verified mobile number is required to secure notifications, call failover, and workspace access."
+    >
+      <div className="max-w-md mx-auto rounded-2xl border border-[#e4e6ef] bg-white p-6 md:p-8 space-y-5 text-xs shadow-xs">
+        {errorMsg && (
+          <div className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-red-700">
+            {errorMsg}
+          </div>
+        )}
+        {notice && (
+          <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-emerald-800">
+            {notice}
+          </div>
+        )}
+        {devPreview && (
+          <div className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-amber-900">
+            Dry-run SMS mode active (local testing): OTP code is <strong className="font-mono">{devPreview}</strong>
+          </div>
+        )}
+
+        <div className="space-y-2">
+          <label htmlFor="verify-phone" className="block font-medium text-tx">
+            Registered Mobile Number
+          </label>
+          <div className="flex gap-2">
+            <input
+              id="verify-phone"
+              type="tel"
+              required
+              value={phone}
+              onChange={(e) => setPhone(e.target.value)}
+              placeholder="+919848011223"
+              className="flex-1 h-9 px-3 rounded-lg border border-[#dcdfe9]"
+            />
+            <button
+              type="button"
+              disabled={sending}
+              onClick={handleSendOtp}
+              className="h-9 px-3 rounded-lg border border-[#dcdfe9] bg-[#f7f8fc] hover:bg-[#eef0f6] font-medium text-tx cursor-pointer shrink-0"
+            >
+              {sending ? 'Sending…' : 'Send OTP'}
+            </button>
+          </div>
+        </div>
+
+        <form onSubmit={handleVerifyOtp} className="space-y-4">
+          <div>
+            <label htmlFor="verify-otp" className="block font-medium text-tx mb-1">
+              6-Digit Verification Code
+            </label>
+            <input
+              id="verify-otp"
+              type="text"
+              inputMode="numeric"
+              required
+              minLength={6}
+              maxLength={8}
+              value={otp}
+              onChange={(e) => setOtp(e.target.value)}
+              placeholder="Enter 6-digit OTP"
+              className="w-full h-10 px-3 rounded-lg border border-[#dcdfe9] font-mono tracking-widest text-sm"
+            />
+          </div>
+          <button
+            type="submit"
+            disabled={verifying}
+            className="w-full h-10 rounded-xl bg-sr-indigo-600 hover:bg-sr-indigo-500 disabled:opacity-60 text-white font-semibold cursor-pointer"
+          >
+            {verifying ? 'Verifying…' : 'Verify Mobile & Continue'}
           </button>
         </form>
       </div>

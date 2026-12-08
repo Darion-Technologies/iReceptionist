@@ -1653,3 +1653,253 @@ class CallStorage:
             "leads_anonymized": len(lead_ids),
             "transcripts_redacted": redacted_transcripts,
         }
+
+    def update_lead_details(
+        self,
+        lead_id: str,
+        *,
+        caller_name: str | None = None,
+        caller_phone: str | None = None,
+        budget_min_inr: int | None = None,
+        budget_max_inr: int | None = None,
+        preferred_locations: list[str] | None = None,
+        asset_category: str | None = None,
+        acquisition_timeline: str | None = None,
+        qualification_status: QualificationStatus | None = None,
+        qualification_notes: str | None = None,
+    ) -> LeadRecord | None:
+        now = datetime.now(UTC)
+        existing = next((x for x in self.list_leads() if x.id == lead_id), None)
+        if existing is None:
+            return None
+        new_name = caller_name.strip() if caller_name is not None else existing.caller_name
+        new_phone = caller_phone.strip() if caller_phone is not None else existing.caller_phone
+        new_bmin = budget_min_inr if budget_min_inr is not None else existing.budget_min_inr
+        new_bmax = budget_max_inr if budget_max_inr is not None else existing.budget_max_inr
+        new_locs = preferred_locations if preferred_locations is not None else existing.preferred_locations
+        new_cat = asset_category.strip() if asset_category is not None else existing.asset_category
+        new_tl = acquisition_timeline.strip() if acquisition_timeline is not None else existing.acquisition_timeline
+        new_status = qualification_status if qualification_status is not None else existing.qualification_status
+        new_notes = qualification_notes if qualification_notes is not None else existing.qualification_notes
+
+        if self.is_postgres_enabled:
+            with (
+                pg_connection(self._database_url, row_factory=dict_row, tenant_id=existing.client_id) as conn,
+                conn.cursor() as cur,
+            ):
+                cur.execute(
+                    """
+                    UPDATE qualified_leads
+                    SET caller_name = %s,
+                        caller_phone = %s,
+                        budget_min_inr = %s,
+                        budget_max_inr = %s,
+                        preferred_locations = %s::jsonb,
+                        asset_category = %s,
+                        acquisition_timeline = %s,
+                        qualification_status = %s,
+                        qualification_notes = %s,
+                        updated_at = %s
+                    WHERE id = %s::uuid
+                    RETURNING *
+                    """,
+                    (
+                        new_name,
+                        new_phone,
+                        new_bmin,
+                        new_bmax,
+                        json.dumps(new_locs),
+                        new_cat,
+                        new_tl,
+                        new_status,
+                        new_notes,
+                        now,
+                        lead_id,
+                    ),
+                )
+                r = cur.fetchone()
+                conn.commit()
+                if not r:
+                    return None
+                return LeadRecord(
+                    id=str(r["id"]),
+                    client_id=r["client_id"],
+                    caller_name=r["caller_name"],
+                    caller_phone=r["caller_phone"],
+                    budget_min_inr=r["budget_min_inr"],
+                    budget_max_inr=r["budget_max_inr"],
+                    preferred_locations=list(r["preferred_locations"] or []),
+                    asset_category=r["asset_category"],
+                    acquisition_timeline=r["acquisition_timeline"],
+                    qualification_status=r["qualification_status"],
+                    qualification_notes=r["qualification_notes"],
+                    call_session_id=str(r["call_session_id"]) if r["call_session_id"] else None,
+                    created_at=r["created_at"],
+                )
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                conn.execute(
+                    """
+                    UPDATE qualified_leads
+                    SET caller_name = ?, caller_phone = ?, budget_min_inr = ?, budget_max_inr = ?,
+                        preferred_locations = ?, asset_category = ?, acquisition_timeline = ?,
+                        qualification_status = ?, qualification_notes = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        new_name,
+                        new_phone,
+                        new_bmin,
+                        new_bmax,
+                        json.dumps(new_locs),
+                        new_cat,
+                        new_tl,
+                        new_status,
+                        new_notes,
+                        now.isoformat(),
+                        lead_id,
+                    ),
+                )
+                conn.commit()
+            return next((x for x in self.list_leads(client_id=existing.client_id) if x.id == lead_id), None)
+
+        rec = self._leads.get(lead_id)
+        if rec is None:
+            return None
+        rec.caller_name = new_name
+        rec.caller_phone = new_phone
+        rec.budget_min_inr = new_bmin
+        rec.budget_max_inr = new_bmax
+        rec.preferred_locations = list(new_locs)
+        rec.asset_category = new_cat
+        rec.acquisition_timeline = new_tl
+        rec.qualification_status = new_status
+        rec.qualification_notes = new_notes
+        return rec
+
+    def delete_lead(self, lead_id: str) -> bool:
+        existing = next((x for x in self.list_leads() if x.id == lead_id), None)
+        if existing is None:
+            return False
+        if self.is_postgres_enabled:
+            with pg_connection(self._database_url, tenant_id=existing.client_id) as conn, conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE site_visit_bookings SET lead_id = NULL WHERE lead_id = %s::uuid",
+                    (lead_id,),
+                )
+                cur.execute("DELETE FROM qualified_leads WHERE id = %s::uuid", (lead_id,))
+                deleted = (cur.rowcount or 0) > 0
+                conn.commit()
+                return deleted
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                conn.execute("UPDATE site_visit_bookings SET lead_id = NULL WHERE lead_id = ?", (lead_id,))
+                cur = conn.execute("DELETE FROM qualified_leads WHERE id = ?", (lead_id,))
+                conn.commit()
+                return cur.rowcount > 0
+        for b in self._bookings.values():
+            if b.lead_id == lead_id:
+                b.lead_id = None
+        return self._leads.pop(lead_id, None) is not None
+
+    def update_booking_fields(
+        self,
+        booking_id: str,
+        *,
+        project_name: str | None = None,
+        confirmation_status: str | None = None,
+    ) -> SiteVisitBookingRecord | None:
+        existing = self.get_booking(booking_id)
+        if existing is None:
+            return None
+        new_proj = project_name.strip() if project_name is not None else existing.project_name
+        new_status = confirmation_status if confirmation_status is not None else existing.confirmation_status
+        if self.is_postgres_enabled:
+            with (
+                pg_connection(self._database_url, row_factory=dict_row, tenant_id=existing.client_id) as conn,
+                conn.cursor() as cur,
+            ):
+                cur.execute(
+                    """
+                    UPDATE site_visit_bookings
+                    SET project_name = %s, confirmation_status = %s
+                    WHERE id = %s::uuid RETURNING *
+                    """,
+                    (new_proj, new_status, booking_id),
+                )
+                r = cur.fetchone()
+                conn.commit()
+                return self._row_to_booking(r) if r else None
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                conn.execute(
+                    "UPDATE site_visit_bookings SET project_name = ?, confirmation_status = ? WHERE id = ?",
+                    (new_proj, new_status, booking_id),
+                )
+                conn.commit()
+            return self.get_booking(booking_id)
+        existing.project_name = new_proj
+        existing.confirmation_status = new_status
+        return existing
+
+    def delete_booking(self, booking_id: str) -> bool:
+        existing = self.get_booking(booking_id)
+        if existing is None:
+            return False
+        if self.is_postgres_enabled:
+            with pg_connection(self._database_url, tenant_id=existing.client_id) as conn, conn.cursor() as cur:
+                cur.execute("DELETE FROM site_visit_bookings WHERE id = %s::uuid", (booking_id,))
+                deleted = (cur.rowcount or 0) > 0
+                conn.commit()
+                return deleted
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                cur = conn.execute("DELETE FROM site_visit_bookings WHERE id = ?", (booking_id,))
+                conn.commit()
+                return cur.rowcount > 0
+        return self._bookings.pop(booking_id, None) is not None
+
+    def delete_call_session(self, call_session_id: str) -> bool:
+        existing = self.get_call_session(call_session_id)
+        if existing is None:
+            return False
+        if self.is_postgres_enabled:
+            with pg_connection(self._database_url, tenant_id=existing.client_id) as conn, conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE site_visit_bookings SET call_session_id = NULL WHERE call_session_id = %s::uuid",
+                    (call_session_id,),
+                )
+                cur.execute(
+                    "UPDATE qualified_leads SET call_session_id = NULL WHERE call_session_id = %s::uuid",
+                    (call_session_id,),
+                )
+                cur.execute(
+                    "DELETE FROM call_transcripts WHERE call_session_id = %s::uuid",
+                    (call_session_id,),
+                )
+                cur.execute("DELETE FROM call_sessions WHERE id = %s::uuid", (call_session_id,))
+                deleted = (cur.rowcount or 0) > 0
+                conn.commit()
+                return deleted
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                conn.execute(
+                    "UPDATE site_visit_bookings SET call_session_id = NULL WHERE call_session_id = ?",
+                    (call_session_id,),
+                )
+                conn.execute(
+                    "UPDATE qualified_leads SET call_session_id = NULL WHERE call_session_id = ?",
+                    (call_session_id,),
+                )
+                conn.execute("DELETE FROM call_transcripts WHERE call_session_id = ?", (call_session_id,))
+                cur = conn.execute("DELETE FROM call_sessions WHERE id = ?", (call_session_id,))
+                conn.commit()
+                return cur.rowcount > 0
+        self._transcripts = [t for t in self._transcripts if t.call_session_id != call_session_id]
+        for b in self._bookings.values():
+            if b.call_session_id == call_session_id:
+                b.call_session_id = None
+        for ld in self._leads.values():
+            if ld.call_session_id == call_session_id:
+                ld.call_session_id = None
+        return self._sessions.pop(call_session_id, None) is not None

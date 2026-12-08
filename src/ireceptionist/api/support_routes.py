@@ -25,7 +25,11 @@ from ireceptionist.integrations.support_storage import (
     TicketPriority,
     TicketStatus,
 )
-from ireceptionist.settings import AppSettings, get_settings
+from ireceptionist.settings import (
+    AppSettings,
+    get_settings,
+    resolve_runtime_storage_args,
+)
 
 
 @lru_cache(maxsize=4)
@@ -34,8 +38,8 @@ def _cached_support_storage(database_url: str, sqlite_path: str) -> SupportStora
 
 
 def get_support_storage(settings: Annotated[AppSettings, Depends(get_settings)]) -> SupportStorage:
-    sqlite_path = "" if settings.app_env == "test" else str(settings.sqlite_db_path)
-    return _cached_support_storage(settings.database_url, sqlite_path)
+    db_url, sqlite_path = resolve_runtime_storage_args(settings)
+    return _cached_support_storage(db_url, sqlite_path)
 
 
 get_support_storage.cache_clear = _cached_support_storage.cache_clear  # type: ignore[attr-defined]

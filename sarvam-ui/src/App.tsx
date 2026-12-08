@@ -1,5 +1,6 @@
-import { useState } from 'react';
-import { BrowserRouter, Link, Navigate, Route, Routes } from 'react-router-dom';
+import { lazy, Suspense, useEffect } from 'react';
+import { BrowserRouter, Link, Route, Routes, useNavigate } from 'react-router-dom';
+import { apiFetch, AuthMeResponse } from './lib/api';
 import { Header } from './components/Header';
 import { HeroSection } from './components/HeroSection';
 import { PlaygroundSection } from './components/PlaygroundSection';
@@ -20,32 +21,55 @@ import {
   FinalCtaSection,
 } from './components/TestimonialAndResearchSection';
 import { Footer, CookieConsent } from './components/FooterAndConsent';
-import { AuthContactModal } from './components/AuthContactModal';
 import { GlowButton } from './components/SarvamPrimitives';
-import { ClientPortalPage } from './pages/ClientPortalPage';
-import { AdminPortalPage } from './pages/AdminPortalPage';
-import { PublicBookingPage } from './pages/PublicBookingPage';
-import { VisitManagePage } from './pages/VisitManagePage';
-import { VoiceDemoPage } from './pages/VoiceDemoPage';
-import {
-  AccountPage,
-  ForgotPasswordPage,
-  InviteAcceptPage,
-  LoginPage,
-  ResetPasswordPage,
-  SignupPage,
-} from './pages/AuthPages';
-import { OnboardingWizardPage } from './pages/OnboardingWizardPage';
+
+const ClientPortalPage = lazy(() =>
+  import('./pages/ClientPortalPage').then((m) => ({ default: m.ClientPortalPage }))
+);
+const AdminPortalPage = lazy(() =>
+  import('./pages/AdminPortalPage').then((m) => ({ default: m.AdminPortalPage }))
+);
+const PublicBookingPage = lazy(() =>
+  import('./pages/PublicBookingPage').then((m) => ({ default: m.PublicBookingPage }))
+);
+const VisitManagePage = lazy(() =>
+  import('./pages/VisitManagePage').then((m) => ({ default: m.VisitManagePage }))
+);
+const VoiceDemoPage = lazy(() =>
+  import('./pages/VoiceDemoPage').then((m) => ({ default: m.VoiceDemoPage }))
+);
+const OnboardingWizardPage = lazy(() =>
+  import('./pages/OnboardingWizardPage').then((m) => ({ default: m.OnboardingWizardPage }))
+);
+const AccountPage = lazy(() =>
+  import('./pages/AuthPages').then((m) => ({ default: m.AccountPage }))
+);
+const ForgotPasswordPage = lazy(() =>
+  import('./pages/AuthPages').then((m) => ({ default: m.ForgotPasswordPage }))
+);
+const InviteAcceptPage = lazy(() =>
+  import('./pages/AuthPages').then((m) => ({ default: m.InviteAcceptPage }))
+);
+const LoginPage = lazy(() =>
+  import('./pages/AuthPages').then((m) => ({ default: m.LoginPage }))
+);
+const ResetPasswordPage = lazy(() =>
+  import('./pages/AuthPages').then((m) => ({ default: m.ResetPasswordPage }))
+);
+const SignupPage = lazy(() =>
+  import('./pages/AuthPages').then((m) => ({ default: m.SignupPage }))
+);
+const VerifyMobilePage = lazy(() =>
+  import('./pages/AuthPages').then((m) => ({ default: m.VerifyMobilePage }))
+);
 
 function LandingPage() {
-  const [modalMode, setModalMode] = useState<'login' | 'contact' | null>(null);
-
   return (
     <div id="top" className="min-h-screen bg-white text-tx font-sans antialiased">
-      <Header onOpenModal={setModalMode} />
+      <Header />
 
       <main className="flex flex-col">
-        <HeroSection onOpenModal={setModalMode} />
+        <HeroSection />
 
         <div className="flex flex-col gap-20 md:gap-28 pt-12 md:pt-16">
           <PlaygroundSection />
@@ -54,7 +78,7 @@ function LandingPage() {
           <IndiaCanSection />
           <WhyIReceptionistSection />
           <FullStackSection />
-          <EnterpriseSection onOpenModal={setModalMode} />
+          <EnterpriseSection />
           <DeployAnywhereSection />
           <TestimonialSection />
           <ResearchSection />
@@ -64,7 +88,62 @@ function LandingPage() {
 
       <Footer />
       <CookieConsent />
-      <AuthContactModal mode={modalMode} onClose={() => setModalMode(null)} />
+    </div>
+  );
+}
+
+function ClientEntryRedirect() {
+  const navigate = useNavigate();
+  useEffect(() => {
+    apiFetch<AuthMeResponse>('/api/v1/auth/me')
+      .then((me) => {
+        if (!me.authenticated || !me.user) {
+          navigate('/login?next=/client', { replace: true });
+          return;
+        }
+        if (me.user.global_role !== 'superadmin' && !me.user.phone_verified) {
+          navigate('/verify-mobile?next=/client', { replace: true });
+          return;
+        }
+        if (me.user.default_client_id) {
+          navigate(`/client/${me.user.default_client_id}`, { replace: true });
+          return;
+        }
+        if (me.user.global_role === 'superadmin') {
+          navigate('/admin', { replace: true });
+          return;
+        }
+        navigate('/onboarding', { replace: true });
+      })
+      .catch(() => navigate('/login', { replace: true }));
+  }, [navigate]);
+
+  return (
+    <div className="min-h-screen bg-white flex items-center justify-center text-xs text-tx-secondary">
+      Opening your workspace…
+    </div>
+  );
+}
+
+function BookWorkspaceNotice() {
+  return (
+    <div className="min-h-screen bg-white flex flex-col items-center justify-center px-6 text-center gap-4">
+      <p className="font-matter-semi-mono text-xs uppercase tracking-widest text-sr-indigo-700">
+        Workspace Booking Link Required
+      </p>
+      <h1 className="font-season-mix text-3xl text-tx">Sign in to open your booking page</h1>
+      <p className="font-matter text-sm text-tx-secondary max-w-md">
+        Public booking links are scoped per workspace (for example <code className="font-mono">/book/&lt;workspace-id&gt;</code>).
+        Sign in or create a new account to launch yours.
+      </p>
+      <div className="flex gap-3 pt-2">
+        <Link to="/login">
+          <GlowButton variant="secondary">Sign in</GlowButton>
+        </Link>
+        <Link to="/signup">
+          <GlowButton variant="primary">Create account</GlowButton>
+        </Link>
+      </div>
     </div>
   );
 }
@@ -87,25 +166,34 @@ function NotFoundPage() {
 export default function App() {
   return (
     <BrowserRouter>
-      <Routes>
+      <Suspense
+        fallback={
+          <div className="min-h-screen bg-white flex items-center justify-center text-xs text-tx-secondary">
+            Loading workspace…
+          </div>
+        }
+      >
+        <Routes>
         <Route path="/" element={<LandingPage />} />
         <Route path="/demo" element={<VoiceDemoPage />} />
         <Route path="/demo/:clientId" element={<VoiceDemoPage />} />
-        <Route path="/book" element={<Navigate to="/book/darion_demo_realty" replace />} />
+        <Route path="/book" element={<BookWorkspaceNotice />} />
         <Route path="/book/:clientId" element={<PublicBookingPage />} />
         <Route path="/visit/:bookingId" element={<VisitManagePage />} />
         <Route path="/login" element={<LoginPage />} />
         <Route path="/signup" element={<SignupPage />} />
+        <Route path="/verify-mobile" element={<VerifyMobilePage />} />
         <Route path="/forgot-password" element={<ForgotPasswordPage />} />
         <Route path="/reset-password" element={<ResetPasswordPage />} />
         <Route path="/invite/:token" element={<InviteAcceptPage />} />
         <Route path="/onboarding" element={<OnboardingWizardPage />} />
         <Route path="/account" element={<AccountPage />} />
-        <Route path="/client" element={<Navigate to="/client/darion_demo_realty" replace />} />
+        <Route path="/client" element={<ClientEntryRedirect />} />
         <Route path="/client/:clientId" element={<ClientPortalPage />} />
         <Route path="/admin" element={<AdminPortalPage />} />
         <Route path="*" element={<NotFoundPage />} />
-      </Routes>
+        </Routes>
+      </Suspense>
     </BrowserRouter>
   );
 }

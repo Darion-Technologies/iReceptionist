@@ -1,8 +1,8 @@
 import React from 'react';
-import { GlowButton } from './SarvamPrimitives';
+import { GlowButton, SmartLink } from './SarvamPrimitives';
 
 interface EnterpriseProps {
-  onOpenModal: (mode: 'login' | 'contact') => void;
+  onOpenModal?: (mode: 'login' | 'contact') => void;
 }
 
 const ENTERPRISE_CARDS = [
@@ -69,7 +69,7 @@ function CheckBadgeIcon() {
   );
 }
 
-export function EnterpriseSection({ onOpenModal }: EnterpriseProps) {
+export function EnterpriseSection(_props: EnterpriseProps) {
   return (
     <section id="enterprise" className="relative flex flex-col items-center gap-8 md:gap-12 mx-auto w-[88%] md:w-10/12 2xl:max-w-width-mx">
       <div className="flex flex-col items-center text-center gap-4">
@@ -131,9 +131,9 @@ export function EnterpriseSection({ onOpenModal }: EnterpriseProps) {
         </div>
       </div>
 
-      <GlowButton variant="primary" onClick={() => onOpenModal('contact')}>
-        Book a Live Walkthrough
-      </GlowButton>
+      <SmartLink href="/signup">
+        <GlowButton variant="primary">Create Workspace Account</GlowButton>
+      </SmartLink>
     </section>
   );
 }

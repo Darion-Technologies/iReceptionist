@@ -128,32 +128,32 @@ export function DeveloperSection() {
             {/* Bottom 3 quick links */}
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <SmartLink
-                href="/demo"
+                href="/signup"
                 className="rounded-xl border border-st-secondary bg-white p-5 hover:border-st transition-colors flex flex-col gap-1.5"
               >
-                <span className="font-matter font-medium text-sm text-tx">Live Voice Demo</span>
+                <span className="font-matter font-medium text-sm text-tx">Create Workspace</span>
                 <p className="font-matter text-xs leading-relaxed text-tx-tertiary">
-                  Speak with Kavya right in your browser
+                  Verify mobile &amp; launch in minutes
                 </p>
               </SmartLink>
 
               <SmartLink
-                href="/book/darion_demo_realty"
+                href="/login"
                 className="rounded-xl border border-st-secondary bg-white p-5 hover:border-st transition-colors flex flex-col gap-1.5"
               >
-                <span className="font-matter font-medium text-sm text-tx">Self-Serve Booking</span>
+                <span className="font-matter font-medium text-sm text-tx">Workspace Sign In</span>
                 <p className="font-matter text-xs leading-relaxed text-tx-tertiary">
-                  Pick live calendar visit slots
+                  Access schedules, leads &amp; recordings
                 </p>
               </SmartLink>
 
               <SmartLink
-                href="/client/darion_demo_realty"
+                href="/client"
                 className="rounded-xl border border-st-secondary bg-white p-5 hover:border-st transition-colors flex flex-col gap-1.5"
               >
                 <span className="font-matter font-medium text-sm text-tx">Client Portal</span>
                 <p className="font-matter text-xs leading-relaxed text-tx-tertiary">
-                  Schedules, Google sync &amp; leads
+                  Calendar sync, knowledge &amp; team RBAC
                 </p>
               </SmartLink>
             </div>

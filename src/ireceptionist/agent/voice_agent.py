@@ -32,7 +32,8 @@ from ireceptionist.config import (
 )
 from ireceptionist.integrations import CalendarService, CallStorage, MessagingDispatcher
 from ireceptionist.integrations.billing_storage import BillingStorage
-from ireceptionist.settings import get_settings
+from ireceptionist.knowledge import KnowledgeStorage
+from ireceptionist.settings import get_settings, resolve_runtime_storage_args
 
 load_dotenv()
 logger = logging.getLogger(__name__)
@@ -212,13 +213,18 @@ async def entrypoint(ctx: agents.JobContext) -> None:
     settings = get_settings()
     job_meta = _parse_job_metadata(ctx)
 
+    db_url, sqlite_path = resolve_runtime_storage_args(settings)
     storage = CallStorage(
-        database_url=settings.database_url,
-        sqlite_path=str(settings.sqlite_db_path),
+        database_url=db_url,
+        sqlite_path=sqlite_path,
     )
     billing = BillingStorage(
-        database_url=settings.database_url,
-        sqlite_path=str(settings.sqlite_db_path),
+        database_url=db_url,
+        sqlite_path=sqlite_path,
+    )
+    knowledge = KnowledgeStorage(
+        database_url=db_url,
+        sqlite_path=sqlite_path,
     )
     messaging = MessagingDispatcher(
         provider=settings.messaging_provider,
@@ -309,6 +315,7 @@ async def entrypoint(ctx: agents.JobContext) -> None:
         billing=billing,
         app_env=settings.app_env,
         settings=settings,
+        knowledge=knowledge,
     )
 
     session = AgentSession(

@@ -46,6 +46,7 @@ def test_support_tickets_sla_call_linking_and_triage(tmp_path: Path) -> None:
     )
     assert signup.status_code == 201
     cid = signup.json()["client_id"]
+    assert owner.post("/api/v1/auth/mobile/verify-otp", json={"otp": signup.json()["dev_otp_preview"]}).status_code == 200
 
     # Growth default tier includes 7-day support SLA
     sup = owner.get(f"/api/v1/clients/{cid}/support")

@@ -237,6 +237,8 @@ def test_rbac_authoritative_call_duration_and_webhook_dedup(tmp_path: Path) -> N
         email="viewer@darion.example",
         password="ViewerPass#2026",
         full_name="Viewer User",
+        phone="+919800000010",
+        phone_verified=True,
     )
     auth_store.upsert_membership(user_id=viewer_user.id, client_id="darion_demo_realty", role="viewer")
 
@@ -244,6 +246,8 @@ def test_rbac_authoritative_call_duration_and_webhook_dedup(tmp_path: Path) -> N
         email="owner@darion.example",
         password="OwnerPass#2026",
         full_name="Owner User",
+        phone="+919800000011",
+        phone_verified=True,
     )
     auth_store.upsert_membership(user_id=owner_user.id, client_id="darion_demo_realty", role="client_owner")
 

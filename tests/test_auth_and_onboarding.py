@@ -71,6 +71,7 @@ def test_signup_onboarding_and_rbac_isolation(tmp_path: Path) -> None:
         json={
             "full_name": "Dup",
             "email": "ananya@careplusclinic.in",
+            "phone": "+919848099887",
             "password": "ClinicPassword#2026",
             "agency_name": "Other Clinic",
             "vertical": "clinic",
@@ -78,6 +79,11 @@ def test_signup_onboarding_and_rbac_isolation(tmp_path: Path) -> None:
         },
     )
     assert dup.status_code == 409
+
+    # Mandatory mobile OTP gate blocks workspace access until verified
+    assert owner_client.get(f"/api/v1/clients/{created_id}/dashboard").status_code == 403
+    otp_code = signup.json()["dev_otp_preview"]
+    assert owner_client.post("/api/v1/auth/mobile/verify-otp", json={"otp": otp_code}).status_code == 200
 
     # Owner can access own workspace & run onboarding completion
     assert owner_client.get(f"/api/v1/clients/{created_id}/dashboard").status_code == 200
@@ -146,6 +152,7 @@ def test_team_invite_google_sso_and_session_revocation(
     )
     assert res.status_code == 201
     cid = res.json()["client_id"]
+    assert owner.post("/api/v1/auth/mobile/verify-otp", json={"otp": res.json()["dev_otp_preview"]}).status_code == 200
 
     # Owner creates team invite for RM Coordinator
     inv = owner.post(
@@ -166,6 +173,8 @@ def test_team_invite_google_sso_and_session_revocation(
         },
     )
     assert acc.status_code == 201
+    if acc.json().get("dev_otp_preview"):
+        assert teammate.post("/api/v1/auth/mobile/verify-otp", json={"otp": acc.json()["dev_otp_preview"]}).status_code == 200
     assert teammate.get(f"/api/v1/clients/{cid}/dashboard").status_code == 200
     assert (
         teammate.post(

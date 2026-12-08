@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict
-from functools import lru_cache
-from typing import Annotated, Any, Literal
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
@@ -17,7 +16,13 @@ from ireceptionist.api.auth_routes import (
     require_client_access,
     require_superadmin,
 )
-from ireceptionist.api.deps import StorageDep
+from ireceptionist.api.deps import (
+    OperationsStorageDep,
+    StorageDep,
+)
+from ireceptionist.api.deps import (
+    get_operations_storage as get_operations_storage,  # noqa: PLC0414
+)
 from ireceptionist.api.rate_limit import get_client_ip
 from ireceptionist.api.support_routes import SupportStorageDep
 from ireceptionist.config import (
@@ -26,7 +31,6 @@ from ireceptionist.config import (
     load_client_config,
 )
 from ireceptionist.operations import (
-    OperationsStorage,
     OpportunityRecord,
     OutcomeEvidenceRecord,
     PolicyViolationError,
@@ -46,25 +50,9 @@ from ireceptionist.operations.policies import (
     EvidenceSource,
     OutcomeStage,
 )
-from ireceptionist.settings import AppSettings, get_settings
+from ireceptionist.settings import resolve_runtime_storage_args
 
 router = APIRouter()
-
-
-@lru_cache(maxsize=4)
-def _cached_operations_storage(database_url: str, sqlite_path: str) -> OperationsStorage:
-    return OperationsStorage(database_url=database_url, sqlite_path=sqlite_path)
-
-
-def get_operations_storage(
-    settings: Annotated[AppSettings, Depends(get_settings)],
-) -> OperationsStorage:
-    sqlite_path = "" if settings.app_env == "test" else str(settings.sqlite_db_path)
-    return _cached_operations_storage(settings.database_url, sqlite_path)
-
-
-get_operations_storage.cache_clear = _cached_operations_storage.cache_clear  # type: ignore[attr-defined]
-OperationsStorageDep = Annotated[OperationsStorage, Depends(get_operations_storage)]
 
 
 def _ser_opp(opp: OpportunityRecord) -> dict[str, Any]:
@@ -375,6 +363,132 @@ def get_client_conversion_funnel(
 ) -> dict[str, Any]:
     require_client_access(client_id, settings, ctx)
     return ops.compute_conversion_funnel(client_id)
+
+
+@router.get("/api/v1/clients/{client_id}/bi")
+def get_client_business_intelligence(
+    client_id: str,
+    settings: SettingsDep,
+    storage: StorageDep,
+    support: SupportStorageDep,
+    ops: OperationsStorageDep,
+    ctx: SessionCtxDep,
+) -> dict[str, Any]:
+    """Phase 21: Evidence-backed business outcome metrics and actionable management briefing."""
+    require_client_access(client_id, settings, ctx)
+    try:
+        load_client_config(client_id, settings.client_configs_dir, database_url=settings.database_url)
+    except ClientConfigNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    calls = storage.list_call_sessions(client_id=client_id)
+    leads = storage.list_leads(client_id=client_id)
+    bookings = storage.list_bookings(client_id=client_id)
+    tickets = support.list_tickets(client_id=client_id, limit=200)
+    opps = ops.list_opportunities(client_id, limit=200)
+    funnel = ops.compute_conversion_funnel(client_id)
+
+    db_url, sqlite_path = resolve_runtime_storage_args(settings)
+    from ireceptionist.integrations.billing_storage import BillingStorage
+
+    billing_store = BillingStorage(database_url=db_url, sqlite_path=sqlite_path)
+    usage = billing_store.get_client_usage_summary(client_id)["usage"]
+
+    missed_calls = [c for c in calls if c.status.lower() in {"missed", "failed", "busy", "no_answer"}]
+    answered_calls = len(calls) - len(missed_calls)
+    qualified_leads = [ld for ld in leads if ld.qualification_status == "qualified"]
+    nurture_leads = [ld for ld in leads if ld.qualification_status == "nurture"]
+    active_bookings = [b for b in bookings if b.confirmation_status != "cancelled"]
+    attended = [b for b in bookings if b.confirmation_status == "completed"]
+    cancelled = [b for b in bookings if b.confirmation_status == "cancelled"]
+    recon_pending = [b for b in bookings if b.confirmation_status == "reconciliation_required"]
+    unresolved_tickets = [t for t in tickets if t.status != "resolved"]
+    pending_followups = [
+        o
+        for o in opps
+        if o.state
+        in {
+            "detected",
+            "validated",
+            "prioritized",
+            "action_planned",
+            "awaiting_approval",
+            "awaiting_customer",
+        }
+    ]
+
+    briefing: list[dict[str, Any]] = []
+    if nurture_leads:
+        briefing.append(
+            {
+                "severity": "info",
+                "title": f"{len(nurture_leads)} enquiries in nurture need follow-up",
+                "recommendation": "Run or approve nurture follow-up workflows to convert partial leads into booked slots.",
+                "evidence_ids": [ld.id for ld in nurture_leads[:5]],
+            }
+        )
+    if missed_calls:
+        briefing.append(
+            {
+                "severity": "warning",
+                "title": f"{len(missed_calls)} missed/failed calls detected",
+                "recommendation": "Dispatch automated callbacks within recovery SLA and assign overflow RMs.",
+                "evidence_ids": [c.id for c in missed_calls[:5]],
+            }
+        )
+    if cancelled:
+        briefing.append(
+            {
+                "severity": "info",
+                "title": f"{len(cancelled)} cancelled appointments eligible for reschedule recovery",
+                "recommendation": "Offer alternative time slots via WhatsApp/SMS self-serve reschedule links.",
+                "evidence_ids": [b.id for b in cancelled[:5]],
+            }
+        )
+    if recon_pending:
+        briefing.append(
+            {
+                "severity": "high",
+                "title": f"{len(recon_pending)} bookings awaiting calendar synchronization",
+                "recommendation": "Verify Google Calendar credentials or manually reconcile conflicting events.",
+                "evidence_ids": [b.id for b in recon_pending[:5]],
+            }
+        )
+    if unresolved_tickets:
+        briefing.append(
+            {
+                "severity": "warning",
+                "title": f"{len(unresolved_tickets)} unresolved support escalations",
+                "recommendation": "Review Support & SLA queue to keep response SLAs green.",
+                "evidence_ids": [t.id for t in unresolved_tickets[:5]],
+            }
+        )
+
+    return {
+        "client_id": client_id,
+        "metrics": {
+            "total_calls": len(calls),
+            "missed_calls": len(missed_calls),
+            "call_response_rate_pct": round((answered_calls / len(calls)) * 100, 1) if calls else None,
+            "total_leads": len(leads),
+            "qualified_leads": len(qualified_leads),
+            "nurture_leads": len(nurture_leads),
+            "appointments_booked": len(active_bookings),
+            "appointments_attended": len(attended),
+            "appointments_cancelled": len(cancelled),
+            "reconciliation_pending": len(recon_pending),
+            "recovered_opportunities": funnel["opportunities_recovered"],
+            "pending_follow_ups": len(pending_followups),
+            "unresolved_requests": len(unresolved_tickets),
+            "communication_expenditure_inr": round(
+                float(usage["estimated_cogs_inr"]) + float(usage["overage_inr"]), 2
+            ),
+            "estimated_pipeline_value_inr": funnel["potential_value_inr"],
+            "verified_financial_impact_inr": funnel["verified_recovered_value_inr"],
+        },
+        "funnel": funnel,
+        "briefing": briefing,
+    }
 
 
 @router.post("/api/v1/admin/operations/sweep", dependencies=[Depends(require_superadmin)])

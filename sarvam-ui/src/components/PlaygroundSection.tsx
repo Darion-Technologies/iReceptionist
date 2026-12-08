@@ -237,10 +237,10 @@ function ReceptionistFlowPanel() {
                 <p className="font-matter text-xs text-tx-secondary">{task.outputStatus}</p>
               </div>
               <a
-                href="/client/darion_demo_realty"
+                href="/signup"
                 className="px-3.5 py-1.5 rounded-full bg-sr-slate text-white font-matter text-xs font-medium hover:opacity-90 transition-opacity"
               >
-                Open Portal
+                Create Workspace
               </a>
             </div>
           </div>
@@ -523,140 +523,51 @@ function VoicePersonasPanel() {
   );
 }
 
-/* ==================== TAB 4: LIVE SLOT BOOKING ==================== */
+/* ==================== TAB 4: CALENDAR SCHEDULING OVERVIEW ==================== */
 function SlotBookingPanel() {
-  const [projectIdx, setProjectIdx] = useState(0);
-  const [selectedSlot, setSelectedSlot] = useState('11:00');
-  const [callerName, setCallerName] = useState('Karthik Reddy');
-  const [callerPhone, setCallerPhone] = useState('+919849012345');
-  const [statusMsg, setStatusMsg] = useState<string | null>(null);
-  const [submitting, setSubmitting] = useState(false);
-
   const slots = ['10:00', '11:00', '12:00', '14:30', '16:00', '17:15'];
-  const project = DEMO_INVENTORY[projectIdx];
-
-  const handleBook = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setSubmitting(true);
-    setStatusMsg(null);
-    const tomorrow = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
-    const scheduledStart = `${tomorrow}T${selectedSlot}:00`;
-
-    try {
-      const res = await fetch('/api/v1/bookings', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          client_id: 'darion_demo_realty',
-          project_name: project.name,
-          prospect_name: callerName,
-          prospect_phone: callerPhone,
-          scheduled_start: scheduledStart,
-          notes: 'Booked from Playground',
-        }),
-      });
-      if (res.ok) {
-        setStatusMsg(`Confirmed visit for ${project.name} at ${selectedSlot} IST on your calendar.`);
-      } else {
-        setStatusMsg(`Preview confirmed for ${project.name} at ${selectedSlot} IST.`);
-      }
-    } catch {
-      setStatusMsg(`Preview confirmed for ${project.name} at ${selectedSlot} IST.`);
-    } finally {
-      setSubmitting(false);
-    }
-  };
 
   return (
-    <div className="p-6 md:p-10 grid grid-cols-1 lg:grid-cols-12 gap-8 items-start min-h-[540px] md:min-h-[600px]">
+    <div className="p-6 md:p-10 grid grid-cols-1 lg:grid-cols-12 gap-8 items-center min-h-[540px] md:min-h-[600px]">
       <div className="lg:col-span-6 space-y-4">
         <p className="font-matter-semi-mono text-[11px] uppercase tracking-wider text-tx-tertiary">
-          SIGNATURE ESTATES · FEATURED INVENTORY
+          TWO-WAY CALENDAR ARCHITECTURE
         </p>
-        <h3 className="font-season-mix text-2xl text-tx">Select a Project &amp; 45-Min Slot</h3>
-        <div className="flex flex-col gap-3">
-          {DEMO_INVENTORY.map((item, idx) => {
-            const active = idx === projectIdx;
-            return (
-              <button
-                key={item.project_id}
-                type="button"
-                onClick={() => setProjectIdx(idx)}
-                className={`text-left p-4 rounded-2xl border transition-all cursor-pointer ${
-                  active ? 'border-sr-indigo-500 bg-sr-indigo-50/40' : 'border-st-secondary bg-white hover:bg-sf-secondary'
-                }`}
-              >
-                <div className="flex items-center justify-between gap-2 mb-1">
-                  <span className="font-matter font-semibold text-sm text-tx">{item.name}</span>
-                  <span className="font-matter-semi-mono text-[11px] px-2 py-0.5 rounded-full bg-white border border-st-secondary text-tx-secondary">
-                    {item.locality}
-                  </span>
-                </div>
-                <p className="font-matter text-xs text-tx-secondary">
-                  {item.asset_category} · {item.area_range_sqft} · {item.price_band_inr}
-                </p>
-              </button>
-            );
-          })}
+        <h3 className="font-season-mix text-2xl text-tx">Live Slot Resolution Inside Your Workspace</h3>
+        <p className="font-matter text-sm text-tx-secondary leading-relaxed">
+          Once you create and verify your workspace, prospects can book directly against your live Google Calendar
+          free/busy windows with zero double-booking.
+        </p>
+        <div className="flex flex-wrap gap-3 pt-2">
+          <a href="/signup">
+            <GlowButton variant="primary">Create Business Account</GlowButton>
+          </a>
+          <a href="/login">
+            <GlowButton variant="secondary">Sign in</GlowButton>
+          </a>
         </div>
       </div>
 
-      <form onSubmit={handleBook} className="lg:col-span-6 rounded-2xl border border-st-secondary bg-[#fbfcfe] p-6 space-y-4">
+      <div className="lg:col-span-6 rounded-2xl border border-st-secondary bg-[#fbfcfe] p-6 space-y-4">
         <div className="flex items-center justify-between">
-          <span className="font-matter font-medium text-sm text-tx">Available Slots (10:00 – 18:00 IST)</span>
-          <span className="font-matter-semi-mono text-[11px] text-sr-indigo-800">POST /api/v1/bookings</span>
+          <span className="font-matter font-medium text-sm text-tx">Example Workspace Slot Windows (IST)</span>
+          <span className="font-matter-semi-mono text-[11px] text-sr-indigo-800">PostgreSQL btree_gist</span>
         </div>
-
         <div className="grid grid-cols-3 gap-2">
           {slots.map((slot) => (
-            <button
+            <div
               key={slot}
-              type="button"
-              onClick={() => setSelectedSlot(slot)}
-              className={`py-2 rounded-xl border text-xs font-matter font-medium cursor-pointer transition-colors ${
-                selectedSlot === slot
-                  ? 'bg-sr-indigo-600 text-white border-sr-indigo-600'
-                  : 'bg-white text-tx border-st-secondary hover:bg-sf-secondary'
-              }`}
+              className="py-2 rounded-xl border border-st-secondary bg-white text-center text-xs font-matter font-medium text-tx"
             >
               {slot} IST
-            </button>
+            </div>
           ))}
         </div>
-
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <div>
-            <label className="block font-matter text-xs text-tx-secondary mb-1">Prospect Name</label>
-            <input
-              type="text"
-              required
-              value={callerName}
-              onChange={(e) => setCallerName(e.target.value)}
-              className="w-full h-10 px-3 rounded-xl border border-st bg-white text-sm text-tx"
-            />
-          </div>
-          <div>
-            <label className="block font-matter text-xs text-tx-secondary mb-1">Phone (E.164)</label>
-            <input
-              type="text"
-              required
-              value={callerPhone}
-              onChange={(e) => setCallerPhone(e.target.value)}
-              className="w-full h-10 px-3 rounded-xl border border-st bg-white text-sm text-tx"
-            />
-          </div>
-        </div>
-
-        <GlowButton type="submit" variant="primary" className="w-full">
-          {submitting ? 'Booking slot...' : `Confirm ${project.name} at ${selectedSlot} IST`}
-        </GlowButton>
-
-        {statusMsg && (
-          <div className="rounded-xl bg-emerald-50 border border-emerald-200 px-3.5 py-2.5 text-xs font-matter text-emerald-900">
-            {statusMsg}
-          </div>
-        )}
-      </form>
+        <p className="text-xs text-tx-tertiary">
+          Your own tenant booking URL (<code className="font-mono">/book/&lt;your-workspace&gt;</code>) is generated
+          automatically upon onboarding.
+        </p>
+      </div>
     </div>
   );
 }

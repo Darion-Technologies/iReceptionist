@@ -8,6 +8,7 @@ secrets/
 data/
 .pytest_cache/
 .ruff_cache/
+.repograph/
 dist/
 build/
 *.egg-info/

@@ -52,6 +52,7 @@ def test_razorpay_checkout_webhook_and_gst_invoice(tmp_path: Path) -> None:
     )
     assert signup.status_code == 201
     cid = signup.json()["client_id"]
+    assert owner.post("/api/v1/auth/mobile/verify-otp", json={"otp": signup.json()["dev_otp_preview"]}).status_code == 200
 
     # Set Telangana GSTIN so invoice renders CGST 9% + SGST 9%
     owner.put(

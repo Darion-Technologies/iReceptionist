@@ -20,7 +20,7 @@ from ireceptionist.api.auth_routes import (
     require_client_access,
     require_superadmin,
 )
-from ireceptionist.api.deps import StorageDep
+from ireceptionist.api.deps import OperationsStorageDep, StorageDep
 from ireceptionist.config import (
     ClientConfigNotFoundError,
     list_client_configs,
@@ -29,6 +29,8 @@ from ireceptionist.config import (
 from ireceptionist.integrations.billing_storage import (
     BillingCycle,
     BillingStorage,
+    CostCategory,
+    CostSource,
     InvoiceRecord,
     OveragePolicy,
     PlanCode,
@@ -42,7 +44,11 @@ from ireceptionist.integrations.razorpay_client import (
     render_gst_invoice_pdf,
     verify_razorpay_signature,
 )
-from ireceptionist.settings import AppSettings, get_settings
+from ireceptionist.settings import (
+    AppSettings,
+    get_settings,
+    resolve_runtime_storage_args,
+)
 
 
 @lru_cache(maxsize=4)
@@ -51,8 +57,8 @@ def _cached_billing_storage(database_url: str, sqlite_path: str) -> BillingStora
 
 
 def get_billing_storage(settings: Annotated[AppSettings, Depends(get_settings)]) -> BillingStorage:
-    sqlite_path = "" if settings.app_env == "test" else str(settings.sqlite_db_path)
-    return _cached_billing_storage(settings.database_url, sqlite_path)
+    db_url, sqlite_path = resolve_runtime_storage_args(settings)
+    return _cached_billing_storage(db_url, sqlite_path)
 
 
 get_billing_storage.cache_clear = _cached_billing_storage.cache_clear  # type: ignore[attr-defined]
@@ -638,3 +644,205 @@ async def razorpay_webhook(
         billing.update_subscription(target_client, status="cancelled")
 
     return {"received": True, "event": event_name, "client_id": target_client}
+
+
+class RecordCostRequest(BaseModel):
+    client_id: str = Field(default="*", min_length=1, max_length=64)
+    cost_category: CostCategory
+    provider_name: str = Field(min_length=2, max_length=80)
+    amount_inr: float = Field(ge=0.0)
+    cost_source: CostSource = "invoice_reconciled"
+    period_start: str = Field(min_length=8, max_length=32)
+    period_end: str = Field(min_length=8, max_length=32)
+    external_reference: str = Field(default="", max_length=120)
+    idempotency_key: str = Field(default="", max_length=160)
+    notes: str = Field(default="", max_length=400)
+
+
+def _safe_div(num: float, den: float) -> float | None:
+    return round(num / den, 2) if den > 0 else None
+
+
+def _compute_tenant_unit_economics(
+    *,
+    client_id: str,
+    billing: BillingStorage,
+    storage: Any,
+    ops: Any,
+) -> dict[str, Any]:
+    summary = billing.get_client_usage_summary(client_id)
+    sub = summary["subscription"]
+    usage = summary["usage"]
+    costs = billing.list_provider_costs(client_id=client_id, limit=500)
+
+    reconciled_total = sum(c.amount_inr for c in costs if c.cost_source == "invoice_reconciled")
+    estimate_ledger_total = sum(c.amount_inr for c in costs if c.cost_source != "invoice_reconciled")
+    cac_onboarding_total = sum(
+        c.amount_inr for c in costs if c.cost_category in {"sales_cac", "onboarding"}
+    )
+    operating_reconciled = sum(
+        c.amount_inr
+        for c in costs
+        if c.cost_source == "invoice_reconciled" and c.cost_category not in {"sales_cac", "onboarding"}
+    )
+    by_category: dict[str, float] = {}
+    for c in costs:
+        by_category[c.cost_category] = round(by_category.get(c.cost_category, 0.0) + c.amount_inr, 2)
+
+    authoritative_cogs = (
+        round(operating_reconciled, 2)
+        if operating_reconciled > 0
+        else float(usage["estimated_cogs_inr"])
+    )
+    cost_basis = "invoice_reconciled" if operating_reconciled > 0 else "rate_card_estimate"
+
+    mrr_inr = float(sub["monthly_price_inr"])
+    arr_inr = round(mrr_inr * 12, 2)
+    total_revenue_inr = round(mrr_inr + float(usage["overage_inr"]), 2)
+    gross_margin_inr = round(total_revenue_inr - authoritative_cogs, 2)
+    gross_margin_pct = (
+        round((gross_margin_inr / total_revenue_inr) * 100, 1)
+        if total_revenue_inr > 0
+        else None
+    )
+    contribution_margin_inr = round(total_revenue_inr - authoritative_cogs - cac_onboarding_total, 2)
+
+    calls = storage.list_call_sessions(client_id=client_id)
+    leads = storage.list_leads(client_id=client_id)
+    bookings = storage.list_bookings(client_id=client_id)
+    qualified_count = sum(1 for ld in leads if ld.qualification_status == "qualified")
+    booked_count = sum(1 for b in bookings if b.confirmation_status != "cancelled")
+    funnel = ops.compute_conversion_funnel(client_id)
+    verified_outcomes = int(funnel["opportunities_recovered"])
+
+    voice_mins = int(usage["voice_minutes_used"])
+    payback_months = (
+        round(cac_onboarding_total / gross_margin_inr, 1)
+        if cac_onboarding_total > 0 and gross_margin_inr > 0
+        else None
+    )
+
+    alert_reasons: list[str] = []
+    if gross_margin_pct is not None and gross_margin_pct < 65.0:
+        alert_reasons.append(f"Direct gross margin {gross_margin_pct}% is below 65% target.")
+    if contribution_margin_inr < 0:
+        alert_reasons.append(f"Negative contribution margin (₹{contribution_margin_inr:,.2f}).")
+    if sub["plan_code"] != "enterprise" and sub["overage_policy"] == "auto_overage" and usage["overage_inr"] > mrr_inr:
+        alert_reasons.append("High overage concentration exceeding base subscription MRR.")
+
+    return {
+        "client_id": client_id,
+        "plan_code": sub["plan_code"],
+        "status": sub["status"],
+        "cost_basis": cost_basis,
+        "mrr_inr": round(mrr_inr, 2),
+        "arr_inr": arr_inr,
+        "overage_inr": round(float(usage["overage_inr"]), 2),
+        "total_revenue_inr": total_revenue_inr,
+        "reconciled_cogs_inr": round(operating_reconciled, 2),
+        "reconciled_total_with_cac_inr": round(reconciled_total, 2),
+        "rate_card_estimate_cogs_inr": round(float(usage["estimated_cogs_inr"]) + estimate_ledger_total, 2),
+        "authoritative_operating_cogs_inr": authoritative_cogs,
+        "cac_and_onboarding_inr": round(cac_onboarding_total, 2),
+        "gross_margin_inr": gross_margin_inr,
+        "gross_margin_pct": gross_margin_pct,
+        "target_gross_margin_pct": 65.0,
+        "contribution_margin_inr": contribution_margin_inr,
+        "payback_months": payback_months,
+        "unit_costs": {
+            "cost_per_minute_inr": _safe_div(authoritative_cogs, voice_mins),
+            "cost_per_conversation_inr": _safe_div(authoritative_cogs, len(calls)),
+            "cost_per_qualified_lead_inr": _safe_div(authoritative_cogs, qualified_count),
+            "cost_per_appointment_inr": _safe_div(authoritative_cogs, booked_count),
+            "cost_per_verified_outcome_inr": _safe_div(authoritative_cogs, verified_outcomes),
+        },
+        "costs_by_category_inr": by_category,
+        "cost_alerts": alert_reasons,
+    }
+
+
+@router.get("/api/v1/clients/{client_id}/unit-economics")
+def get_client_unit_economics(
+    client_id: str,
+    settings: SettingsDep,
+    billing: BillingStorageDep,
+    storage: StorageDep,
+    ops: OperationsStorageDep,
+    ctx: SessionCtxDep,
+) -> dict[str, Any]:
+    require_client_access(client_id, settings, ctx)
+    try:
+        load_client_config(client_id, settings.client_configs_dir, database_url=settings.database_url)
+    except ClientConfigNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return _compute_tenant_unit_economics(
+        client_id=client_id, billing=billing, storage=storage, ops=ops
+    )
+
+
+@router.post("/api/v1/admin/costs", status_code=201, dependencies=[Depends(require_superadmin)])
+def admin_record_provider_cost(
+    payload: RecordCostRequest,
+    billing: BillingStorageDep,
+) -> dict[str, Any]:
+    entry, created = billing.record_provider_cost(
+        client_id=payload.client_id,
+        cost_category=payload.cost_category,
+        provider_name=payload.provider_name,
+        amount_inr=payload.amount_inr,
+        cost_source=payload.cost_source,
+        period_start=payload.period_start,
+        period_end=payload.period_end,
+        external_reference=payload.external_reference,
+        idempotency_key=payload.idempotency_key,
+        notes=payload.notes,
+    )
+    d = asdict(entry)
+    d["recorded_at"] = entry.recorded_at.isoformat()
+    return {"created": created, "entry": d}
+
+
+@router.get("/api/v1/admin/unit-economics", dependencies=[Depends(require_superadmin)])
+def admin_unit_economics_overview(
+    settings: SettingsDep,
+    billing: BillingStorageDep,
+    storage: StorageDep,
+    ops: OperationsStorageDep,
+) -> dict[str, Any]:
+    clients = list_client_configs(settings.client_configs_dir, database_url=settings.database_url)
+    tenants = [
+        _compute_tenant_unit_economics(
+            client_id=cfg.client_id, billing=billing, storage=storage, ops=ops
+        )
+        for cfg in clients
+    ]
+    platform_overhead_costs = billing.list_provider_costs(client_id="*", limit=500)
+    platform_overhead_inr = round(
+        sum(c.amount_inr for c in platform_overhead_costs if c.client_id == "*"), 2
+    )
+    total_mrr = round(sum(t["mrr_inr"] for t in tenants), 2)
+    total_rev = round(sum(t["total_revenue_inr"] for t in tenants), 2)
+    total_cogs = round(sum(t["authoritative_operating_cogs_inr"] for t in tenants) + platform_overhead_inr, 2)
+    weekly_run_rate = round(total_mrr / 4.33, 2)
+    return {
+        "totals": {
+            "tenants": len(tenants),
+            "mrr_inr": total_mrr,
+            "arr_inr": round(total_mrr * 12, 2),
+            "weekly_revenue_run_rate_inr": weekly_run_rate,
+            "weekly_revenue_target_inr": 50000.0,
+            "target_attainment_pct": round((weekly_run_rate / 50000.0) * 100, 1),
+            "total_revenue_inr": total_rev,
+            "platform_overhead_inr": platform_overhead_inr,
+            "total_cogs_inr": total_cogs,
+            "portfolio_gross_margin_pct": (
+                round(((total_rev - total_cogs) / total_rev) * 100, 1) if total_rev > 0 else None
+            ),
+            "tenants_with_cost_alerts": sum(1 for t in tenants if t["cost_alerts"]),
+        },
+        "tenants": tenants,
+        "recent_costs": [
+            {**asdict(c), "recorded_at": c.recorded_at.isoformat()}
+            for c in billing.list_provider_costs(limit=50)
+        ],
+    }

@@ -50,7 +50,12 @@ from ireceptionist.integrations.google_oauth import (
     is_google_oauth_configured,
     verify_signed_state_with_pkce,
 )
-from ireceptionist.settings import AppSettings, get_settings
+from ireceptionist.integrations.messaging import MessagingDispatcher
+from ireceptionist.settings import (
+    AppSettings,
+    get_settings,
+    resolve_runtime_storage_args,
+)
 
 SettingsDep = Annotated[AppSettings, Depends(get_settings)]
 logger = logging.getLogger(__name__)
@@ -95,8 +100,8 @@ def _cached_auth_storage(database_url: str, sqlite_path: str) -> AuthStorage:
 
 
 def get_auth_storage(settings: SettingsDep) -> AuthStorage:
-    sqlite_path = "" if settings.app_env == "test" else str(settings.sqlite_db_path)
-    store = _cached_auth_storage(settings.database_url, sqlite_path)
+    db_url, sqlite_path = resolve_runtime_storage_args(settings)
+    store = _cached_auth_storage(db_url, sqlite_path)
     if settings.bootstrap_superadmin_email and settings.bootstrap_superadmin_password:
         store.ensure_bootstrap_superadmin(
             settings.bootstrap_superadmin_email, settings.bootstrap_superadmin_password
@@ -164,9 +169,25 @@ def _serialize_user(user: UserRecord, memberships: list[MembershipRecord]) -> di
         "global_role": user.global_role,
         "email_verified": user.email_verified_at is not None,
         "email_verified_at": user.email_verified_at.isoformat() if user.email_verified_at else None,
+        "phone_verified": user.phone_verified_at is not None,
+        "phone_verified_at": user.phone_verified_at.isoformat() if user.phone_verified_at else None,
         "memberships": [{"client_id": m.client_id, "role": m.role} for m in memberships],
         "default_client_id": memberships[0].client_id if memberships else None,
     }
+
+
+def normalize_and_validate_phone(raw_phone: str) -> str:
+    """Validate and normalize a required 10-15 digit mobile number into E.164 format."""
+    cleaned = re.sub(r"[\s().-]+", "", (raw_phone or "").strip())
+    digits = re.sub(r"\D+", "", cleaned)
+    if len(digits) < 10 or len(digits) > 15:
+        raise HTTPException(
+            status_code=422,
+            detail="A valid 10 to 15 digit mobile number is required.",
+        )
+    if len(digits) == 10 and not cleaned.startswith("+"):
+        return f"+91{digits}"
+    return f"+{digits}"
 
 
 def _slugify_client_id(agency_name: str, configs_dir: Any) -> str:
@@ -216,6 +237,11 @@ def require_client_access(
         raise HTTPException(status_code=401, detail="Sign in required to access this workspace.")
     if ctx.user.global_role == "superadmin":
         return ctx
+    if ctx.user.phone_verified_at is None:
+        raise HTTPException(
+            status_code=403,
+            detail="Mobile number verification required before accessing workspace.",
+        )
     if any(m.client_id == client_id for m in ctx.memberships):
         return ctx
     raise HTTPException(status_code=403, detail=f"You do not have access to workspace '{client_id}'.")
@@ -355,11 +381,23 @@ class CreateDepartmentRequest(BaseModel):
 class SignupRequest(BaseModel):
     full_name: str = Field(min_length=2, max_length=120)
     email: str = Field(min_length=3, max_length=160)
-    phone: str = Field(default="+91", max_length=32)
+    phone: str = Field(min_length=10, max_length=32)
     password: str = Field(min_length=8, max_length=128)
     agency_name: str = Field(min_length=2, max_length=120)
     vertical: Literal["real_estate", "clinic", "service_firm"] = "real_estate"
     city: str = Field(default="Hyderabad", min_length=2, max_length=80)
+
+
+class MobileOtpSendRequest(BaseModel):
+    phone: str | None = Field(default=None, max_length=32)
+
+
+class MobileOtpVerifyRequest(BaseModel):
+    otp: str = Field(min_length=4, max_length=12)
+
+
+class MemberRoleUpdateRequest(BaseModel):
+    role: ClientRole
 
 
 class AccountUpdateRequest(BaseModel):
@@ -501,8 +539,38 @@ def auth_me(settings: SettingsDep, ctx: SessionCtxDep) -> dict[str, Any]:
     }
 
 
+async def _issue_mobile_otp(
+    *,
+    user_id: str,
+    phone: str,
+    auth_store: AuthStorage,
+    settings: AppSettings,
+) -> dict[str, Any]:
+    norm_phone = normalize_and_validate_phone(phone)
+    otp = auth_store.create_mobile_otp(user_id, norm_phone)
+    dispatcher = MessagingDispatcher(
+        provider=settings.messaging_provider,
+        twilio_account_sid=settings.twilio_account_sid,
+        twilio_auth_token=settings.twilio_auth_token,
+        twilio_whatsapp_from=settings.twilio_whatsapp_from,
+        twilio_sms_from=settings.twilio_sms_from,
+        gupshup_api_key=settings.gupshup_api_key,
+        gupshup_app_name=settings.gupshup_app_name,
+        gupshup_source_number=settings.gupshup_source_number,
+    )
+    dispatched = await dispatcher.send_otp(to_phone=norm_phone, otp=otp)
+    payload: dict[str, Any] = {
+        "sent": dispatched,
+        "phone": norm_phone,
+        "provider": settings.messaging_provider,
+    }
+    if settings.app_env.lower() != "production" and settings.messaging_provider == "dry_run":
+        payload["dev_otp_preview"] = otp
+    return payload
+
+
 @router.post("/api/v1/auth/signup", status_code=201)
-def auth_signup(
+async def auth_signup(
     payload: SignupRequest,
     request: Request,
     response: Response,
@@ -523,6 +591,7 @@ def auth_signup(
             detail="Too many signup attempts. Please retry in a minute.",
             headers={"Retry-After": str(retry_after)},
         )
+    norm_phone = normalize_and_validate_phone(payload.phone)
     if auth_store.get_user_by_email(payload.email):
         raise HTTPException(status_code=409, detail="An account with this email already exists.")
 
@@ -533,7 +602,7 @@ def auth_signup(
         city=payload.city,
         vertical=payload.vertical,
         owner_name=payload.full_name,
-        owner_phone=payload.phone,
+        owner_phone=norm_phone,
         owner_email=payload.email,
     )
     save_client_config(cfg, settings.client_configs_dir, database_url=settings.database_url)
@@ -542,8 +611,9 @@ def auth_signup(
         email=payload.email,
         password=payload.password,
         full_name=payload.full_name,
-        phone=payload.phone,
+        phone=norm_phone,
         global_role="user",
+        phone_verified=False,
     )
     membership = auth_store.upsert_membership(
         user_id=user.id, client_id=client_id, role="client_owner"
@@ -552,6 +622,12 @@ def auth_signup(
         user_id=user.id,
         ttl_hours=settings.auth_session_ttl_hours,
         user_agent=request.headers.get("User-Agent", ""),
+    )
+    otp_info = await _issue_mobile_otp(
+        user_id=user.id,
+        phone=norm_phone,
+        auth_store=auth_store,
+        settings=settings,
     )
     verify_token = auth_store.create_email_verification_token(user.id)
     verify_url = f"{str(request.base_url).rstrip('/')}/verify-email?token={verify_token}"
@@ -566,14 +642,19 @@ def auth_signup(
         client_id=client_id,
         actor_user_id=user.id,
         ip_address=client_ip,
-        detail={"email": user.email},
+        detail={"email": user.email, "phone": norm_phone},
     )
     _set_session_cookie(response, raw_token, settings)
-    return {
+    out: dict[str, Any] = {
         "user": _serialize_user(user, [membership]),
         "client_id": client_id,
-        "redirect_to": f"/onboarding?client_id={client_id}",
+        "requires_mobile_verification": True,
+        "redirect_to": f"/verify-mobile?next={f'/onboarding?client_id={client_id}'}",
+        "otp_sent": otp_info["sent"],
     }
+    if "dev_otp_preview" in otp_info:
+        out["dev_otp_preview"] = otp_info["dev_otp_preview"]
+    return out
 
 
 @router.post("/api/v1/auth/login")
@@ -642,13 +723,16 @@ def auth_login(
         detail={"email": user.email},
     )
     _set_session_cookie(response, raw_token, settings)
+    needs_mobile = user.global_role != "superadmin" and user.phone_verified_at is None
+    default_target = (
+        "/admin"
+        if user.global_role == "superadmin"
+        else (f"/client/{memberships[0].client_id}" if memberships else "/onboarding")
+    )
     return {
         "user": _serialize_user(user, memberships),
-        "redirect_to": (
-            "/admin"
-            if user.global_role == "superadmin"
-            else (f"/client/{memberships[0].client_id}" if memberships else "/onboarding")
-        ),
+        "requires_mobile_verification": needs_mobile,
+        "redirect_to": f"/verify-mobile?next={default_target}" if needs_mobile else default_target,
     }
 
 
@@ -717,6 +801,83 @@ def resend_email_verification(
         settings,
     )
     return {"sent": True, "already_verified": False}
+
+
+@router.post("/api/v1/auth/mobile/send-otp")
+async def send_mobile_otp(
+    payload: MobileOtpSendRequest,
+    request: Request,
+    settings: SettingsDep,
+    auth_store: AuthStorageDep,
+    ctx: SessionCtxDep,
+) -> dict[str, Any]:
+    if ctx.user is None:
+        raise HTTPException(status_code=401, detail="Sign in required to verify mobile number.")
+    target_phone = payload.phone if payload.phone is not None else ctx.user.phone
+    norm_phone = normalize_and_validate_phone(target_phone)
+    client_ip = get_client_ip(request, trust_proxy_headers=settings.trust_proxy_headers)
+    limiter = getattr(request.app.state, "booking_rate_limiter", shared_rate_limiter)
+    allowed, retry_after = limiter.check(
+        f"otp:{ctx.user.id}:{client_ip}",
+        limit=5,
+        window_seconds=60,
+        database_url=settings.database_url,
+    )
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many OTP requests. Please wait before requesting another code.",
+            headers={"Retry-After": str(retry_after)},
+        )
+    otp_info = await _issue_mobile_otp(
+        user_id=ctx.user.id,
+        phone=norm_phone,
+        auth_store=auth_store,
+        settings=settings,
+    )
+    auth_store.log_security_event(
+        event_type="auth.mobile_otp_sent",
+        actor_user_id=ctx.user.id,
+        ip_address=client_ip,
+        detail={"phone": norm_phone},
+    )
+    return otp_info
+
+
+@router.post("/api/v1/auth/mobile/verify-otp")
+def verify_mobile_otp_route(
+    payload: MobileOtpVerifyRequest,
+    request: Request,
+    settings: SettingsDep,
+    auth_store: AuthStorageDep,
+    ctx: SessionCtxDep,
+) -> dict[str, Any]:
+    if ctx.user is None:
+        raise HTTPException(status_code=401, detail="Sign in required.")
+    verified_user = auth_store.verify_mobile_otp(ctx.user.id, payload.otp)
+    if verified_user is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid, expired, or maximum-attempt verification code.",
+        )
+    memberships = auth_store.list_memberships_for_user(verified_user.id)
+    auth_store.log_security_event(
+        event_type="auth.mobile_verified",
+        client_id=memberships[0].client_id if memberships else "*",
+        actor_user_id=verified_user.id,
+        ip_address=get_client_ip(request, trust_proxy_headers=settings.trust_proxy_headers),
+        detail={"phone": verified_user.phone},
+    )
+    target = (
+        "/admin"
+        if verified_user.global_role == "superadmin"
+        else (f"/onboarding?client_id={memberships[0].client_id}" if memberships else "/onboarding")
+    )
+    return {
+        "verified": True,
+        "user": _serialize_user(verified_user, memberships),
+        "redirect_to": target,
+    }
 
 
 @router.patch("/api/v1/auth/account")
@@ -937,6 +1098,8 @@ async def google_sso_callback(
             target = "/onboarding"
 
     auth_store.mark_email_verified(user.id)
+    if user.global_role != "superadmin" and user.phone_verified_at is None:
+        target = f"/verify-mobile?next={target}"
     auth_store.log_security_event(
         event_type="auth.google_sso_login",
         actor_user_id=user.id,
@@ -963,6 +1126,43 @@ def list_client_members(
 ) -> list[dict[str, Any]]:
     require_client_access(client_id, settings, ctx)
     return auth_store.list_members_for_client(client_id)
+
+
+@router.patch("/api/v1/clients/{client_id}/members/{membership_id}")
+def update_client_member_role(
+    client_id: str,
+    membership_id: str,
+    payload: MemberRoleUpdateRequest,
+    settings: SettingsDep,
+    auth_store: AuthStorageDep,
+    ctx: SessionCtxDep,
+) -> dict[str, Any]:
+    _require_client_admin(client_id, settings, ctx)
+    updated = auth_store.update_member_role(client_id, membership_id, payload.role)
+    if updated is None:
+        raise HTTPException(status_code=404, detail="Team membership not found.")
+    return {"id": updated.id, "user_id": updated.user_id, "client_id": updated.client_id, "role": updated.role}
+
+
+@router.delete("/api/v1/clients/{client_id}/members/{membership_id}")
+def remove_client_member(
+    client_id: str,
+    membership_id: str,
+    settings: SettingsDep,
+    auth_store: AuthStorageDep,
+    ctx: SessionCtxDep,
+) -> dict[str, Any]:
+    _require_client_admin(client_id, settings, ctx)
+    members = auth_store.list_members_for_client(client_id)
+    target = next((m for m in members if m["id"] == membership_id), None)
+    if target is None:
+        raise HTTPException(status_code=404, detail="Team membership not found.")
+    if target["role"] == "client_owner" and sum(1 for m in members if m["role"] == "client_owner") <= 1:
+        raise HTTPException(status_code=409, detail="Cannot remove the last workspace owner.")
+    removed = auth_store.remove_member(client_id, membership_id)
+    if not removed:
+        raise HTTPException(status_code=404, detail="Team membership not found.")
+    return {"deleted": True, "membership_id": membership_id}
 
 
 @router.post("/api/v1/clients/{client_id}/invites", status_code=201)
@@ -1094,7 +1294,7 @@ def get_invite_info(token: str, settings: SettingsDep, auth_store: AuthStorageDe
 
 
 @router.post("/api/v1/auth/invites/{token}/accept", status_code=201)
-def accept_team_invite(
+async def accept_team_invite(
     token: str,
     payload: InviteAcceptRequest,
     request: Request,
@@ -1111,13 +1311,14 @@ def accept_team_invite(
     ):
         raise HTTPException(status_code=404, detail="Invite link is invalid, revoked, or has expired.")
 
+    norm_phone = normalize_and_validate_phone(payload.phone)
     user = auth_store.get_user_by_email(invite.email)
     if user is None:
         user = auth_store.create_user(
             email=invite.email,
             password=payload.password,
             full_name=payload.full_name,
-            phone=payload.phone,
+            phone=norm_phone,
         )
     auth_store.mark_email_verified(user.id)
     membership = auth_store.upsert_membership(
@@ -1137,10 +1338,22 @@ def accept_team_invite(
         user_agent=request.headers.get("User-Agent", ""),
     )
     _set_session_cookie(response, raw_token, settings)
-    return {
+    client_target = f"/client/{invite.client_id}"
+    out: dict[str, Any] = {
         "user": _serialize_user(user, [membership]),
-        "redirect_to": f"/client/{invite.client_id}",
+        "requires_mobile_verification": user.phone_verified_at is None,
+        "redirect_to": f"/verify-mobile?next={client_target}" if user.phone_verified_at is None else client_target,
     }
+    if user.phone_verified_at is None:
+        otp_info = await _issue_mobile_otp(
+            user_id=user.id,
+            phone=norm_phone,
+            auth_store=auth_store,
+            settings=settings,
+        )
+        if "dev_otp_preview" in otp_info:
+            out["dev_otp_preview"] = otp_info["dev_otp_preview"]
+    return out
 
 
 @router.get("/api/v1/clients/{client_id}/branches")
@@ -1202,6 +1415,20 @@ def create_client_branch(
     }
 
 
+@router.delete("/api/v1/clients/{client_id}/branches/{branch_id}")
+def delete_client_branch(
+    client_id: str,
+    branch_id: str,
+    settings: SettingsDep,
+    auth_store: AuthStorageDep,
+    ctx: SessionCtxDep,
+) -> dict[str, Any]:
+    _require_client_admin(client_id, settings, ctx)
+    if not auth_store.delete_branch(client_id, branch_id):
+        raise HTTPException(status_code=404, detail="Branch not found.")
+    return {"deleted": True, "branch_id": branch_id}
+
+
 @router.get("/api/v1/clients/{client_id}/departments")
 def list_client_departments(
     client_id: str,
@@ -1254,6 +1481,20 @@ def create_client_department(
         "escalation_phone": dept.escalation_phone,
         "created_at": dept.created_at.isoformat(),
     }
+
+
+@router.delete("/api/v1/clients/{client_id}/departments/{department_id}")
+def delete_client_department(
+    client_id: str,
+    department_id: str,
+    settings: SettingsDep,
+    auth_store: AuthStorageDep,
+    ctx: SessionCtxDep,
+) -> dict[str, Any]:
+    _require_client_admin(client_id, settings, ctx)
+    if not auth_store.delete_department(client_id, department_id):
+        raise HTTPException(status_code=404, detail="Department not found.")
+    return {"deleted": True, "department_id": department_id}
 
 
 @router.get("/api/v1/clients/{client_id}/audit-logs")

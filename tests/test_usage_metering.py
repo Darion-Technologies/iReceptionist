@@ -44,6 +44,7 @@ def test_usage_metering_overage_and_failover_cap(tmp_path: Path) -> None:
     )
     assert signup.status_code == 201
     cid = signup.json()["client_id"]
+    assert client.post("/api/v1/auth/mobile/verify-otp", json={"otp": signup.json()["dev_otp_preview"]}).status_code == 200
 
     # Switch to Pilot plan (100 mins included, ₹14/min overage)
     sub = client.put(
