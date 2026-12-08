@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import random
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Any, Literal
@@ -16,7 +20,7 @@ from ireceptionist.config.loader import format_inr_lakhs
 from ireceptionist.config.schema import ClientConfig
 from ireceptionist.integrations import CalendarService, CallStorage, MessagingDispatcher
 from ireceptionist.integrations.billing_storage import BillingStorage
-from ireceptionist.integrations.storage import QualificationStatus
+from ireceptionist.integrations.storage import QualificationStatus, is_placeholder_value
 from ireceptionist.settings import AppSettings
 
 
@@ -28,6 +32,34 @@ class CallContextState:
     caller_phone: str = ""
     caller_name: str = ""
     last_lead_id: str | None = None
+    hangup_requested: bool = False
+    hangup_reason: str = ""
+
+
+_CALENDAR_CHECK_FILLERS = (
+    "One sec, let me pull up the schedule.",
+    "Hang on, just checking what slots are free.",
+    "Let me quickly check our calendar for that day.",
+)
+_BOOKING_FILLERS = (
+    "Just locking that slot in for you, one moment.",
+    "Give me just a second to confirm that booking.",
+)
+
+
+@asynccontextmanager
+async def _tool_filler(
+    ctx: RunContext | None,
+    phrases: tuple[str, ...],
+    *,
+    delay: float = 0.65,
+) -> AsyncIterator[None]:
+    """Speak a brief natural bridge only when a tool lookup takes longer than `delay`."""
+    if ctx is not None and hasattr(ctx, "with_filler"):
+        async with ctx.with_filler(random.choice(phrases), delay=delay):
+            yield
+    else:
+        yield
 
 
 def evaluate_qualification(
@@ -126,10 +158,13 @@ class ReceptionistToolset:
                 notes: Additional context from the conversation.
             """
             locations = preferred_locations or []
-            phone = caller_phone.strip() or state.caller_phone
-            name = caller_name.strip() or state.caller_name or "Prospective Buyer"
-            state.caller_name = name
-            if phone:
+            raw_phone = "" if is_placeholder_value(caller_phone) else caller_phone.strip()
+            raw_name = "" if is_placeholder_value(caller_name) else caller_name.strip()
+            phone = raw_phone or state.caller_phone
+            name = raw_name or state.caller_name or "Prospective Buyer"
+            if not is_placeholder_value(name):
+                state.caller_name = name
+            if phone and not is_placeholder_value(phone):
                 state.caller_phone = phone
 
             status, eval_reason = evaluate_qualification(
@@ -182,13 +217,15 @@ class ReceptionistToolset:
                     }
                 )
 
-            slots = calendar.get_available_slots(
-                target_date=parsed_date,
-                calendar_id=config.integrations.google_calendar_id,
-                slot_duration_minutes=config.integrations.visit_duration_minutes,
-                start_hour=config.integrations.slot_window_start_hour,
-                end_hour=config.integrations.slot_window_end_hour,
-            )
+            async with _tool_filler(ctx, _CALENDAR_CHECK_FILLERS):
+                slots = await asyncio.to_thread(
+                    calendar.get_available_slots,
+                    target_date=parsed_date,
+                    calendar_id=config.integrations.google_calendar_id,
+                    slot_duration_minutes=config.integrations.visit_duration_minutes,
+                    start_hour=config.integrations.slot_window_start_hour,
+                    end_hour=config.integrations.slot_window_end_hour,
+                )
             return json.dumps(
                 {
                     "date": parsed_date.isoformat(),
@@ -241,21 +278,46 @@ class ReceptionistToolset:
                         {"error": "Requested slot is already booked for this agency."}
                     )
 
-            final_name = (
-                prospect_name.strip() or state.caller_name or "Prospective Buyer"
-            )
-            final_phone = prospect_phone.strip() or state.caller_phone
+            raw_name = "" if is_placeholder_value(prospect_name) else prospect_name.strip()
+            raw_phone = "" if is_placeholder_value(prospect_phone) else prospect_phone.strip()
+            final_name = raw_name or state.caller_name or "Prospective Buyer"
+            final_phone = raw_phone or state.caller_phone
+            if not is_placeholder_value(final_name):
+                state.caller_name = final_name
+            if final_phone and not is_placeholder_value(final_phone):
+                state.caller_phone = final_phone
+            if (
+                state.last_lead_id is None
+                and not is_placeholder_value(final_name)
+                and final_phone
+            ):
+                saved_lead = storage.save_lead(
+                    client_id=config.client_id,
+                    caller_name=final_name,
+                    caller_phone=final_phone,
+                    budget_min_inr=None,
+                    budget_max_inr=None,
+                    preferred_locations=[],
+                    asset_category="",
+                    acquisition_timeline="",
+                    qualification_status="qualified",
+                    qualification_notes=f"Booked site visit for {project_name}.",
+                    call_session_id=state.call_session_id,
+                )
+                state.last_lead_id = saved_lead.id
 
             try:
-                cal_result = calendar.book_site_visit(
-                    project_name=project_name,
-                    prospect_name=final_name,
-                    prospect_phone=final_phone,
-                    start_time=start_dt,
-                    duration_minutes=config.integrations.visit_duration_minutes,
-                    calendar_id=config.integrations.google_calendar_id,
-                    notes=notes,
-                )
+                async with _tool_filler(ctx, _BOOKING_FILLERS):
+                    cal_result = await asyncio.to_thread(
+                        calendar.book_site_visit,
+                        project_name=project_name,
+                        prospect_name=final_name,
+                        prospect_phone=final_phone,
+                        start_time=start_dt,
+                        duration_minutes=config.integrations.visit_duration_minutes,
+                        calendar_id=config.integrations.google_calendar_id,
+                        notes=notes,
+                    )
             except ValueError as exc:
                 return json.dumps({"error": str(exc)})
 
@@ -353,11 +415,62 @@ class ReceptionistToolset:
                 }
             )
 
+        @function_tool
+        async def end_call(
+            ctx: RunContext,
+            reason: str = "caller_goodbye",
+            farewell_message: str = "",
+        ) -> str:
+            """End and hang up the phone call cleanly after the caller says goodbye or wraps up.
+
+            Args:
+                reason: Short reason for ending the call (for example "caller_goodbye" or "completed").
+                farewell_message: Optional short spoken goodbye if you have not already said goodbye in this turn.
+            """
+            clean_reason = reason.strip() or "caller_goodbye"
+            state.hangup_requested = True
+            state.hangup_reason = clean_reason
+
+            if state.call_session_id:
+                storage.append_transcript(
+                    call_session_id=state.call_session_id,
+                    speaker="system",
+                    content=f"Call ended automatically ({clean_reason}).",
+                )
+
+            if ctx is not None:
+                speech_handle = getattr(ctx, "speech_handle", None)
+                chat_items = getattr(speech_handle, "chat_items", None) or ()
+                already_spoke_goodbye = any(
+                    getattr(item, "role", None) == "assistant"
+                    and bool(getattr(item, "text_content", ""))
+                    for item in chat_items
+                )
+                if hasattr(ctx, "wait_for_playout"):
+                    await ctx.wait_for_playout()
+                session = getattr(ctx, "session", None)
+                if session is not None:
+                    if not already_spoke_goodbye:
+                        goodbye = (
+                            farewell_message.strip()
+                            or f"Thanks for calling {config.agency.name}. Have a great day, bye!"
+                        )
+                        session.say(goodbye, allow_interruptions=False)
+                    session.shutdown(drain=True)
+
+            return json.dumps(
+                {
+                    "status": "hanging_up",
+                    "reason": clean_reason,
+                }
+            )
+
         tools: list[Any] = [
             record_qualified_lead,
             check_calendar_availability,
             book_site_visit,
             request_human_callback,
+            end_call,
         ]
 
         if tts is not None and hasattr(tts, "update_options"):

@@ -14,8 +14,10 @@ from ireceptionist.integrations.storage import (
     CallSessionRecord,
     CallStorage,
     LeadRecord,
+    ReturningCallerProfile,
     SiteVisitBookingRecord,
     TranscriptEntry,
+    is_placeholder_value,
 )
 
 __all__ = [
@@ -27,7 +29,9 @@ __all__ = [
     "DispatchResult",
     "LeadRecord",
     "MessagingDispatcher",
+    "ReturningCallerProfile",
     "SiteVisitBookingRecord",
     "TimeSlot",
     "TranscriptEntry",
+    "is_placeholder_value",
 ]

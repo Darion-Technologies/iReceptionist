@@ -5,11 +5,20 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import random
+import re
+from collections.abc import AsyncGenerator, AsyncIterable
 from typing import Any
 
 from dotenv import load_dotenv
 from livekit import agents
-from livekit.agents import Agent, AgentSession
+from livekit.agents import (
+    Agent,
+    AgentSession,
+    AudioConfig,
+    BackgroundAudioPlayer,
+    BuiltinAudioClip,
+)
 
 from ireceptionist.agent.pipeline import build_llm, build_stt, build_tts, build_vad
 from ireceptionist.agent.tools import CallContextState, ReceptionistToolset
@@ -31,6 +40,111 @@ class RealEstateReceptionistAgent(Agent):
 
     def __init__(self, *, instructions: str, tools: list) -> None:
         super().__init__(instructions=instructions, tools=tools)
+
+
+_SPOKEN_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"₹\s*([\d,]+(?:\.\d+)?)\s*(?:Cr|crores?)\b", re.IGNORECASE), r"\1 crores"),
+    (re.compile(r"₹\s*([\d,]+(?:\.\d+)?)\s*(?:Lakhs?|L)\b", re.IGNORECASE), r"\1 lakhs"),
+    (re.compile(r"₹\s*([\d,]+(?:\.\d+)?)"), r"\1 rupees"),
+    (re.compile(r"\bRs\.?\s*([\d,]+(?:\.\d+)?)\b", re.IGNORECASE), r"\1 rupees"),
+    (re.compile(r"\b([\d,]+(?:\.\d+)?)\s*Cr\b"), r"\1 crores"),
+    (re.compile(r"\b(\d+)\s*BHK\b", re.IGNORECASE), r"\1 B H K"),
+    (re.compile(r"\bsq\.?\s*ft\.?\b|\bsqft\b", re.IGNORECASE), "square feet"),
+    (re.compile(r"\bsq\.?\s*yds?\.?\b", re.IGNORECASE), "square yards"),
+    (re.compile(r"\bHMDA\b"), "H M D A"),
+    (re.compile(r"\bmins\b", re.IGNORECASE), "minutes"),
+    (re.compile(r"\bhrs\b", re.IGNORECASE), "hours"),
+]
+
+_OPENING_GREETINGS = (
+    "Hi, thanks for calling {agency}, Kavya here. How can I help?",
+    "Hello, {agency}, this is Kavya speaking. How can I help you today?",
+    "Hi there, thanks for calling {agency}, I'm Kavya. How can I help?",
+)
+
+_RETURNING_GREETINGS = (
+    "Hi {name}, welcome back to {agency}, Kavya here. How can I help you today?",
+    "Hello {name}! Good to hear from you again, this is Kavya at {agency}. What can I help with?",
+)
+
+_AWAY_CHECKINS = (
+    "Hello? Are you still there?",
+    "Take your time — just let me know whenever you're ready.",
+)
+
+_CALLER_FAREWELL_RE = re.compile(
+    r"(?:\b(?:bye(?:\s+bye)?|goodbye|good\s+bye|see\s+you|talk\s+(?:to\s+you\s+)?later|"
+    r"catch\s+you\s+later|have\s+a\s+(?:good|great)\s+day|take\s+care)\b|"
+    r"బై(?:\s*బై)?|బాయ్|ఉంటాను|మళ్ళీ\s+కాల్\s+చేస్తా|మళ్ళీ\s+మాట్లాడుతా|"
+    r"बाय|चलता\s+हूँ|चलती\s+हूँ|फिर\s+बात\s+करते\s+हैं)",
+    re.IGNORECASE,
+)
+
+_CALLER_CLOSING_RE = re.compile(
+    r"(?:\b(?:that'?s\s+all|nothing\s+else|no\s+more\s+questions|all\s+set|"
+    r"we'?re\s+done|i'?m\s+(?:good|done)|no(?:[\s,]+no)*[\s,]+(?:thank\s+you|thanks)|"
+    r"okay[\s,]+(?:thank\s+you|thanks)|ok[\s,]+(?:thank\s+you|thanks))\b)",
+    re.IGNORECASE,
+)
+
+_AGENT_FAREWELL_RE = re.compile(
+    r"(?:\b(?:bye|goodbye|take\s+care|have\s+a\s+(?:good|great)\s+day|"
+    r"talk\s+soon|speak\s+soon)\b|"
+    r"బై|మళ్ళీ\s+(?:call|కాల్)\s+చేయండి|వెళ్ళిరండి|फिर\s+कॉल\s+कीजिए|बाय)",
+    re.IGNORECASE,
+)
+
+
+def is_caller_farewell(text: str) -> bool:
+    """Return True when a short non-question caller turn explicitly says goodbye."""
+    cleaned = (text or "").strip()
+    if not cleaned or "?" in cleaned or len(cleaned.split()) > 16:
+        return False
+    return bool(_CALLER_FAREWELL_RE.search(cleaned))
+
+
+def is_caller_closing(text: str) -> bool:
+    """Return True when a short non-question caller turn declines further help."""
+    cleaned = (text or "").strip()
+    if not cleaned or "?" in cleaned or len(cleaned.split()) > 14:
+        return False
+    return bool(_CALLER_CLOSING_RE.search(cleaned))
+
+
+def is_agent_farewell(text: str) -> bool:
+    """Return True when the agent's spoken reply is a closing goodbye."""
+    cleaned = (text or "").strip()
+    if not cleaned or "?" in cleaned:
+        return False
+    return bool(_AGENT_FAREWELL_RE.search(cleaned))
+
+
+def normalize_spoken_text(text: str) -> str:
+    """Convert shorthand symbols and abbreviations into natural spoken Indian English."""
+    out = text
+    for pattern, repl in _SPOKEN_PATTERNS:
+        out = pattern.sub(repl, out)
+    return out
+
+
+async def spoken_text_transform(text: AsyncIterable[str]) -> AsyncGenerator[str, None]:
+    """Streaming-safe TTS transform buffering at whitespace so multi-token units normalize cleanly."""
+    buffer = ""
+    async for chunk in text:
+        buffer += chunk
+        last_ws = max(buffer.rfind(" "), buffer.rfind("\n"), buffer.rfind("\t"))
+        if last_ws > 0:
+            # Keep one prior word so two-word units like "sq ft" or "4 BHK" aren't split mid-pair.
+            prev_ws = max(
+                buffer.rfind(" ", 0, last_ws),
+                buffer.rfind("\n", 0, last_ws),
+                buffer.rfind("\t", 0, last_ws),
+            )
+            if prev_ws > 0:
+                yield normalize_spoken_text(buffer[: prev_ws + 1])
+                buffer = buffer[prev_ws + 1 :]
+    if buffer:
+        yield normalize_spoken_text(buffer)
 
 
 def prewarm(proc: agents.JobProcess) -> None:
@@ -134,6 +248,11 @@ async def entrypoint(ctx: agents.JobContext) -> None:
     )
 
     caller_phone = _extract_caller_phone(ctx)
+    returning_caller = (
+        storage.find_returning_caller(config.client_id, caller_phone)
+        if caller_phone
+        else None
+    )
     call_record = storage.create_call_session(
         client_id=config.client_id,
         room_name=ctx.room.name,
@@ -148,6 +267,8 @@ async def entrypoint(ctx: agents.JobContext) -> None:
     state = CallContextState(
         call_session_id=call_record.id,
         caller_phone=caller_phone,
+        caller_name=returning_caller.caller_name if returning_caller else "",
+        last_lead_id=returning_caller.last_lead_id if returning_caller else None,
     )
     toolset = ReceptionistToolset(
         config=config,
@@ -167,20 +288,80 @@ async def entrypoint(ctx: agents.JobContext) -> None:
         tts=tts_inst,
         vad=vad_inst,
         aec_warmup_duration=0.0,
+        user_away_timeout=9.0,
+        tts_text_transforms=["filter_markdown", "filter_emoji", spoken_text_transform],
         turn_handling={
-            "endpointing": {"min_delay": 0.40, "max_delay": 1.2},
+            "endpointing": {"mode": "dynamic", "min_delay": 0.28, "max_delay": 1.1},
             "interruption": {
                 "enabled": profile.allow_interruptions,
+                "mode": "adaptive",
                 "min_duration": profile.min_interruption_duration,
+                "min_words": 1,
+                "resume_false_interruption": True,
+                "false_interruption_timeout": 1.5,
+                "backchannel_boundary": (1.0, 1.0),
             },
             "preemptive_generation": {
-                "enabled": False,
+                "enabled": True,
+                "preemptive_tts": True,
+                "max_speech_duration": 8.0,
+                "max_retries": 2,
             },
         },
     )
 
+    bg_audio: BackgroundAudioPlayer | None = None
+    away_prompted = False
+    away_hangup_handle: asyncio.TimerHandle | None = None
+    farewell_hangup_handle: asyncio.TimerHandle | None = None
+    caller_farewell_pending = False
+    caller_closing_pending = False
+
+    def _cancel_away_hangup() -> None:
+        nonlocal away_hangup_handle
+        if away_hangup_handle is not None:
+            away_hangup_handle.cancel()
+            away_hangup_handle = None
+
+    def _cancel_farewell_hangup() -> None:
+        nonlocal farewell_hangup_handle
+        if farewell_hangup_handle is not None:
+            farewell_hangup_handle.cancel()
+            farewell_hangup_handle = None
+
+    def _trigger_auto_hangup(reason: str) -> None:
+        if state.hangup_requested:
+            return
+        state.hangup_requested = True
+        state.hangup_reason = reason
+        if state.call_session_id:
+            storage.append_transcript(
+                call_session_id=state.call_session_id,
+                speaker="system",
+                content=f"Call ended automatically ({reason}).",
+            )
+        try:
+            session.shutdown(drain=True)
+        except Exception:
+            logger.debug("Skipping shutdown after session already closed", exc_info=True)
+
+    def _hangup_on_silence() -> None:
+        nonlocal away_hangup_handle
+        away_hangup_handle = None
+        if not away_prompted or state.hangup_requested:
+            return
+        try:
+            session.say(
+                f"Looks like the line went quiet. Feel free to call {config.agency.name} anytime, bye!",
+                allow_interruptions=False,
+            )
+        except Exception:
+            logger.debug("Skipping silence farewell after session closed", exc_info=True)
+        _trigger_auto_hangup("caller_silent_timeout")
+
     @session.on("conversation_item_added")
     def _on_conversation_item_added(event) -> None:
+        nonlocal caller_farewell_pending, caller_closing_pending, farewell_hangup_handle
         item = getattr(event, "item", None)
         if item is None:
             return
@@ -206,6 +387,29 @@ async def entrypoint(ctx: agents.JobContext) -> None:
                 "text": text,
             },
         )
+        if role == "user":
+            _cancel_farewell_hangup()
+            caller_farewell_pending = is_caller_farewell(text)
+            caller_closing_pending = caller_farewell_pending or is_caller_closing(text)
+            if caller_farewell_pending and not state.hangup_requested:
+                # Safety net if the LLM fails to respond or call end_call after explicit goodbye.
+                farewell_hangup_handle = asyncio.get_running_loop().call_later(
+                    6.0, lambda: _trigger_auto_hangup("caller_goodbye_timeout")
+                )
+        elif role == "assistant":
+            _cancel_farewell_hangup()
+            interrupted = bool(getattr(item, "interrupted", False))
+            if (
+                not interrupted
+                and not state.hangup_requested
+                and (
+                    caller_farewell_pending
+                    or (caller_closing_pending and is_agent_farewell(text))
+                )
+            ):
+                caller_farewell_pending = False
+                caller_closing_pending = False
+                _trigger_auto_hangup("caller_goodbye")
 
     @session.on("function_tools_executed")
     def _on_tools_executed(event) -> None:
@@ -233,8 +437,27 @@ async def entrypoint(ctx: agents.JobContext) -> None:
                 {"type": "agent_state", "state": str(state_val)},
             )
 
+    @session.on("user_state_changed")
+    def _on_user_state(event) -> None:
+        nonlocal away_prompted, away_hangup_handle
+        new_state = getattr(event, "new_state", None)
+        if new_state == "away" and not away_prompted:
+            away_prompted = True
+            session.say(random.choice(_AWAY_CHECKINS), allow_interruptions=True)
+            _cancel_away_hangup()
+            away_hangup_handle = asyncio.get_running_loop().call_later(
+                10.0, _hangup_on_silence
+            )
+        elif new_state in ("speaking", "listening"):
+            away_prompted = False
+            _cancel_away_hangup()
+
     @session.on("close")
     def _on_session_close(_event) -> None:
+        _cancel_away_hangup()
+        _cancel_farewell_hangup()
+        if bg_audio is not None:
+            asyncio.create_task(bg_audio.aclose())
         duration_sec = storage.complete_call_session(call_record.id)
         try:
             billing.record_call_duration(
@@ -249,14 +472,35 @@ async def entrypoint(ctx: agents.JobContext) -> None:
             )
         except Exception:
             logger.exception("Failed to record call usage for session %s", call_record.id)
+        if state.hangup_requested:
+            try:
+                ctx.delete_room()
+            except Exception:
+                logger.debug("Skipping room deletion after hangup", exc_info=True)
         logger.info("Closed call session %s for room %s", call_record.id, ctx.room.name)
 
     agent = RealEstateReceptionistAgent(
-        instructions=build_agent_instructions(config),
+        instructions=build_agent_instructions(
+            config,
+            caller_phone=caller_phone,
+            returning_caller=returning_caller,
+        ),
         tools=toolset.as_tools(),
     )
 
     await session.start(room=ctx.room, agent=agent)
+    try:
+        bg_audio = BackgroundAudioPlayer(
+            ambient_sound=AudioConfig(BuiltinAudioClip.OFFICE_AMBIENCE, volume=0.05),
+            thinking_sound=[
+                AudioConfig(BuiltinAudioClip.KEYBOARD_TYPING, volume=0.08, probability=0.45),
+            ],
+        )
+        await bg_audio.start(room=ctx.room, agent_session=session)
+    except Exception:
+        bg_audio = None
+        logger.debug("Skipping background ambience audio for room %s", ctx.room.name, exc_info=True)
+
     if billing.should_failover_inbound(config.client_id):
         await session.say(
             (
@@ -267,10 +511,15 @@ async def entrypoint(ctx: agents.JobContext) -> None:
             allow_interruptions=True,
         )
         return
-    await session.say(
-        f"Hi, thanks for calling {config.agency.name}, this is Kavya. How can I help you today?",
-        allow_interruptions=True,
-    )
+    if returning_caller is not None and returning_caller.caller_name:
+        first_name = returning_caller.caller_name.split()[0]
+        greeting = random.choice(_RETURNING_GREETINGS).format(
+            name=first_name,
+            agency=config.agency.name,
+        )
+    else:
+        greeting = random.choice(_OPENING_GREETINGS).format(agency=config.agency.name)
+    await session.say(greeting, allow_interruptions=True)
 
 
 if __name__ == "__main__":

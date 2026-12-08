@@ -71,3 +71,24 @@ def test_resolve_client_by_did_and_vertical_prompt(tmp_path: Path) -> None:
     clinic_prompt = build_agent_instructions(clinic_cfg)
     assert "patient reception coordinator" in clinic_prompt
     assert "RERA" not in clinic_prompt
+
+
+def test_build_agent_instructions_caller_id_and_returning_memory() -> None:
+    from ireceptionist.integrations import ReturningCallerProfile
+
+    cfg = load_client_config("darion_demo_realty", Path("configs/clients"))
+    profile = ReturningCallerProfile(
+        caller_name="Pawan Darivemula",
+        caller_phone="+917702856454",
+        preferred_locations=["Tellapur"],
+        asset_category="gated_villas",
+    )
+    prompt = build_agent_instructions(
+        cfg,
+        caller_phone="+917702856454",
+        returning_caller=profile,
+    )
+    assert "+917702856454" in prompt
+    assert "preferred number" in prompt
+    assert "Pawan Darivemula" in prompt
+    assert "DO NOT ask for their name again" in prompt

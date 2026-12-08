@@ -57,8 +57,8 @@ def build_stt(
 def _build_groq_instance(model: str, api_key: str) -> groq.LLM:
     kwargs: dict[str, Any] = {
         "model": model,
-        "temperature": 0.45,
-        "max_completion_tokens": 220,
+        "temperature": 0.6,
+        "max_completion_tokens": 160,
         "max_retries": 0,
     }
     if model.startswith("openai/gpt-oss"):
@@ -76,8 +76,8 @@ def build_llm(profile: VoicePipelineProfile, settings: AppSettings) -> Any:
             model=model,
             base_url="https://api.sarvam.ai/v1",
             api_key=settings.sarvam_api_key,
-            temperature=0.5,
-            max_completion_tokens=160,
+            temperature=0.65,
+            max_completion_tokens=150,
         )
 
     if provider == "groq":
@@ -96,8 +96,8 @@ def build_llm(profile: VoicePipelineProfile, settings: AppSettings) -> Any:
     if provider == "openai":
         kwargs = {
             "model": profile.llm_model or settings.openai_model,
-            "temperature": 0.45,
-            "max_completion_tokens": 220,
+            "temperature": 0.6,
+            "max_completion_tokens": 160,
         }
         if settings.openai_api_key:
             kwargs["api_key"] = settings.openai_api_key
@@ -116,15 +116,16 @@ def build_tts(profile: VoicePipelineProfile, settings: AppSettings) -> Any:
             "speaker": profile.tts_voice or (
                 "simran_en_conversation" if model == "bulbul:v4-flash" else "priya"
             ),
-            "pace": 1.02,
+            "pace": 1.03,
+            "temperature": 0.72,
         }
         if model == "bulbul:v4-flash":
             kwargs.update(
                 {
                     "output_audio_codec": "linear16",
-                    "speech_sample_rate": 16000,
+                    "speech_sample_rate": 22050,
                     "min_buffer_size": 30,
-                    "max_chunk_length": 120,
+                    "max_chunk_length": 110,
                     "enable_preprocessing": True,
                 }
             )
@@ -160,4 +161,11 @@ def build_tts(profile: VoicePipelineProfile, settings: AppSettings) -> Any:
 
 
 def build_vad() -> silero.VAD:
-    return silero.VAD.load()
+    # Tighter silence window cuts dead-air latency while higher activation threshold filters background hum.
+    return silero.VAD.load(
+        min_speech_duration=0.08,
+        min_silence_duration=0.30,
+        prefix_padding_duration=0.45,
+        activation_threshold=0.55,
+        deactivation_threshold=0.40,
+    )

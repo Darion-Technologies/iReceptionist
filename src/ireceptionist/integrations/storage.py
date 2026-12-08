@@ -133,6 +133,42 @@ class SiteVisitBookingRecord:
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
 
+@dataclass
+class ReturningCallerProfile:
+    """Resolved memory for a caller recognized by inbound phone number."""
+
+    caller_name: str
+    caller_phone: str
+    last_lead_id: str | None = None
+    preferred_locations: list[str] = field(default_factory=list)
+    asset_category: str = ""
+    budget_max_inr: int | None = None
+    upcoming_booking: SiteVisitBookingRecord | None = None
+
+
+_PLACEHOLDER_VALUES = frozenset(
+    {
+        "",
+        "not provided",
+        "not shared",
+        "unknown",
+        "n/a",
+        "na",
+        "none",
+        "null",
+        "prospective buyer",
+        "caller",
+        "anonymous",
+        "[redacted]",
+    }
+)
+
+
+def is_placeholder_value(value: str | None) -> bool:
+    """Return True when a model-supplied name/phone is empty or a placeholder."""
+    return (value or "").strip().lower() in _PLACEHOLDER_VALUES
+
+
 class CallStorage:
     """Persists call sessions, transcripts, qualified leads, and site visit bookings."""
 
@@ -1017,6 +1053,66 @@ class CallStorage:
         if a == b:
             return True
         return len(a) >= 10 and len(b) >= 10 and a[-10:] == b[-10:]
+
+    def find_returning_caller(
+        self, client_id: str, phone: str
+    ) -> ReturningCallerProfile | None:
+        """Look up the most recent saved caller name and context for an inbound phone number."""
+        if is_placeholder_value(phone):
+            return None
+
+        matching_sessions = [
+            s
+            for s in self.list_call_sessions(client_id=client_id)
+            if self._phone_matches(s.caller_number, phone)
+        ]
+        matching_session_ids = {s.id for s in matching_sessions}
+
+        matching_leads = [
+            lead
+            for lead in self.list_leads(client_id=client_id)
+            if self._phone_matches(lead.caller_phone, phone)
+            or (lead.call_session_id and lead.call_session_id in matching_session_ids)
+        ]
+        if not matching_leads:
+            return None
+
+        named_lead = next(
+            (ld for ld in matching_leads if not is_placeholder_value(ld.caller_name)),
+            None,
+        )
+        if named_lead is None:
+            return None
+
+        latest_lead = matching_leads[0]
+        lead_ids = {ld.id for ld in matching_leads}
+        now_utc = datetime.now(UTC)
+        upcoming_booking = next(
+            (
+                bk
+                for bk in sorted(
+                    self.list_bookings(client_id=client_id),
+                    key=lambda item: item.scheduled_start,
+                )
+                if bk.confirmation_status != "cancelled"
+                and bk.scheduled_start >= now_utc
+                and (
+                    bk.lead_id in lead_ids
+                    or (bk.call_session_id and bk.call_session_id in matching_session_ids)
+                )
+            ),
+            None,
+        )
+
+        return ReturningCallerProfile(
+            caller_name=named_lead.caller_name.strip(),
+            caller_phone=phone.strip(),
+            last_lead_id=latest_lead.id,
+            preferred_locations=list(latest_lead.preferred_locations or []),
+            asset_category=latest_lead.asset_category or "",
+            budget_max_inr=latest_lead.budget_max_inr,
+            upcoming_booking=upcoming_booking,
+        )
 
     def export_caller_data(self, client_id: str, phone: str) -> dict[str, Any]:
         """Export all stored call sessions, leads, bookings, and transcripts for one caller phone."""

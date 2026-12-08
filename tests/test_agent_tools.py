@@ -9,7 +9,14 @@ from ireceptionist.agent import (
     ReceptionistToolset,
     evaluate_qualification,
 )
-from ireceptionist.agent.pipeline import build_llm, build_stt, build_tts
+from ireceptionist.agent.pipeline import build_llm, build_stt, build_tts, build_vad
+from ireceptionist.agent.voice_agent import (
+    is_agent_farewell,
+    is_caller_closing,
+    is_caller_farewell,
+    normalize_spoken_text,
+    spoken_text_transform,
+)
 from ireceptionist.config import build_agent_instructions, load_client_config
 from ireceptionist.integrations import CalendarService, CallStorage, MessagingDispatcher
 from ireceptionist.settings import AppSettings
@@ -174,3 +181,166 @@ def test_pipeline_factory_instantiates_plugins() -> None:
     assert build_stt(alt, settings) is not None
     assert build_llm(alt, settings) is not None
     assert build_tts(alt, settings) is not None
+    assert build_vad() is not None
+
+
+def test_normalize_spoken_text_indian_units() -> None:
+    assert normalize_spoken_text("₹1.45 Cr for a 4BHK, 2400 sq ft") == (
+        "1.45 crores for a 4 B H K, 2400 square feet"
+    )
+    assert normalize_spoken_text("₹48 Lakhs, 200 sq yds, HMDA approved") == (
+        "48 lakhs, 200 square yards, H M D A approved"
+    )
+
+
+@pytest.mark.asyncio
+async def test_spoken_text_transform_handles_chunk_boundaries() -> None:
+    async def _chunks():
+        for part in ["It is ₹1.45 ", "Cr for 2400 ", "sq ft and 3 ", "BHK."]:
+            yield part
+
+    collected = "".join([out async for out in spoken_text_transform(_chunks())])
+    assert collected == "It is 1.45 crores for 2400 square feet and 3 B H K."
+
+
+@pytest.mark.asyncio
+async def test_end_call_hangup_behavior() -> None:
+    cfg = load_client_config("darion_demo_realty", Path("configs/clients"))
+    storage = CallStorage()
+    call_rec = storage.create_call_session(
+        client_id=cfg.client_id,
+        room_name="hangup-room-1",
+        caller_number="+919900112233",
+    )
+    calendar = CalendarService(timezone=cfg.agency.timezone)
+    messaging = MessagingDispatcher(provider="dry_run")
+
+    class _FakeSession:
+        def __init__(self) -> None:
+            self.said: list[tuple[str, bool]] = []
+            self.shutdown_drain: list[bool] = []
+
+        def say(self, text: str, *, allow_interruptions: bool = True) -> None:
+            self.said.append((text, allow_interruptions))
+
+        def shutdown(self, *, drain: bool = True) -> None:
+            self.shutdown_drain.append(drain)
+
+    class _FakeCtx:
+        def __init__(self, chat_items: list[object]) -> None:
+            self.session = _FakeSession()
+            self.speech_handle = type("Speech", (), {"chat_items": chat_items})()
+            self.waited = False
+
+        async def wait_for_playout(self) -> None:
+            self.waited = True
+
+    # Case 1: Model calls end_call without prior spoken text -> queues farewell + drains
+    state1 = CallContextState(call_session_id=call_rec.id, caller_phone="+919900112233")
+    tools1 = {
+        t.info.name: t
+        for t in ReceptionistToolset(
+            config=cfg,
+            storage=storage,
+            calendar=calendar,
+            messaging=messaging,
+            state=state1,
+        ).as_tools()
+    }
+    ctx1 = _FakeCtx(chat_items=[])
+    res1 = json.loads(
+        await tools1["end_call"](
+            ctx1, reason="caller_goodbye", farewell_message="Take care, bye!"
+        )
+    )
+    assert res1 == {"status": "hanging_up", "reason": "caller_goodbye"}
+    assert state1.hangup_requested is True
+    assert ctx1.waited is True
+    assert ctx1.session.said == [("Take care, bye!", False)]
+    assert ctx1.session.shutdown_drain == [True]
+
+    # Case 2: Model already spoke goodbye in the turn -> skips duplicate say, drains & closes
+    state2 = CallContextState(call_session_id=call_rec.id, caller_phone="+919900112233")
+    tools2 = {
+        t.info.name: t
+        for t in ReceptionistToolset(
+            config=cfg,
+            storage=storage,
+            calendar=calendar,
+            messaging=messaging,
+            state=state2,
+        ).as_tools()
+    }
+    spoken_msg = type("Msg", (), {"role": "assistant", "text_content": "Thanks, bye!"})()
+    ctx2 = _FakeCtx(chat_items=[spoken_msg])
+    res2 = json.loads(await tools2["end_call"](ctx2, reason="completed"))
+    assert res2 == {"status": "hanging_up", "reason": "completed"}
+    assert ctx2.session.said == []
+    assert ctx2.session.shutdown_drain == [True]
+
+
+def test_farewell_detection_from_real_call_patterns() -> None:
+    assert is_caller_farewell("Okay okay. Okay, thank you. Okay, thank you. Bye.") is True
+    assert is_caller_farewell("Okay, thank you, bye.") is True
+    assert is_caller_farewell("సరే బై") is True
+    assert is_caller_farewell("Bye, what is the price?") is False
+    assert is_caller_closing("No no no, thank you.") is True
+    assert is_caller_closing("Okay thank you, what about Tellapur?") is False
+    assert (
+        is_agent_farewell("సరే, సరే. మీకు ఎప్పుడు కావాలన్నా మళ్ళీ call చేయండి. Bye!")
+        is True
+    )
+    assert (
+        is_agent_farewell("You're welcome Pawan గారు, రేపు కలుద్దాం. Have a great day!")
+        is True
+    )
+    assert is_agent_farewell("Sure, would you like to visit tomorrow?") is False
+
+
+@pytest.mark.asyncio
+async def test_placeholder_guard_and_returning_caller_memory(tmp_path: Path) -> None:
+    cfg = load_client_config("darion_demo_realty", Path("configs/clients"))
+    storage = CallStorage(sqlite_path=str(tmp_path / "memory.db"))
+    first_call = storage.create_call_session(
+        client_id=cfg.client_id,
+        room_name="call-sip-1",
+        caller_number="+917702856454",
+    )
+    calendar = CalendarService(timezone=cfg.agency.timezone)
+    messaging = MessagingDispatcher(provider="dry_run")
+    state = CallContextState(
+        call_session_id=first_call.id,
+        caller_phone="+917702856454",
+    )
+    tools = {
+        t.info.name: t
+        for t in ReceptionistToolset(
+            config=cfg,
+            storage=storage,
+            calendar=calendar,
+            messaging=messaging,
+            state=state,
+        ).as_tools()
+    }
+
+    # Placeholder phone/name must fall back to caller ID rather than storing "Not provided".
+    await tools["record_qualified_lead"](
+        None,
+        caller_name="Pawan Darivemula",
+        caller_phone="Not provided",
+        budget_max_inr=25_000_000,
+        preferred_locations=["Tellapur"],
+        asset_category="gated_villas",
+        acquisition_timeline="immediate_0_3_months",
+    )
+    assert state.caller_phone == "+917702856454"
+
+    # Next call from the same number remembers the caller's name & prior interest.
+    returning = storage.find_returning_caller(cfg.client_id, "7702856454")
+    assert returning is not None
+    assert returning.caller_name == "Pawan Darivemula"
+    assert returning.preferred_locations == ["Tellapur"]
+
+    # After DPDP erasure, placeholder "[redacted]" must not be recalled.
+    storage.erase_caller_pii(cfg.client_id, "+917702856454")
+    assert storage.find_returning_caller(cfg.client_id, "+917702856454") is None
