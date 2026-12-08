@@ -57,14 +57,14 @@ _SPOKEN_PATTERNS: list[tuple[re.Pattern[str], str]] = [
 ]
 
 _OPENING_GREETINGS = (
-    "Hi, thanks for calling {agency}, Kavya here. How can I help?",
-    "Hello, {agency}, this is Kavya speaking. How can I help you today?",
-    "Hi there, thanks for calling {agency}, I'm Kavya. How can I help?",
+    "Hi, thanks for calling {agency}, Kavya here! How can I help you today?",
+    "Hello, warm welcome to {agency} — this is Kavya speaking. What can I help you explore today?",
+    "Hi there, thanks for calling {agency}, Kavya here. How can I look after you today?",
 )
 
 _RETURNING_GREETINGS = (
-    "Hi {name}, welcome back to {agency}, Kavya here. How can I help you today?",
-    "Hello {name}! Good to hear from you again, this is Kavya at {agency}. What can I help with?",
+    "Hi {name}, lovely to hear from you again! Welcome back to {agency}, Kavya here — how can I help today?",
+    "Hello {name}, welcome back to {agency}! Kavya speaking — what can I take care of for you today?",
 )
 
 _AWAY_CHECKINS = (
@@ -75,22 +75,26 @@ _AWAY_CHECKINS = (
 _CALLER_FAREWELL_RE = re.compile(
     r"(?:\b(?:bye(?:\s+bye)?|goodbye|good\s+bye|see\s+you|talk\s+(?:to\s+you\s+)?later|"
     r"catch\s+you\s+later|have\s+a\s+(?:good|great)\s+day|take\s+care)\b|"
-    r"బై(?:\s*బై)?|బాయ్|ఉంటాను|మళ్ళీ\s+కాల్\s+చేస్తా|మళ్ళీ\s+మాట్లాడుతా|"
-    r"बाय|चलता\s+हूँ|चलती\s+हूँ|फिर\s+बात\s+करते\s+हैं)",
+    r"బై(?:\s*బై)?|బాయ్|ఉంటానండీ|ఉంటాను|మళ్ళీ\s+కాల్\s+చేస్తా|మళ్ళీ\s+మాట్లాడుతా|"
+    r"बाय|चलता\s+हूँ|चलती\s+हूँ|फिर\s+बात\s+करते\s+हैं|नमस्ते\s+जी)",
     re.IGNORECASE,
 )
 
 _CALLER_CLOSING_RE = re.compile(
     r"(?:\b(?:that'?s\s+all|nothing\s+else|no\s+more\s+questions|all\s+set|"
     r"we'?re\s+done|i'?m\s+(?:good|done)|no(?:[\s,]+no)*[\s,]+(?:thank\s+you|thanks)|"
-    r"okay[\s,]+(?:thank\s+you|thanks)|ok[\s,]+(?:thank\s+you|thanks))\b)",
+    r"okay[\s,]+(?:thank\s+you|thanks)|ok[\s,]+(?:thank\s+you|thanks)|"
+    r"thank\s+you(?:\s+so\s+much)?|thanks(?:\s+a\s+lot)?)\b|"
+    r"సరే\s+అండీ|థాంక్యూ|థాంక్స్|లేదు\s+అండీ|అంతే\s+అండీ|"
+    r"ठीक\s+है\s+जी|धन्यवाद|शुक्रिया|बस\s+इतना\s+ही)",
     re.IGNORECASE,
 )
 
 _AGENT_FAREWELL_RE = re.compile(
-    r"(?:\b(?:bye|goodbye|take\s+care|have\s+a\s+(?:good|great)\s+day|"
-    r"talk\s+soon|speak\s+soon)\b|"
-    r"బై|మళ్ళీ\s+(?:call|కాల్)\s+చేయండి|వెళ్ళిరండి|फिर\s+कॉल\s+कीजिए|बाय)",
+    r"(?:\b(?:bye|goodbye|take\s+care|have\s+a\s+(?:good|great|wonderful)\s+day|"
+    r"talk\s+soon|speak\s+soon|lovely\s+speaking\s+with\s+you)\b|"
+    r"బై|మళ్ళీ\s+(?:call|కాల్)\s+చేయండి|వెళ్ళిరండి|చాలా\s+సంతోషం|"
+    r"फिर\s+कॉल\s+(?:कीजिए|कीजियेगा)|बाय|अच्छा\s+लगा)",
     re.IGNORECASE,
 )
 
@@ -473,10 +477,14 @@ async def entrypoint(ctx: agents.JobContext) -> None:
         except Exception:
             logger.exception("Failed to record call usage for session %s", call_record.id)
         if state.hangup_requested:
-            try:
-                ctx.delete_room()
-            except Exception:
-                logger.debug("Skipping room deletion after hangup", exc_info=True)
+            async def _delayed_delete_room() -> None:
+                await asyncio.sleep(0.45)
+                try:
+                    ctx.delete_room()
+                except Exception:
+                    logger.debug("Skipping room deletion after hangup", exc_info=True)
+
+            asyncio.create_task(_delayed_delete_room())
         logger.info("Closed call session %s for room %s", call_record.id, ctx.room.name)
 
     agent = RealEstateReceptionistAgent(

@@ -114,7 +114,7 @@ def build_tts(profile: VoicePipelineProfile, settings: AppSettings) -> Any:
             "model": model,
             "target_language_code": profile.tts_language or "en-IN",
             "speaker": profile.tts_voice or (
-                "simran_en_conversation" if model == "bulbul:v4-flash" else "priya"
+                "simran_en_sales" if model == "bulbul:v4-flash" else "priya"
             ),
             "pace": 1.03,
             "temperature": 0.72,

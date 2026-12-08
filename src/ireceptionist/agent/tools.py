@@ -475,14 +475,19 @@ class ReceptionistToolset:
 
         if tts is not None and hasattr(tts, "update_options"):
             flash_speakers = {
-                "en-IN": config.voice_pipeline.tts_voice or "simran_en_conversation",
-                "te-IN": "kavitha_te_conversation",
-                "hi-IN": "kavya_hi_conversational",
+                "en-IN": config.voice_pipeline.tts_voice or "simran_en_sales",
+                "te-IN": "pooja_te_conversation",
+                "hi-IN": "simran_hi_sales",
+            }
+            flash_prosody: dict[str, dict[str, float]] = {
+                "en-IN": {"pace": 1.03, "pitch": 0.0, "loudness": 1.0, "temperature": 0.72},
+                "te-IN": {"pace": 1.08, "pitch": 0.08, "loudness": 1.20, "temperature": 0.82},
+                "hi-IN": {"pace": 1.03, "pitch": 0.0, "loudness": 1.05, "temperature": 0.75},
             }
             v3_speakers = {
                 "en-IN": config.voice_pipeline.tts_voice or "priya",
-                "te-IN": "kavitha",
-                "hi-IN": "kavya",
+                "te-IN": "pooja",
+                "hi-IN": "simran",
             }
 
             @function_tool
@@ -501,10 +506,13 @@ class ReceptionistToolset:
                     flash_speakers if model_name == "bulbul:v4-flash" else v3_speakers
                 )
                 speaker = speaker_map[language_code]
-                tts.update_options(
-                    target_language_code=language_code,
-                    speaker=speaker,
-                )
+                update_kwargs: dict[str, Any] = {
+                    "target_language_code": language_code,
+                    "speaker": speaker,
+                }
+                if model_name == "bulbul:v4-flash":
+                    update_kwargs.update(flash_prosody[language_code])
+                tts.update_options(**update_kwargs)
                 return json.dumps(
                     {
                         "language_code": language_code,

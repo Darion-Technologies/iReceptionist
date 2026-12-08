@@ -344,3 +344,34 @@ async def test_placeholder_guard_and_returning_caller_memory(tmp_path: Path) -> 
     # After DPDP erasure, placeholder "[redacted]" must not be recalled.
     storage.erase_caller_pii(cfg.client_id, "+917702856454")
     assert storage.find_returning_caller(cfg.client_id, "+917702856454") is None
+
+
+@pytest.mark.asyncio
+async def test_switch_language_telugu_prosody_and_multilingual_farewells() -> None:
+    cfg = load_client_config("darion_demo_realty", Path("configs/clients"))
+    settings = AppSettings(sarvam_api_key="test-sarvam")
+    tts_inst = build_tts(cfg.voice_pipeline, settings)
+    tools = {
+        t.info.name: t
+        for t in ReceptionistToolset(
+            config=cfg,
+            storage=CallStorage(),
+            calendar=CalendarService(timezone=cfg.agency.timezone),
+            messaging=MessagingDispatcher(provider="dry_run"),
+            state=CallContextState(),
+            tts=tts_inst,
+        ).as_tools()
+    }
+    te_res = json.loads(await tools["switch_language"](None, language_code="te-IN"))
+    assert te_res == {"language_code": "te-IN", "speaker": "pooja_te_conversation"}
+    assert tts_inst._opts.pace == 1.08
+    assert tts_inst._opts.pitch == 0.08
+    assert tts_inst._opts.loudness == 1.2
+
+    hi_res = json.loads(await tools["switch_language"](None, language_code="hi-IN"))
+    assert hi_res == {"language_code": "hi-IN", "speaker": "simran_hi_sales"}
+
+    assert is_caller_farewell("సరే ఉంటానండీ") is True
+    assert is_caller_closing("సరే అండీ థాంక్యూ") is True
+    assert is_caller_closing("ठीक है जी धन्यवाद") is True
+    assert is_agent_farewell("చాలా సంతోషం అండీ, take care, bye అండీ!") is True

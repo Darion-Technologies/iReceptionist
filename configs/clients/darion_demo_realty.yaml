@@ -19,7 +19,7 @@ voice_pipeline:
   llm_model: sarvam-105b-conversations
   tts_provider: sarvam
   tts_model: bulbul:v4-flash
-  tts_voice: simran_en_conversation
+  tts_voice: simran_en_sales
   tts_language: en-IN
   min_interruption_duration: 0.35
   allow_interruptions: true
