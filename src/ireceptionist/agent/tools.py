@@ -4,16 +4,20 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any, Literal
+from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from livekit.agents import RunContext, function_tool
 
+from ireceptionist.api.auth_routes import create_visit_manage_token
 from ireceptionist.config.loader import format_inr_lakhs
 from ireceptionist.config.schema import ClientConfig
 from ireceptionist.integrations import CalendarService, CallStorage, MessagingDispatcher
 from ireceptionist.integrations.billing_storage import BillingStorage
 from ireceptionist.integrations.storage import QualificationStatus
+from ireceptionist.settings import AppSettings
 
 
 @dataclass
@@ -74,6 +78,7 @@ class ReceptionistToolset:
         tts: Any = None,
         billing: BillingStorage | None = None,
         app_env: str = "development",
+        settings: AppSettings | None = None,
     ) -> None:
         self._config = config
         self._storage = storage
@@ -83,6 +88,7 @@ class ReceptionistToolset:
         self._tts = tts
         self._billing = billing
         self._app_env = app_env
+        self._settings = settings
 
     def as_tools(self) -> list[Any]:
         config = self._config
@@ -93,6 +99,7 @@ class ReceptionistToolset:
         tts = self._tts
         billing = self._billing
         app_env = self._app_env
+        settings = self._settings
 
         @function_tool
         async def record_qualified_lead(
@@ -219,6 +226,21 @@ class ReceptionistToolset:
             except ValueError:
                 return json.dumps({"error": "Invalid visit_start_iso timestamp."})
 
+            tz = ZoneInfo(config.agency.timezone)
+            if start_dt.tzinfo is None:
+                start_dt = start_dt.replace(tzinfo=tz)
+            end_dt = start_dt + timedelta(minutes=config.integrations.visit_duration_minutes)
+
+            for existing_b in storage.list_bookings(client_id=config.client_id):
+                if existing_b.confirmation_status == "cancelled":
+                    continue
+                b_start = existing_b.scheduled_start.astimezone(tz)
+                b_end = existing_b.scheduled_end.astimezone(tz)
+                if b_start < end_dt and b_end > start_dt:
+                    return json.dumps(
+                        {"error": "Requested slot is already booked for this agency."}
+                    )
+
             final_name = (
                 prospect_name.strip() or state.caller_name or "Prospective Buyer"
             )
@@ -240,6 +262,12 @@ class ReceptionistToolset:
             visit_time_display = cal_result.start.strftime(
                 "%d %b %Y, %I:%M %p"
             ).replace(" 0", " ")
+            booking_id = str(uuid4())
+            manage_url = ""
+            if settings is not None and settings.public_base_url.strip():
+                manage_token = create_visit_manage_token(booking_id, settings)
+                base_url = settings.public_base_url.strip().rstrip("/")
+                manage_url = f"{base_url}/visit/{booking_id}?token={manage_token}"
             report = await messaging.send_visit_confirmations(
                 agency_name=config.agency.name,
                 project_name=project_name,
@@ -249,6 +277,7 @@ class ReceptionistToolset:
                 agent_name=config.agency.failover_agent_name,
                 agent_phone=config.agency.failover_agent_phone,
                 calendar_link=cal_result.html_link,
+                manage_url=manage_url,
                 webhook_url=config.integrations.notification_webhook_url,
                 whatsapp_enabled=config.integrations.whatsapp_enabled,
                 sms_enabled=config.integrations.sms_enabled,
@@ -264,6 +293,7 @@ class ReceptionistToolset:
                 call_session_id=state.call_session_id,
                 whatsapp_dispatched=report.whatsapp_sent,
                 sms_dispatched=report.sms_sent,
+                booking_id=booking_id,
             )
             provider = getattr(messaging, "_provider", "dry_run")
             if billing is not None and not (provider == "dry_run" and app_env.lower() == "production"):

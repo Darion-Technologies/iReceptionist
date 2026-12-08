@@ -13,7 +13,11 @@ from livekit.agents import Agent, AgentSession
 
 from ireceptionist.agent.pipeline import build_llm, build_stt, build_tts, build_vad
 from ireceptionist.agent.tools import CallContextState, ReceptionistToolset
-from ireceptionist.config import build_agent_instructions, load_client_config
+from ireceptionist.config import (
+    build_agent_instructions,
+    load_client_config,
+    resolve_client_by_did,
+)
 from ireceptionist.integrations import CalendarService, CallStorage, MessagingDispatcher
 from ireceptionist.integrations.billing_storage import BillingStorage
 from ireceptionist.settings import get_settings
@@ -42,6 +46,15 @@ def _extract_caller_phone(ctx: agents.JobContext) -> str:
             return str(phone)
         if participant.identity.startswith("+"):
             return participant.identity
+    return ""
+
+
+def _extract_called_did(ctx: agents.JobContext) -> str:
+    for participant in ctx.room.remote_participants.values():
+        attrs = getattr(participant, "attributes", {}) or {}
+        did = attrs.get("sip.trunkPhoneNumber") or attrs.get("sip.to")
+        if did:
+            return str(did)
     return ""
 
 
@@ -77,12 +90,6 @@ def _publish_room_event(ctx: agents.JobContext, payload: dict[str, Any]) -> None
 async def entrypoint(ctx: agents.JobContext) -> None:
     settings = get_settings()
     job_meta = _parse_job_metadata(ctx)
-    target_client_id = str(job_meta.get("client_id") or settings.active_client_id)
-    config = load_client_config(target_client_id, settings.client_configs_dir)
-
-    requested_lang = job_meta.get("language")
-    if isinstance(requested_lang, str) and requested_lang in {"en-IN", "te-IN", "hi-IN"}:
-        config.voice_pipeline.tts_language = requested_lang
 
     storage = CallStorage(
         database_url=settings.database_url,
@@ -91,13 +98,6 @@ async def entrypoint(ctx: agents.JobContext) -> None:
     billing = BillingStorage(
         database_url=settings.database_url,
         sqlite_path=str(settings.sqlite_db_path),
-    )
-    calendar = CalendarService(
-        credentials_file=config.integrations.google_credentials_file
-        or settings.google_calendar_credentials_file,
-        default_calendar_id=config.integrations.google_calendar_id
-        or settings.google_calendar_default_id,
-        timezone=config.agency.timezone,
     )
     messaging = MessagingDispatcher(
         provider=settings.messaging_provider,
@@ -113,12 +113,32 @@ async def entrypoint(ctx: agents.JobContext) -> None:
     await ctx.connect()
     await ctx.wait_for_participant()
 
+    called_did = _extract_called_did(ctx) or settings.plivo_did_number or settings.exotel_did_number
+    if job_meta.get("client_id"):
+        config = load_client_config(str(job_meta["client_id"]), settings.client_configs_dir)
+    else:
+        config = resolve_client_by_did(
+            called_did, settings.client_configs_dir, settings.active_client_id
+        )
+
+    requested_lang = job_meta.get("language")
+    if isinstance(requested_lang, str) and requested_lang in {"en-IN", "te-IN", "hi-IN"}:
+        config.voice_pipeline.tts_language = requested_lang
+
+    calendar = CalendarService(
+        credentials_file=config.integrations.google_credentials_file
+        or settings.google_calendar_credentials_file,
+        default_calendar_id=config.integrations.google_calendar_id
+        or settings.google_calendar_default_id,
+        timezone=config.agency.timezone,
+    )
+
     caller_phone = _extract_caller_phone(ctx)
     call_record = storage.create_call_session(
         client_id=config.client_id,
         room_name=ctx.room.name,
         caller_number=caller_phone,
-        called_did=settings.plivo_did_number or settings.exotel_did_number,
+        called_did=called_did,
     )
 
     profile = config.voice_pipeline
@@ -138,6 +158,7 @@ async def entrypoint(ctx: agents.JobContext) -> None:
         tts=tts_inst,
         billing=billing,
         app_env=settings.app_env,
+        settings=settings,
     )
 
     session = AgentSession(

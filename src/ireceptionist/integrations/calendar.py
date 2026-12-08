@@ -67,6 +67,15 @@ class CalendarService:
             )
             if creds.expired and creds.refresh_token:
                 creds.refresh(Request())
+                raw["token"] = creds.token
+                if creds.expiry:
+                    raw["expiry"] = creds.expiry.isoformat()
+                try:
+                    Path(self._credentials_file).write_text(
+                        json.dumps(raw, indent=2), encoding="utf-8"
+                    )
+                except OSError:
+                    pass
         return build("calendar", "v3", credentials=creds, cache_discovery=False)
 
     def fetch_busy_intervals(

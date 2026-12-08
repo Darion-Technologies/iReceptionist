@@ -109,6 +109,27 @@ async def test_receptionist_toolset_end_to_end() -> None:
     assert len(storage.list_bookings(cfg.client_id)) == 1
     assert len(messaging.sent_messages) == 4
 
+    # Local DB overlap check blocks double booking even on a fresh CalendarService
+    fresh_toolset = ReceptionistToolset(
+        config=cfg,
+        storage=storage,
+        calendar=CalendarService(timezone=cfg.agency.timezone),
+        messaging=messaging,
+        state=state,
+    )
+    fresh_tools = {t.info.name: t for t in fresh_toolset.as_tools()}
+    overlap_res = json.loads(
+        await fresh_tools["book_site_visit"](
+            None,
+            project_name="Darion Meadows",
+            visit_start_iso=first_slot_iso,
+            prospect_name="Second Caller",
+            prospect_phone="+919900112244",
+        )
+    )
+    assert "error" in overlap_res
+    assert len(storage.list_bookings(cfg.client_id)) == 1
+
     esc_res = json.loads(
         await tools_by_name["request_human_callback"](
             None,

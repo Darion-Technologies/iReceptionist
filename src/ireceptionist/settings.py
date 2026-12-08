@@ -19,6 +19,7 @@ class AppSettings(BaseSettings):
     log_level: str = "INFO"
     api_host: str = "0.0.0.0"
     api_port: int = 8000
+    public_base_url: str = ""
     active_client_id: str = "darion_demo_realty"
     client_configs_dir: Path = Path("configs/clients")
 

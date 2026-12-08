@@ -3,10 +3,13 @@ from pathlib import Path
 import pytest
 
 from ireceptionist.config import (
+    ClientConfig,
     ClientConfigNotFoundError,
     build_agent_instructions,
     format_inr_lakhs,
     load_client_config,
+    resolve_client_by_did,
+    save_client_config,
 )
 
 
@@ -38,3 +41,33 @@ def test_build_agent_instructions_includes_inventory_and_guardrails() -> None:
     assert "record_qualified_lead" in prompt
     assert "check_calendar_availability" in prompt
     assert "book_site_visit" in prompt
+
+
+def test_resolve_client_by_did_and_vertical_prompt(tmp_path: Path) -> None:
+    base_cfg = load_client_config("darion_demo_realty", Path("configs/clients"))
+    save_client_config(base_cfg, tmp_path)
+
+    clinic_cfg = ClientConfig.model_validate(
+        {
+            "client_id": "careplus_clinic",
+            "vertical": "clinic",
+            "agency": {
+                "name": "CarePlus Dental",
+                "city": "Bengaluru",
+                "failover_agent_name": "Dr. Rao",
+                "failover_agent_phone": "+919845001122",
+            },
+            "integrations": {"telephony_did": "+918041112233"},
+        }
+    )
+    save_client_config(clinic_cfg, tmp_path)
+
+    matched = resolve_client_by_did("8041112233", tmp_path, "darion_demo_realty")
+    assert matched.client_id == "careplus_clinic"
+
+    unmatched = resolve_client_by_did("+914099999999", tmp_path, "darion_demo_realty")
+    assert unmatched.client_id == "darion_demo_realty"
+
+    clinic_prompt = build_agent_instructions(clinic_cfg)
+    assert "patient reception coordinator" in clinic_prompt
+    assert "RERA" not in clinic_prompt

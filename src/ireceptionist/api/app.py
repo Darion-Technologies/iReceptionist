@@ -52,6 +52,7 @@ from ireceptionist.config import (
     ClientConfigNotFoundError,
     list_client_configs,
     load_client_config,
+    resolve_client_by_did,
     save_client_config,
 )
 from ireceptionist.integrations import CalendarService, CallStorage, MessagingDispatcher
@@ -530,7 +531,6 @@ def create_app() -> FastAPI:
     def plivo_inbound_webhook(
         request: Request,
         settings: SettingsDep,
-        config: ClientConfigDep,
         storage: StorageDep,
         From: str = Form(default=""),
         To: str = Form(default=""),
@@ -564,6 +564,15 @@ def create_app() -> FastAPI:
                 detail="LIVEKIT_SIP_TRUNK_URI is not configured.",
             )
 
+        try:
+            config = resolve_client_by_did(
+                To or settings.plivo_did_number,
+                settings.client_configs_dir,
+                settings.active_client_id,
+            )
+        except ClientConfigNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
         room_name = f"plivo-{CallUUID or 'inbound'}"
         storage.create_call_session(
             client_id=config.client_id,
@@ -583,7 +592,6 @@ def create_app() -> FastAPI:
     def exotel_inbound_webhook(
         request: Request,
         settings: SettingsDep,
-        config: ClientConfigDep,
         storage: StorageDep,
         From: str = Query(default=""),
         To: str = Query(default=""),
@@ -616,6 +624,15 @@ def create_app() -> FastAPI:
                 status_code=503,
                 detail="LIVEKIT_SIP_TRUNK_URI is not configured.",
             )
+
+        try:
+            config = resolve_client_by_did(
+                To or settings.exotel_did_number,
+                settings.client_configs_dir,
+                settings.active_client_id,
+            )
+        except ClientConfigNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
         room_name = f"exotel-{CallSid or 'inbound'}"
         storage.create_call_session(

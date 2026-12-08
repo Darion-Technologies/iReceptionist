@@ -60,6 +60,7 @@ class FAQItem(BaseModel):
 class ClientIntegrations(BaseModel):
     google_calendar_id: str = "primary"
     google_credentials_file: str = ""
+    telephony_did: str = ""
     visit_duration_minutes: int = Field(default=45, ge=15, le=180)
     slot_window_start_hour: int = Field(default=10, ge=0, le=23)
     slot_window_end_hour: int = Field(default=18, ge=1, le=23)
