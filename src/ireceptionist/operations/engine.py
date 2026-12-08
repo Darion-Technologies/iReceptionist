@@ -198,15 +198,17 @@ def cancel_workflow_run(client_id: str, workflow_id: str, ops_storage: Operation
     wf = ops_storage.get_workflow_run(client_id, workflow_id)
     if wf is None:
         return None
-    if wf.state in {"completed", "cancelled", "dead_letter"}:
-        raise ValueError(f"Cannot cancel workflow already in terminal state {wf.state!r}.")
+    if wf.state not in {"scheduled", "awaiting_approval", "paused"}:
+        raise ValueError(f"Cannot cancel workflow in state {wf.state!r}.")
     updated = ops_storage.transition_workflow(
         client_id=client_id,
         workflow_id=workflow_id,
         new_state="cancelled",
         reason="cancelled_by_operator",
-        compensation_state="compensated",
+        expected_state=wf.state,
     )
+    if updated is None:
+        raise ValueError("Workflow changed while cancellation was in progress.")
     if updated and updated.opportunity_id:
         ops_storage.update_opportunity(
             client_id=client_id,
@@ -277,6 +279,7 @@ async def execute_due_workflows(
             provenance={"workflow_type": wf.workflow_type, "attempt": wf.attempt_count + 1},
         )
 
+        dispatch_started = False
         try:
             spec = WORKFLOW_REGISTRY.get(wf.workflow_type)
             if spec is None:
@@ -293,24 +296,26 @@ async def execute_due_workflows(
                 recipient = staff_recipient
             if not recipient:
                 raise RuntimeError("No target recipient phone available for outbound action.")
+            dispatch_started = True
             dispatch_result = await msg_client.send_system_alert(
                 recipient_phone=recipient,
                 message=summary,
             )
             if not dispatch_result or not dispatch_result.delivered:
                 raise RuntimeError(f"Messaging provider {configured_provider!r} rejected dispatch.")
-        except Exception as exc:  # noqa: BLE001 - retry only when execution did not report acceptance
+        except Exception as exc:  # noqa: BLE001 - provider failures must produce a durable state
             _LOGGER.warning("Workflow %s attempt failed: %s", wf.id, exc)
             next_attempt = wf.attempt_count + 1
-            if next_attempt >= wf.max_attempts:
+            delivery_unknown = production and dispatch_started
+            if delivery_unknown or next_attempt >= wf.max_attempts:
                 ops_storage.transition_workflow(
                     client_id=wf.client_id,
                     workflow_id=wf.id,
                     new_state="dead_letter",
-                    reason="max_attempts_exhausted",
+                    reason="delivery_reconciliation_required" if delivery_unknown else "max_attempts_exhausted",
                     increment_attempt=True,
                     last_error=str(exc)[:300],
-                    compensation_state="compensated",
+                    compensation_state="reconciliation_required" if delivery_unknown else None,
                 )
                 if wf.opportunity_id:
                     ops_storage.update_opportunity(

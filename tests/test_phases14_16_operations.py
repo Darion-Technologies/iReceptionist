@@ -15,6 +15,7 @@ from ireceptionist.api.app import create_app, get_storage
 from ireceptionist.api.auth_routes import get_auth_storage
 from ireceptionist.api.operations_routes import get_operations_storage
 from ireceptionist.api.support_routes import get_support_storage
+from ireceptionist.config.loader import load_client_config
 from ireceptionist.integrations import CallStorage
 from ireceptionist.integrations.auth_storage import AuthStorage
 from ireceptionist.integrations.messaging import DispatchResult, MessagingDispatcher
@@ -300,7 +301,7 @@ async def test_workflow_retries_dead_letter_and_compensation(tmp_path: Path) -> 
     assert r2["dead_lettered"] == 1
     final_wf = ops_store.get_workflow_run("darion_demo_realty", wf.id)
     final_opp = ops_store.get_opportunity("darion_demo_realty", opp.id)
-    assert final_wf is not None and final_wf.state == "dead_letter" and final_wf.compensation_state == "compensated"
+    assert final_wf is not None and final_wf.state == "dead_letter" and final_wf.compensation_state == "none"
     assert final_opp is not None and final_opp.state == "escalated"
 
 
@@ -341,6 +342,45 @@ async def test_production_pauses_customer_workflow_without_verified_consent(
     assert result["completed"] == result["retried"] == 0
     assert saved is not None and saved.state == "paused" and saved.attempt_count == 0
     assert store.list_outcomes(tenant) == []
+
+
+@pytest.mark.asyncio
+async def test_uncertain_production_staff_delivery_is_not_retried(tmp_path: Path) -> None:
+    settings = _ops_settings(tmp_path).model_copy(
+        update={"app_env": "production", "messaging_provider": "twilio"}
+    )
+    tenant = "darion_demo_realty"
+    config = load_client_config(tenant, settings.client_configs_dir)
+    store = OperationsStorage()
+    run, _ = store.create_workflow_run(
+        client_id=tenant,
+        workflow_type="human_escalation",
+        definition_version="1.0",
+        opportunity_id=None,
+        idempotency_key="uncertain-staff-delivery",
+        input_payload={"message_summary": "Controlled staff notification"},
+        action_tier=3,
+        approval_required=False,
+        max_attempts=3,
+    )
+
+    class UncertainDispatcher(MessagingDispatcher):
+        async def send_system_alert(
+            self, *, recipient_phone: str, message: str
+        ) -> DispatchResult:
+            assert recipient_phone == config.agency.failover_agent_phone
+            raise TimeoutError("Controlled provider timeout")
+
+    result = await execute_due_workflows(
+        ops_storage=store,
+        settings=settings,
+        dispatcher=UncertainDispatcher(provider="twilio"),
+        config_by_client={tenant: config},
+    )
+    saved = store.get_workflow_run(tenant, run.id)
+    assert result["dead_lettered"] == 1 and result["retried"] == 0
+    assert saved is not None and saved.state == "dead_letter"
+    assert saved.compensation_state == "reconciliation_required" and saved.attempt_count == 1
 
 
 def test_live_postgres_006_operations_rls() -> None:

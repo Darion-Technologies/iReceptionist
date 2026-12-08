@@ -729,9 +729,10 @@ class OperationsStorage:
         last_error: str | None = None,
         scheduled_for: datetime | None = None,
         compensation_state: str | None = None,
+        expected_state: str | None = None,
     ) -> WorkflowRunRecord | None:
         wf = self.get_workflow_run(client_id, workflow_id)
-        if wf is None:
+        if wf is None or (expected_state is not None and wf.state != expected_state):
             return None
         now = datetime.now(UTC)
         attempts = wf.attempt_count + (1 if increment_attempt else 0)
@@ -762,7 +763,7 @@ class OperationsStorage:
                         approved_at = %s,
                         audit_history = %s::jsonb,
                         updated_at = %s
-                    WHERE client_id = %s AND id = %s::uuid
+                    WHERE client_id = %s AND id = %s::uuid AND state = %s
                     RETURNING *
                     """,
                     (
@@ -777,6 +778,7 @@ class OperationsStorage:
                         now,
                         client_id,
                         workflow_id,
+                        wf.state,
                     ),
                 )
                 r = cur.fetchone()
@@ -784,13 +786,13 @@ class OperationsStorage:
                 return self._row_to_wf(r) if r else None
         if self.is_sqlite_enabled:
             with self._sqlite_conn() as conn:
-                conn.execute(
+                updated = conn.execute(
                     """
                     UPDATE workflow_runs
                     SET state = ?, attempt_count = ?, last_error = ?, scheduled_for = ?,
                         compensation_state = ?, approved_by_user_id = ?, approved_at = ?,
                         audit_history_json = ?, updated_at = ?
-                    WHERE client_id = ? AND id = ?
+                    WHERE client_id = ? AND id = ? AND state = ?
                     """,
                     (
                         new_state,
@@ -804,8 +806,11 @@ class OperationsStorage:
                         now.isoformat(),
                         client_id,
                         workflow_id,
+                        wf.state,
                     ),
                 )
+                if updated.rowcount != 1:
+                    return None
                 conn.commit()
                 r = conn.execute("SELECT * FROM workflow_runs WHERE id = ?", (workflow_id,)).fetchone()
                 return self._row_to_wf(r, is_sqlite=True) if r else None

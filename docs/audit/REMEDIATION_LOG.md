@@ -10,5 +10,6 @@
 | Converted release checks to commit-scoped evidence records | Gate regression tests | Connect trusted CI evidence generation and complete independent operator review. |
 | Made migrations atomic and verified an actual restore | Populated upgrade plus restored record and API checks | Exercise off-host recovery, backups, alerting and realistic data size. |
 | Implemented Plivo V3 webhook verification and enabled CI on the audit branch | Controlled signature acceptance with complete form and query; commit-scoped Actions tracking | Verify a real signed callback through the approved staging proxy and correlate carrier and room lifecycle records. |
+| Guarded ambiguous production dispatch and in-flight cancellation | Timeout fixture requires reconciliation after one attempt. Storage compares persisted state during transition. | Verify operator recovery and provider idempotency across restart and callback races. |
 
 No deployment, payment, customer mutation or provider call was made.
