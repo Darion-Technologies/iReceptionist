@@ -500,6 +500,18 @@ class ReceptionistToolset:
                 Args:
                     language_code: Target BCP-47 Indian language code ("en-IN", "te-IN", or "hi-IN").
                 """
+                if getattr(tts, "is_cloned_voice", False):
+                    cloned_pace = 1.04 if language_code == "te-IN" else 1.02
+                    tts.update_options(
+                        target_language_code=language_code,
+                        pace=cloned_pace,
+                    )
+                    return json.dumps(
+                        {
+                            "language_code": language_code,
+                            "speaker": getattr(tts, "voice_id", config.voice_pipeline.tts_voice),
+                        }
+                    )
                 opts = getattr(tts, "_opts", None)
                 model_name = getattr(opts, "model", config.voice_pipeline.tts_model)
                 speaker_map = (

@@ -348,8 +348,40 @@ async def test_placeholder_guard_and_returning_caller_memory(tmp_path: Path) -> 
 
 @pytest.mark.asyncio
 async def test_switch_language_telugu_prosody_and_multilingual_farewells() -> None:
+    from ireceptionist.agent.sarvam_clone_tts import SarvamClonedVoiceTTS
+
     cfg = load_client_config("darion_demo_realty", Path("configs/clients"))
     settings = AppSettings(sarvam_api_key="test-sarvam")
+
+    # Cloned svc-* voice keeps the exact same voice_id across language switches
+    cloned_profile = cfg.voice_pipeline.model_copy(
+        update={"tts_voice": "svc-dd99f103-51dd-481a-85d0-9b7e862d7a4b"}
+    )
+    cloned_tts = build_tts(cloned_profile, settings)
+    assert isinstance(cloned_tts, SarvamClonedVoiceTTS)
+    assert cloned_tts.voice_id == "svc-dd99f103-51dd-481a-85d0-9b7e862d7a4b"
+    cloned_tools = {
+        t.info.name: t
+        for t in ReceptionistToolset(
+            config=cfg,
+            storage=CallStorage(),
+            calendar=CalendarService(timezone=cfg.agency.timezone),
+            messaging=MessagingDispatcher(provider="dry_run"),
+            state=CallContextState(),
+            tts=cloned_tts,
+        ).as_tools()
+    }
+    cloned_te = json.loads(
+        await cloned_tools["switch_language"](None, language_code="te-IN")
+    )
+    assert cloned_te == {
+        "language_code": "te-IN",
+        "speaker": "svc-dd99f103-51dd-481a-85d0-9b7e862d7a4b",
+    }
+    assert cloned_tts._opts.target_language_code == "te-IN"
+    assert cloned_tts._opts.pace == 1.04
+
+    # Default bulbul:v4-flash speaker switches cleanly with Telugu prosody tuning
     tts_inst = build_tts(cfg.voice_pipeline, settings)
     tools = {
         t.info.name: t

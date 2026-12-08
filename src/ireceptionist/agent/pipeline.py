@@ -7,6 +7,7 @@ from typing import Any
 from livekit.agents import llm as lk_llm
 from livekit.plugins import cartesia, deepgram, elevenlabs, groq, openai, sarvam, silero
 
+from ireceptionist.agent.sarvam_clone_tts import SarvamClonedVoiceTTS
 from ireceptionist.config.schema import VoicePipelineProfile
 from ireceptionist.settings import AppSettings
 
@@ -109,6 +110,14 @@ def build_llm(profile: VoicePipelineProfile, settings: AppSettings) -> Any:
 def build_tts(profile: VoicePipelineProfile, settings: AppSettings) -> Any:
     provider = profile.tts_provider
     if provider == "sarvam":
+        voice = (profile.tts_voice or "").strip()
+        if voice.startswith("svc-"):
+            return SarvamClonedVoiceTTS(
+                voice_id=voice,
+                target_language_code=profile.tts_language or "en-IN",
+                pace=1.02,
+                api_key=settings.sarvam_api_key,
+            )
         model = profile.tts_model or "bulbul:v4-flash"
         kwargs: dict[str, Any] = {
             "model": model,
