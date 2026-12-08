@@ -423,9 +423,9 @@ async def test_switch_language_telugu_prosody_and_multilingual_farewells() -> No
         "speaker": "svc-dd99f103-51dd-481a-85d0-9b7e862d7a4b",
     }
     assert cloned_tts._opts.target_language_code == "te-IN"
-    assert cloned_tts._opts.pace == 1.04
+    assert cloned_tts._opts.pace == 1.0
 
-    # Default bulbul:v4-flash speaker switches cleanly with Telugu prosody tuning
+    # Default bulbul:v4-flash speaker preserves the exact same English voice & calm prosody for Telugu and Hindi
     tts_inst = build_tts(cfg.voice_pipeline, settings)
     tools = {
         t.info.name: t
@@ -439,13 +439,13 @@ async def test_switch_language_telugu_prosody_and_multilingual_farewells() -> No
         ).as_tools()
     }
     te_res = json.loads(await tools["switch_language"](None, language_code="te-IN"))
-    assert te_res == {"language_code": "te-IN", "speaker": "pooja_te_conversation"}
-    assert tts_inst._opts.pace == 1.08
-    assert tts_inst._opts.pitch == 0.08
-    assert tts_inst._opts.loudness == 1.2
+    assert te_res == {"language_code": "te-IN", "speaker": "simran_en_sales"}
+    assert tts_inst._opts.pace == 1.0
+    assert tts_inst._opts.pitch == 0.0
+    assert tts_inst._opts.loudness == 1.0
 
     hi_res = json.loads(await tools["switch_language"](None, language_code="hi-IN"))
-    assert hi_res == {"language_code": "hi-IN", "speaker": "simran_hi_sales"}
+    assert hi_res == {"language_code": "hi-IN", "speaker": "simran_en_sales"}
 
     assert is_caller_farewell("సరే ఉంటానండీ") is True
     assert is_caller_closing("సరే అండీ థాంక్యూ") is True

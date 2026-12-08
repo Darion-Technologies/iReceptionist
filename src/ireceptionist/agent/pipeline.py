@@ -78,8 +78,8 @@ def build_llm(profile: VoicePipelineProfile, settings: AppSettings) -> Any:
             model=model,
             base_url="https://api.sarvam.ai/v1",
             api_key=settings.sarvam_api_key,
-            temperature=0.65,
-            max_completion_tokens=150,
+            temperature=0.45,
+            max_completion_tokens=110,
         )
 
     if provider == "groq":
@@ -126,8 +126,8 @@ def build_tts(profile: VoicePipelineProfile, settings: AppSettings) -> Any:
             "speaker": profile.tts_voice or (
                 "simran_en_sales" if model == "bulbul:v4-flash" else "priya"
             ),
-            "pace": 1.03,
-            "temperature": 0.72,
+            "pace": 1.0,
+            "temperature": 0.65,
         }
         if model == "bulbul:v4-flash":
             kwargs.update(
@@ -174,7 +174,7 @@ def build_vad() -> silero.VAD:
     # Balanced thresholds prevent distant background chatter from triggering false turns or cutting mid-pause.
     return silero.VAD.load(
         min_speech_duration=0.14,
-        min_silence_duration=0.55,
+        min_silence_duration=0.65,
         prefix_padding_duration=0.45,
         activation_threshold=0.68,
         deactivation_threshold=0.50,

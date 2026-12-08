@@ -68,14 +68,13 @@ _SPOKEN_PATTERNS: list[tuple[re.Pattern[str], str]] = [
 ]
 
 _OPENING_GREETINGS = (
-    "Hi, thanks for calling {agency}, Kavya here! How can I help you today?",
-    "Hello, warm welcome to {agency} — this is Kavya speaking. What can I help you explore today?",
-    "Hi there, thanks for calling {agency}, Kavya here. How can I look after you today?",
+    "Hello, thank you for calling {agency}. This is Kavya speaking — how may I help you today?",
+    "Good day, thank you for calling {agency}. Kavya here — how may I help you?",
 )
 
 _RETURNING_GREETINGS = (
-    "Hi {name}, lovely to hear from you again! Welcome back to {agency}, Kavya here — how can I help today?",
-    "Hello {name}, welcome back to {agency}! Kavya speaking — what can I take care of for you today?",
+    "Hello {name}, welcome back to {agency}. This is Kavya — how may I help you today?",
+    "Good day {name}, thank you for calling {agency} again. Kavya here — how can I assist you?",
 )
 
 _AWAY_CHECKINS = (
@@ -339,7 +338,8 @@ async def entrypoint(ctx: agents.JobContext) -> None:
         user_away_timeout=12.0,
         tts_text_transforms=["filter_markdown", "filter_emoji", spoken_text_transform],
         turn_handling={
-            "endpointing": {"mode": "dynamic", "min_delay": 0.48, "max_delay": 1.45},
+            "turn_detection": "vad",
+            "endpointing": {"mode": "fixed", "min_delay": 0.70, "max_delay": 2.2},
             "interruption": {
                 "enabled": profile.allow_interruptions,
                 "mode": "adaptive",
@@ -351,7 +351,7 @@ async def entrypoint(ctx: agents.JobContext) -> None:
             },
             "preemptive_generation": {
                 "enabled": True,
-                "preemptive_tts": True,
+                "preemptive_tts": False,
                 "max_speech_duration": 8.0,
                 "max_retries": 2,
             },

@@ -558,21 +558,8 @@ class ReceptionistToolset:
             tools.append(lookup_business_knowledge)
 
         if tts is not None and hasattr(tts, "update_options"):
-            flash_speakers = {
-                "en-IN": config.voice_pipeline.tts_voice or "simran_en_sales",
-                "te-IN": "pooja_te_conversation",
-                "hi-IN": "simran_hi_sales",
-            }
-            flash_prosody: dict[str, dict[str, float]] = {
-                "en-IN": {"pace": 1.03, "pitch": 0.0, "loudness": 1.0, "temperature": 0.72},
-                "te-IN": {"pace": 1.08, "pitch": 0.08, "loudness": 1.20, "temperature": 0.82},
-                "hi-IN": {"pace": 1.03, "pitch": 0.0, "loudness": 1.05, "temperature": 0.75},
-            }
-            v3_speakers = {
-                "en-IN": config.voice_pipeline.tts_voice or "priya",
-                "te-IN": "pooja",
-                "hi-IN": "simran",
-            }
+            flash_speaker = config.voice_pipeline.tts_voice or "simran_en_sales"
+            v3_speaker = config.voice_pipeline.tts_voice or "priya"
 
             @function_tool
             async def switch_language(
@@ -585,10 +572,9 @@ class ReceptionistToolset:
                     language_code: Target BCP-47 Indian language code ("en-IN", "te-IN", or "hi-IN").
                 """
                 if getattr(tts, "is_cloned_voice", False):
-                    cloned_pace = 1.04 if language_code == "te-IN" else 1.02
                     tts.update_options(
                         target_language_code=language_code,
-                        pace=cloned_pace,
+                        pace=1.0,
                     )
                     return json.dumps(
                         {
@@ -598,16 +584,21 @@ class ReceptionistToolset:
                     )
                 opts = getattr(tts, "_opts", None)
                 model_name = getattr(opts, "model", config.voice_pipeline.tts_model)
-                speaker_map = (
-                    flash_speakers if model_name == "bulbul:v4-flash" else v3_speakers
-                )
-                speaker = speaker_map[language_code]
+                # Keep the exact same speaker voice identity and calm prosody across English, Telugu, and Hindi.
+                speaker = flash_speaker if model_name == "bulbul:v4-flash" else v3_speaker
                 update_kwargs: dict[str, Any] = {
                     "target_language_code": language_code,
                     "speaker": speaker,
                 }
                 if model_name == "bulbul:v4-flash":
-                    update_kwargs.update(flash_prosody[language_code])
+                    update_kwargs.update(
+                        {
+                            "pace": 1.0,
+                            "pitch": 0.0,
+                            "loudness": 1.0,
+                            "temperature": 0.65,
+                        }
+                    )
                 tts.update_options(**update_kwargs)
                 return json.dumps(
                     {
