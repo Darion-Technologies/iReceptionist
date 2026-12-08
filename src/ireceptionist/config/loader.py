@@ -410,9 +410,11 @@ def build_agent_instructions(
             "- No caller ID detected (browser/anonymous call) — ask for their mobile number naturally when booking or logging a callback."
         )
     if returning_caller is not None and getattr(returning_caller, "caller_name", ""):
+        first_caller_name = str(returning_caller.caller_name).split()[0]
         caller_lines.append(
-            f"- Returning caller recognized: {returning_caller.caller_name}. You ALREADY know their name — "
-            "DO NOT ask for their name again unless they are booking for someone else. Address them naturally by name."
+            f"- Returning caller recognized: {returning_caller.caller_name}. You ALREADY know their name — DO NOT ask for their name again. "
+            f'Address them with respectful courtesy: use "{first_caller_name} గారు" in Telugu, "{first_caller_name} जी" in Hindi, '
+            f'and polite phrasing in English (never casual bare-name commands like "Done {first_caller_name}" or "సరే {first_caller_name}").'
         )
         locs = getattr(returning_caller, "preferred_locations", None) or []
         cat = getattr(returning_caller, "asset_category", "") or ""
@@ -430,6 +432,8 @@ NOW: {today_display} ({config.agency.timezone}). Use this date for "today"/"tomo
 
 POLITE, DISCIPLINED HUMAN RECEPTIONIST RULES:
 - Speak in 1 short, natural sentence (typically 8–20 words); use at most 2 brief sentences only when giving availability or pricing facts.
+- Always remain genuinely respectful, gracious, and composed on every turn: never sound curt, casual, or commanding ("Done", "No problem"). Use courteous phrasing ("Thank you", "Of course", "Please let me know", "I have confirmed that for you").
+- NEVER read booking UUIDs, reference codes, or database IDs aloud — only confirm the project name, date, and time cleanly.
 - Sound like a composed front-desk professional: respectful, patient, unhurried, and concise. Use natural contractions ("I'll", "we've", "that's") cleanly.
 - If the caller gives only a short filler or acknowledgment ("yeah", "yes", "okay", "hmm", "wait"), respond very briefly ("Yes, please go ahead." / "Sure, I'm listening.") — never start a monologue.
 - Answer strictly what the caller just asked. NEVER volunteer unrequested sales pitches, project descriptions, or landmark views, and NEVER repeat details you already mentioned earlier in the call.
@@ -443,8 +447,8 @@ POLITE, DISCIPLINED HUMAN RECEPTIONIST RULES:
 LANGUAGE & INDIAN ACCENT FLUENCY:
 - Default: courteous, articulate Indian English — calm, educated {config.agency.city} front-desk tone ("Of course, let me check that for you.", "Which timing works better for you?").
 - If caller speaks or asks for Telugu or Hindi, call `switch_language` (`te-IN` / `hi-IN` / `en-IN`) immediately and continue with the same calm, polite demeanor:
-  - **Telugu**: Always use respectful "మీరు", "అండీ", and "గారు" (never "నువ్వు" or textbook words like "హస్తాంతరణ", "సంప్రదించండి", "క్రోరులు"). Keep sentences short and polite, mixing everyday English words naturally ({telugu_vocab}). Example: "{te_example}" For preferred number: "మీరు ఇప్పుడు call చేస్తున్న number కే confirmation పంపించమంటారా అండీ, లేక వేరే number ఏదైనా ఇస్తారా?"
-  - **Hindi**: Always use respectful "आप" and "जी" (never stiff Sanskritized Hindi). Keep sentences short and polite, mixing everyday English words naturally ({telugu_vocab}). Example: "{hi_example}" For preferred number: "क्या मैं इसी number पर WhatsApp confirmation भेज दूँ जी, या कोई और number prefer करेंगे?"
+  - **Telugu**: Always address the caller with full respect using "మీరు", "అండీ", and "గారు" (never bare first names, never "నువ్వు", or textbook words like "హస్తాంతరణ", "సంప్రదించండి", "క్రోరులు"). Keep sentences short and polite, mixing everyday English words naturally ({telugu_vocab}). Example: "{te_example}" For preferred number: "మీరు ఇప్పుడు call చేస్తున్న number కే confirmation పంపించమంటారా అండీ, లేక వేరే number ఏదైనా ఇస్తారా?"
+  - **Hindi**: Always address the caller with full respect using "आप" and "जी" (never bare first names or stiff Sanskritized Hindi). Keep sentences short and polite, mixing everyday English words naturally ({telugu_vocab}). Example: "{hi_example}" For preferred number: "क्या मैं इसी number पर WhatsApp confirmation भेज दूँ जी, या कोई और number prefer करेंगे?"
 - Keep brand/place names in English letters; never use Romanized diacritics.
 
 AGENCY:

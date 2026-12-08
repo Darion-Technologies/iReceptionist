@@ -434,6 +434,7 @@ class ReceptionistToolset:
                     "visit_time": visit_time_display,
                     "whatsapp_dispatched": report.whatsapp_sent,
                     "sms_dispatched": report.sms_sent,
+                    "instruction": "Confirm only project_name and visit_time politely. Do NOT read booking_id or UUID codes aloud.",
                 }
             )
 
