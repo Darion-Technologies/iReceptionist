@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -466,8 +467,9 @@ class CallStorage:
         call_session_id: str | None = None,
         whatsapp_dispatched: bool = False,
         sms_dispatched: bool = False,
+        booking_id: str | None = None,
     ) -> SiteVisitBookingRecord:
-        booking_id = str(uuid4())
+        booking_id = booking_id or str(uuid4())
         now = datetime.now(UTC)
 
         if self.is_postgres_enabled:
@@ -1005,3 +1007,156 @@ class CallStorage:
                 self._leads[lead_id].qualification_notes = notes
             return self._leads[lead_id]
         return None
+
+    @staticmethod
+    def _phone_matches(stored: str, target: str) -> bool:
+        a = re.sub(r"\D+", "", stored)
+        b = re.sub(r"\D+", "", target)
+        if not a or not b:
+            return False
+        if a == b:
+            return True
+        return len(a) >= 10 and len(b) >= 10 and a[-10:] == b[-10:]
+
+    def export_caller_data(self, client_id: str, phone: str) -> dict[str, Any]:
+        """Export all stored call sessions, leads, bookings, and transcripts for one caller phone."""
+        matching_calls = [
+            c
+            for c in self.list_call_sessions(client_id=client_id)
+            if self._phone_matches(c.caller_number, phone)
+        ]
+        matching_leads = [
+            lead
+            for lead in self.list_leads(client_id=client_id)
+            if self._phone_matches(lead.caller_phone, phone)
+        ]
+        lead_ids = {lead.id for lead in matching_leads}
+        call_ids = {c.id for c in matching_calls}
+        matching_bookings = [
+            bk
+            for bk in self.list_bookings(client_id=client_id)
+            if bk.lead_id in lead_ids or bk.call_session_id in call_ids
+        ]
+        transcripts: dict[str, list[dict[str, Any]]] = {}
+        for c in matching_calls:
+            transcripts[c.id] = [
+                {
+                    "speaker": t.speaker,
+                    "content": t.content,
+                    "created_at": t.created_at.isoformat(),
+                }
+                for t in self.get_transcript(c.id)
+            ]
+        return {
+            "client_id": client_id,
+            "query_phone": phone,
+            "calls": [
+                {
+                    "id": c.id,
+                    "caller_number": c.caller_number,
+                    "started_at": c.started_at.isoformat(),
+                    "status": c.status,
+                }
+                for c in matching_calls
+            ],
+            "leads": [
+                {
+                    "id": ld.id,
+                    "caller_name": ld.caller_name,
+                    "caller_phone": ld.caller_phone,
+                    "qualification_status": ld.qualification_status,
+                    "qualification_notes": ld.qualification_notes,
+                }
+                for ld in matching_leads
+            ],
+            "bookings": [
+                {
+                    "id": bk.id,
+                    "project_name": bk.project_name,
+                    "scheduled_start": bk.scheduled_start.isoformat(),
+                    "confirmation_status": bk.confirmation_status,
+                }
+                for bk in matching_bookings
+            ],
+            "transcripts": transcripts,
+        }
+
+    def erase_caller_pii(self, client_id: str, phone: str) -> dict[str, int]:
+        """Anonymize caller PII across calls, transcripts, and leads per DPDP request."""
+        exported = self.export_caller_data(client_id, phone)
+        call_ids = [c["id"] for c in exported["calls"]]
+        lead_ids = [ld["id"] for ld in exported["leads"]]
+        now = datetime.now(UTC)
+        redacted_transcripts = 0
+
+        if self.is_postgres_enabled:
+            with psycopg.connect(self._database_url) as conn, conn.cursor() as cur:
+                for cid in call_ids:
+                    cur.execute(
+                        "UPDATE call_sessions SET caller_number = 'ERASED' WHERE id = %s::uuid",
+                        (cid,),
+                    )
+                    cur.execute(
+                        "UPDATE call_transcripts SET content = '[Redacted per DPDP request]' WHERE call_session_id = %s::uuid",
+                        (cid,),
+                    )
+                    redacted_transcripts += cur.rowcount or 0
+                for lid in lead_ids:
+                    cur.execute(
+                        """
+                        UPDATE qualified_leads
+                        SET caller_name = '[Erased per DPDP]',
+                            caller_phone = 'ERASED',
+                            qualification_notes = '[Erased per DPDP]',
+                            updated_at = %s
+                        WHERE id = %s::uuid
+                        """,
+                        (now, lid),
+                    )
+                conn.commit()
+        elif self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                for cid in call_ids:
+                    conn.execute(
+                        "UPDATE call_sessions SET caller_number = 'ERASED' WHERE id = ?",
+                        (cid,),
+                    )
+                    cur = conn.execute(
+                        "UPDATE call_transcripts SET content = '[Redacted per DPDP request]' WHERE call_session_id = ?",
+                        (cid,),
+                    )
+                    redacted_transcripts += cur.rowcount or 0
+                for lid in lead_ids:
+                    conn.execute(
+                        """
+                        UPDATE qualified_leads
+                        SET caller_name = '[Erased per DPDP]',
+                            caller_phone = 'ERASED',
+                            qualification_notes = '[Erased per DPDP]',
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (now.isoformat(), lid),
+                    )
+                conn.commit()
+        else:
+            call_set = set(call_ids)
+            lead_set = set(lead_ids)
+            for cid in call_set:
+                if cid in self._sessions:
+                    self._sessions[cid].caller_number = "ERASED"
+            for entry in self._transcripts:
+                if entry.call_session_id in call_set:
+                    entry.content = "[Redacted per DPDP request]"
+                    redacted_transcripts += 1
+            for lid in lead_set:
+                if lid in self._leads:
+                    self._leads[lid].caller_name = "[Erased per DPDP]"
+                    self._leads[lid].caller_phone = "ERASED"
+                    self._leads[lid].qualification_notes = "[Erased per DPDP]"
+
+        return {
+            "calls_anonymized": len(call_ids),
+            "leads_anonymized": len(lead_ids),
+            "transcripts_redacted": redacted_transcripts,
+        }

@@ -76,6 +76,7 @@ export interface EnrichedBooking {
   qualification_status: QualificationStatus;
   notes: string;
   calendar_link: string;
+  manage_token?: string;
 }
 
 export interface LeadRecord {
@@ -484,6 +485,129 @@ export interface TeamMember {
   phone: string;
   role: 'client_owner' | 'client_manager' | 'rm_coordinator' | 'viewer';
   created_at: string;
+}
+
+export interface UsageEventItem {
+  id: number;
+  metric_type: 'voice_minute' | 'whatsapp_msg' | 'sms_msg' | 'did_addon';
+  quantity: number;
+  unit_rate_inr: number;
+  amount_inr: number;
+  recorded_at: string;
+  metadata: Record<string, unknown>;
+}
+
+export interface InvoiceItem {
+  id: string;
+  invoice_number: string;
+  client_id: string;
+  period_start: string;
+  period_end: string;
+  subtotal_inr: number;
+  gst_inr: number;
+  total_inr: number;
+  status: 'draft' | 'issued' | 'paid' | 'void';
+  razorpay_payment_id: string;
+  pdf_url: string;
+  created_at: string;
+}
+
+export interface ClientUsageSummary {
+  client_id: string;
+  subscription: {
+    plan_code: 'pilot' | 'starter' | 'growth' | 'enterprise';
+    plan_name: string;
+    billing_cycle: 'monthly' | 'annual';
+    status: string;
+    monthly_price_inr: number;
+    overage_rate_inr: number;
+    included_voice_minutes: number;
+    included_notifications: number;
+    overage_policy: 'auto_overage' | 'failover_cap';
+    razorpay_subscription_id?: string;
+    gstin: string;
+    billing_email: string;
+    current_period_start: string;
+    current_period_end: string;
+  };
+  usage: {
+    voice_minutes_used: number;
+    minutes_pct: number;
+    overage_minutes: number;
+    whatsapp_sent: number;
+    sms_sent: number;
+    notifications_used: number;
+    notifications_pct: number;
+    overage_inr: number;
+    estimated_cogs_inr: number;
+    estimated_gross_margin_pct: number;
+    quota_alert: 'ok' | 'warning_80' | 'overage_active' | 'failover_cap_reached';
+    should_failover: boolean;
+  };
+  recent_events: UsageEventItem[];
+}
+
+export interface AdminUsageOverview {
+  totals: {
+    clients: number;
+    mrr_inr: number;
+    overage_inr: number;
+    total_minutes: number;
+  };
+  tenants: {
+    client_id: string;
+    agency_name: string;
+    city: string;
+    plan_code: string;
+    plan_name: string;
+    status: string;
+    monthly_price_inr: number;
+    voice_minutes_used: number;
+    included_voice_minutes: number;
+    minutes_pct: number;
+    notifications_used: number;
+    overage_inr: number;
+    estimated_cogs_inr: number;
+    estimated_gross_margin_pct: number;
+    quota_alert: string;
+  }[];
+  invoices?: InvoiceItem[];
+}
+
+export interface SupportTicketItem {
+  id: string;
+  client_id: string;
+  created_by_user_id: string | null;
+  call_session_id: string | null;
+  category: 'outage' | 'voice_tuning' | 'calendar_sync' | 'billing' | 'telephony' | 'other';
+  priority: 'p1' | 'p2' | 'p3';
+  subject: string;
+  description: string;
+  status: 'open' | 'in_progress' | 'waiting_on_client' | 'resolved';
+  created_at: string;
+  resolved_at: string | null;
+}
+
+export interface ClientSupportResponse {
+  client_id: string;
+  plan_code: string;
+  sla: {
+    channels: string;
+    coverage: string;
+    p1_sla: string;
+    p2_sla: string;
+  };
+  tickets: SupportTicketItem[];
+}
+
+export interface AdminSupportResponse {
+  counts: {
+    total: number;
+    open: number;
+    in_progress: number;
+    p1_open: number;
+  };
+  tickets: SupportTicketItem[];
 }
 
 export async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {

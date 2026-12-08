@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
+from uuid import uuid4
 
 import psycopg
 from psycopg.rows import dict_row
@@ -95,6 +96,28 @@ CREATE TABLE IF NOT EXISTS usage_ledger (
 );
 CREATE INDEX IF NOT EXISTS idx_usage_ledger_client_time
     ON usage_ledger (client_id, recorded_at DESC);
+CREATE TABLE IF NOT EXISTS invoices (
+    id TEXT PRIMARY KEY,
+    invoice_number TEXT NOT NULL UNIQUE,
+    client_id TEXT NOT NULL,
+    period_start TEXT NOT NULL,
+    period_end TEXT NOT NULL,
+    subtotal_inr REAL NOT NULL,
+    gst_inr REAL NOT NULL,
+    total_inr REAL NOT NULL,
+    status TEXT NOT NULL DEFAULT 'issued',
+    razorpay_payment_id TEXT NOT NULL DEFAULT '',
+    pdf_url TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS billing_alerts (
+    id TEXT PRIMARY KEY,
+    client_id TEXT NOT NULL,
+    alert_type TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    detail TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
 """
 
 
@@ -138,15 +161,34 @@ class UsageEventRecord:
     recorded_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
 
+@dataclass
+class InvoiceRecord:
+    id: str
+    invoice_number: str
+    client_id: str
+    period_start: str
+    period_end: str
+    subtotal_inr: float
+    gst_inr: float
+    total_inr: float
+    status: Literal["draft", "issued", "paid", "void"] = "issued"
+    razorpay_payment_id: str = ""
+    pdf_url: str = ""
+    created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+
+
 class BillingStorage:
-    """Persists tenant subscriptions and idempotent usage ledger events."""
+    """Persists tenant subscriptions, usage ledger events, and GST invoices."""
 
     def __init__(self, database_url: str = "", sqlite_path: str = "") -> None:
         self._database_url = database_url.strip()
         self._sqlite_path = "" if self._database_url else sqlite_path.strip()
         self._subs: dict[str, SubscriptionRecord] = {}
         self._events: list[UsageEventRecord] = []
+        self._invoices: list[InvoiceRecord] = []
         self._seen_keys: set[str] = set()
+        self._alerts: list[dict[str, str]] = []
+        self._seen_alert_keys: set[str] = set()
         self._next_id = 1
 
     @property
@@ -585,6 +627,7 @@ class BillingStorage:
                 "included_voice_minutes": sub.included_voice_minutes,
                 "included_notifications": sub.included_notifications,
                 "overage_policy": sub.overage_policy,
+                "razorpay_subscription_id": sub.razorpay_subscription_id,
                 "gstin": sub.gstin,
                 "billing_email": sub.billing_email,
                 "current_period_start": sub.current_period_start.isoformat(),
@@ -626,3 +669,308 @@ class BillingStorage:
     def should_failover_inbound(self, client_id: str) -> bool:
         summary = self.get_client_usage_summary(client_id)
         return bool(summary["usage"]["should_failover"])
+
+    @staticmethod
+    def _row_to_invoice(r: Any, *, is_sqlite: bool = False) -> InvoiceRecord:
+        return InvoiceRecord(
+            id=r["id"] if is_sqlite else str(r["id"]),
+            invoice_number=r["invoice_number"],
+            client_id=r["client_id"],
+            period_start=str(r["period_start"]),
+            period_end=str(r["period_end"]),
+            subtotal_inr=float(r["subtotal_inr"]),
+            gst_inr=float(r["gst_inr"]),
+            total_inr=float(r["total_inr"]),
+            status=r["status"],
+            razorpay_payment_id=r["razorpay_payment_id"] or "",
+            pdf_url=r["pdf_url"] or "",
+            created_at=_parse_dt(r["created_at"]),
+        )
+
+    def _next_invoice_number(self) -> str:
+        existing_count = len(self.list_invoices(limit=5000))
+        return f"IREC/2026-27/{existing_count + 1:04d}"
+
+    def create_invoice(
+        self,
+        *,
+        client_id: str,
+        subtotal_inr: float,
+        period_start: str | None = None,
+        period_end: str | None = None,
+        status: Literal["draft", "issued", "paid", "void"] = "issued",
+        razorpay_payment_id: str = "",
+    ) -> InvoiceRecord:
+        sub = self.get_or_create_subscription(client_id)
+        p_start = period_start or sub.current_period_start.date().isoformat()
+        p_end = period_end or sub.current_period_end.date().isoformat()
+        subtotal = round(max(0.0, float(subtotal_inr)), 2)
+        gst = round(subtotal * 0.18, 2)
+        total = round(subtotal + gst, 2)
+        inv_id = str(uuid4())
+        inv_num = self._next_invoice_number()
+        now = datetime.now(UTC)
+        pdf_url = f"/api/v1/invoices/{inv_id}/receipt"
+
+        if self.is_postgres_enabled:
+            with (
+                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                conn.cursor() as cur,
+            ):
+                cur.execute(
+                    """
+                    INSERT INTO invoices (
+                        id, invoice_number, client_id, period_start, period_end,
+                        subtotal_inr, gst_inr, total_inr, status, razorpay_payment_id, pdf_url, created_at
+                    ) VALUES (%s::uuid, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    RETURNING *
+                    """,
+                    (inv_id, inv_num, client_id, p_start, p_end, subtotal, gst, total, status, razorpay_payment_id, pdf_url, now),
+                )
+                r = cur.fetchone()
+                conn.commit()
+                return self._row_to_invoice(r)
+
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO invoices (
+                        id, invoice_number, client_id, period_start, period_end,
+                        subtotal_inr, gst_inr, total_inr, status, razorpay_payment_id, pdf_url, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (inv_id, inv_num, client_id, p_start, p_end, subtotal, gst, total, status, razorpay_payment_id, pdf_url, now.isoformat()),
+                )
+                conn.commit()
+                r = conn.execute("SELECT * FROM invoices WHERE id = ?", (inv_id,)).fetchone()
+                return self._row_to_invoice(r, is_sqlite=True)
+
+        rec = InvoiceRecord(
+            id=inv_id,
+            invoice_number=inv_num,
+            client_id=client_id,
+            period_start=p_start,
+            period_end=p_end,
+            subtotal_inr=subtotal,
+            gst_inr=gst,
+            total_inr=total,
+            status=status,
+            razorpay_payment_id=razorpay_payment_id,
+            pdf_url=pdf_url,
+            created_at=now,
+        )
+        self._invoices.append(rec)
+        return rec
+
+    def list_invoices(self, client_id: str | None = None, limit: int = 50) -> list[InvoiceRecord]:
+        if self.is_postgres_enabled:
+            with (
+                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                conn.cursor() as cur,
+            ):
+                if client_id:
+                    cur.execute(
+                        "SELECT * FROM invoices WHERE client_id = %s ORDER BY created_at DESC LIMIT %s",
+                        (client_id, limit),
+                    )
+                else:
+                    cur.execute("SELECT * FROM invoices ORDER BY created_at DESC LIMIT %s", (limit,))
+                return [self._row_to_invoice(r) for r in cur.fetchall()]
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                if client_id:
+                    rows = conn.execute(
+                        "SELECT * FROM invoices WHERE client_id = ? ORDER BY created_at DESC LIMIT ?",
+                        (client_id, limit),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT * FROM invoices ORDER BY created_at DESC LIMIT ?", (limit,)
+                    ).fetchall()
+                return [self._row_to_invoice(r, is_sqlite=True) for r in rows]
+        items = [i for i in self._invoices if not client_id or i.client_id == client_id]
+        return list(reversed(items[-limit:]))
+
+    def get_invoice(self, invoice_id: str) -> InvoiceRecord | None:
+        if self.is_postgres_enabled:
+            with (
+                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                conn.cursor() as cur,
+            ):
+                cur.execute("SELECT * FROM invoices WHERE id = %s::uuid", (invoice_id,))
+                r = cur.fetchone()
+                return self._row_to_invoice(r) if r else None
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                r = conn.execute("SELECT * FROM invoices WHERE id = ?", (invoice_id,)).fetchone()
+                return self._row_to_invoice(r, is_sqlite=True) if r else None
+        return next((i for i in self._invoices if i.id == invoice_id), None)
+
+    def mark_invoice_paid(
+        self, invoice_id: str, razorpay_payment_id: str = ""
+    ) -> InvoiceRecord | None:
+        if self.is_postgres_enabled:
+            with (
+                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                conn.cursor() as cur,
+            ):
+                cur.execute(
+                    """
+                    UPDATE invoices
+                    SET status = 'paid',
+                        razorpay_payment_id = CASE WHEN %s <> '' THEN %s ELSE razorpay_payment_id END
+                    WHERE id = %s::uuid
+                    RETURNING *
+                    """,
+                    (razorpay_payment_id, razorpay_payment_id, invoice_id),
+                )
+                r = cur.fetchone()
+                conn.commit()
+                return self._row_to_invoice(r) if r else None
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                conn.execute(
+                    """
+                    UPDATE invoices
+                    SET status = 'paid',
+                        razorpay_payment_id = CASE WHEN ? <> '' THEN ? ELSE razorpay_payment_id END
+                    WHERE id = ?
+                    """,
+                    (razorpay_payment_id, razorpay_payment_id, invoice_id),
+                )
+                conn.commit()
+                r = conn.execute("SELECT * FROM invoices WHERE id = ?", (invoice_id,)).fetchone()
+                return self._row_to_invoice(r, is_sqlite=True) if r else None
+        inv = self.get_invoice(invoice_id)
+        if inv:
+            inv.status = "paid"
+            if razorpay_payment_id:
+                inv.razorpay_payment_id = razorpay_payment_id
+        return inv
+
+    def attach_razorpay_subscription(
+        self,
+        *,
+        client_id: str,
+        customer_id: str,
+        subscription_id: str,
+        status: SubscriptionStatus = "active",
+    ) -> SubscriptionRecord:
+        self.get_or_create_subscription(client_id)
+        now = datetime.now(UTC)
+        if self.is_postgres_enabled:
+            with (
+                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                conn.cursor() as cur,
+            ):
+                cur.execute(
+                    """
+                    UPDATE tenant_subscriptions
+                    SET razorpay_customer_id = %s, razorpay_subscription_id = %s, status = %s, updated_at = %s
+                    WHERE client_id = %s
+                    RETURNING *
+                    """,
+                    (customer_id, subscription_id, status, now, client_id),
+                )
+                r = cur.fetchone()
+                conn.commit()
+                return self._row_to_sub(r)
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                conn.execute(
+                    """
+                    UPDATE tenant_subscriptions
+                    SET razorpay_customer_id = ?, razorpay_subscription_id = ?, status = ?, updated_at = ?
+                    WHERE client_id = ?
+                    """,
+                    (customer_id, subscription_id, status, now.isoformat(), client_id),
+                )
+                conn.commit()
+                r = conn.execute(
+                    "SELECT * FROM tenant_subscriptions WHERE client_id = ?", (client_id,)
+                ).fetchone()
+                return self._row_to_sub(r)
+        sub = self._subs[client_id]
+        sub.razorpay_customer_id = customer_id
+        sub.razorpay_subscription_id = subscription_id
+        sub.status = status
+        sub.updated_at = now
+        return sub
+
+    def get_by_razorpay_subscription_id(self, subscription_id: str) -> SubscriptionRecord | None:
+        if not subscription_id:
+            return None
+        if self.is_postgres_enabled:
+            with (
+                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                conn.cursor() as cur,
+            ):
+                cur.execute(
+                    "SELECT * FROM tenant_subscriptions WHERE razorpay_subscription_id = %s",
+                    (subscription_id,),
+                )
+                r = cur.fetchone()
+                return self._row_to_sub(r) if r else None
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                r = conn.execute(
+                    "SELECT * FROM tenant_subscriptions WHERE razorpay_subscription_id = ?",
+                    (subscription_id,),
+                ).fetchone()
+                return self._row_to_sub(r) if r else None
+        return next(
+            (s for s in self._subs.values() if s.razorpay_subscription_id == subscription_id),
+            None,
+        )
+
+    def record_billing_alert_once(
+        self,
+        *,
+        idempotency_key: str,
+        client_id: str,
+        alert_type: str,
+        detail: str = "",
+    ) -> bool:
+        """Record an idempotent quota/dunning alert; returns True only on first emission."""
+        now = datetime.now(UTC)
+        alert_id = str(uuid4())
+        if self.is_postgres_enabled:
+            with psycopg.connect(self._database_url) as conn, conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO billing_alerts (id, client_id, alert_type, idempotency_key, detail, created_at)
+                    VALUES (%s::uuid, %s, %s, %s, %s, %s)
+                    ON CONFLICT (idempotency_key) DO NOTHING
+                    RETURNING id
+                    """,
+                    (alert_id, client_id, alert_type, idempotency_key, detail, now),
+                )
+                inserted = cur.fetchone() is not None
+                conn.commit()
+                return inserted
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                cur = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO billing_alerts (id, client_id, alert_type, idempotency_key, detail, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (alert_id, client_id, alert_type, idempotency_key, detail, now.isoformat()),
+                )
+                conn.commit()
+                return cur.rowcount > 0
+        if idempotency_key in self._seen_alert_keys:
+            return False
+        self._seen_alert_keys.add(idempotency_key)
+        self._alerts.append(
+            {
+                "id": alert_id,
+                "client_id": client_id,
+                "alert_type": alert_type,
+                "idempotency_key": idempotency_key,
+                "detail": detail,
+                "created_at": now.isoformat(),
+            }
+        )
+        return True

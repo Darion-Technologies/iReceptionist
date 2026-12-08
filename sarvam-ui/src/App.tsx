@@ -27,7 +27,14 @@ import { AdminPortalPage } from './pages/AdminPortalPage';
 import { PublicBookingPage } from './pages/PublicBookingPage';
 import { VisitManagePage } from './pages/VisitManagePage';
 import { VoiceDemoPage } from './pages/VoiceDemoPage';
-import { AccountPage, InviteAcceptPage, LoginPage, SignupPage } from './pages/AuthPages';
+import {
+  AccountPage,
+  ForgotPasswordPage,
+  InviteAcceptPage,
+  LoginPage,
+  ResetPasswordPage,
+  SignupPage,
+} from './pages/AuthPages';
 import { OnboardingWizardPage } from './pages/OnboardingWizardPage';
 
 function LandingPage() {
@@ -89,6 +96,8 @@ export default function App() {
         <Route path="/visit/:bookingId" element={<VisitManagePage />} />
         <Route path="/login" element={<LoginPage />} />
         <Route path="/signup" element={<SignupPage />} />
+        <Route path="/forgot-password" element={<ForgotPasswordPage />} />
+        <Route path="/reset-password" element={<ResetPasswordPage />} />
         <Route path="/invite/:token" element={<InviteAcceptPage />} />
         <Route path="/onboarding" element={<OnboardingWizardPage />} />
         <Route path="/account" element={<AccountPage />} />

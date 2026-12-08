@@ -3,6 +3,8 @@ import { Link } from 'react-router-dom';
 import { DashboardNavItem, DashboardShell } from '../components/DashboardShell';
 import {
   AdminOverviewResponse,
+  AdminSupportResponse,
+  AdminUsageOverview,
   apiFetch,
   AuthMeResponse,
   ClientConfig,
@@ -15,7 +17,9 @@ import {
 
 export function AdminPortalPage() {
   const [overview, setOverview] = useState<AdminOverviewResponse>(FALLBACK_ADMIN_OVERVIEW);
-  const [activeNav, setActiveNav] = useState<'overview' | 'clients' | 'config' | 'schedules'>('overview');
+  const [adminUsage, setAdminUsage] = useState<AdminUsageOverview | null>(null);
+  const [adminSupport, setAdminSupport] = useState<AdminSupportResponse | null>(null);
+  const [activeNav, setActiveNav] = useState<'overview' | 'clients' | 'config' | 'schedules' | 'usage' | 'support'>('overview');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedClientId, setSelectedClientId] = useState('darion_demo_realty');
   const [configJson, setConfigJson] = useState(JSON.stringify(FALLBACK_CLIENT_CONFIG, null, 2));
@@ -47,6 +51,12 @@ export function AdminPortalPage() {
         `/api/v1/clients/${encodeURIComponent(ov.active_client_id)}/config`
       );
       setConfigJson(JSON.stringify(cfg, null, 2));
+      const [usageRes, supRes] = await Promise.all([
+        apiFetch<AdminUsageOverview>('/api/v1/admin/usage').catch(() => null),
+        apiFetch<AdminSupportResponse>('/api/v1/admin/support/tickets').catch(() => null),
+      ]);
+      setAdminUsage(usageRes);
+      setAdminSupport(supRes);
     } catch {
       setOverview(FALLBACK_ADMIN_OVERVIEW);
       setGlobalBookings(FALLBACK_DASHBOARD.bookings);
@@ -194,6 +204,8 @@ export function AdminPortalPage() {
     { id: 'clients', label: 'Tenants Directory', iconKey: 'building', badge: overview.clients.length },
     { id: 'config', label: 'Config Studio', iconKey: 'code' },
     { id: 'schedules', label: 'Global Schedules', iconKey: 'calendar', badge: globalBookings.length },
+    { id: 'usage', label: 'Plans & Usage', iconKey: 'pricing', badge: adminUsage ? `₹${Math.round(adminUsage.totals.mrr_inr / 1000)}k` : undefined },
+    { id: 'support', label: 'Support Queue', iconKey: 'shield', badge: adminSupport?.counts.open || undefined },
   ];
 
   const sectionLabel = navItems.find((n) => n.id === activeNav)?.label ?? 'Operations';
@@ -550,6 +562,261 @@ export function AdminPortalPage() {
               </tbody>
             </table>
           </div>
+        </div>
+      )}
+
+      {/* PLANS & USAGE OVERVIEW */}
+      {activeNav === 'usage' && (
+        <div className="space-y-4">
+          {adminUsage && (
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+              <div className="rounded-xl border border-[#e4e6ef] bg-white px-4 py-3">
+                <span className="font-matter-semi-mono text-[10px] uppercase text-tx-tertiary">Monthly Recurring (MRR)</span>
+                <p className="font-semibold text-xl text-tx mt-1">₹{adminUsage.totals.mrr_inr.toLocaleString('en-IN')}</p>
+              </div>
+              <div className="rounded-xl border border-[#e4e6ef] bg-white px-4 py-3">
+                <span className="font-matter-semi-mono text-[10px] uppercase text-tx-tertiary">Overage Billed</span>
+                <p className="font-semibold text-xl text-sr-indigo-700 mt-1">₹{adminUsage.totals.overage_inr.toLocaleString('en-IN')}</p>
+              </div>
+              <div className="rounded-xl border border-[#e4e6ef] bg-white px-4 py-3">
+                <span className="font-matter-semi-mono text-[10px] uppercase text-tx-tertiary">Answered Voice Mins</span>
+                <p className="font-semibold text-xl text-tx mt-1">{adminUsage.totals.total_minutes}</p>
+              </div>
+              <div className="rounded-xl border border-[#e4e6ef] bg-white px-4 py-3">
+                <span className="font-matter-semi-mono text-[10px] uppercase text-tx-tertiary">Metered Tenants</span>
+                <p className="font-semibold text-xl text-emerald-700 mt-1">{adminUsage.totals.clients}</p>
+              </div>
+            </div>
+          )}
+
+          <div className="rounded-xl border border-[#e4e6ef] bg-white overflow-hidden">
+            <div className="px-4 py-3 border-b border-[#e4e6ef] bg-[#fafbfe]">
+              <h2 className="font-matter font-semibold text-sm text-tx">Tenant Plans, Quotas &amp; Estimated Margin</h2>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-[#e4e6ef] text-[10.5px] font-matter-semi-mono uppercase text-tx-tertiary bg-[#fafbfe]">
+                    <th className="py-2.5 px-4">Tenant</th>
+                    <th className="py-2.5 px-3">Plan Tier</th>
+                    <th className="py-2.5 px-3">Voice Minutes</th>
+                    <th className="py-2.5 px-3">Alerts</th>
+                    <th className="py-2.5 px-3">Overage</th>
+                    <th className="py-2.5 px-3">Est. Margin</th>
+                    <th className="py-2.5 px-4">Quota State</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#eef0f6]">
+                  {(adminUsage?.tenants ?? []).map((t) => (
+                    <tr key={t.client_id} className="hover:bg-[#fafbfe]">
+                      <td className="py-3 px-4">
+                        <div className="font-medium text-tx">{t.agency_name}</div>
+                        <div className="text-[11px] font-mono text-tx-tertiary">{t.client_id}</div>
+                      </td>
+                      <td className="py-3 px-3">
+                        <span className="font-medium text-tx">{t.plan_name}</span>
+                        <span className="block text-[11px] text-tx-tertiary">₹{t.monthly_price_inr.toLocaleString('en-IN')}/mo · {t.status}</span>
+                      </td>
+                      <td className="py-3 px-3 tabular-nums">
+                        {t.voice_minutes_used} / {t.included_voice_minutes} ({t.minutes_pct}%)
+                      </td>
+                      <td className="py-3 px-3 tabular-nums">{t.notifications_used}</td>
+                      <td className="py-3 px-3 tabular-nums">₹{t.overage_inr.toFixed(2)}</td>
+                      <td className="py-3 px-3 tabular-nums text-emerald-700 font-medium">{t.estimated_gross_margin_pct}%</td>
+                      <td className="py-3 px-4">
+                        <span className="px-2 py-0.5 rounded text-[10px] font-matter-semi-mono uppercase bg-[#f4f5f8] border border-[#dcdfe9]">
+                          {t.quota_alert}
+                        </span>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-[#e4e6ef] bg-white overflow-hidden">
+            <div className="px-4 py-3 border-b border-[#e4e6ef] bg-[#fafbfe] flex items-center justify-between">
+              <h2 className="font-matter font-semibold text-sm text-tx">GST Tax Invoices &amp; Collections</h2>
+              <button
+                type="button"
+                onClick={async () => {
+                  const res = await apiFetch<{ checked_tenants: number; dunning_actions: unknown[]; quota_alerts_emitted: number }>(
+                    '/api/v1/admin/billing/run-sweep',
+                    { method: 'POST', body: JSON.stringify({}) }
+                  );
+                  await loadOverview();
+                  notify(`Swept ${res.checked_tenants} tenant(s): ${res.quota_alerts_emitted} quota alert(s), ${res.dunning_actions.length} dunning action(s).`);
+                }}
+                className="h-8 px-3 rounded-lg border border-[#dcdfe9] bg-white hover:bg-[#f4f5f8] text-xs font-medium text-tx cursor-pointer"
+              >
+                Run Billing &amp; Dunning Sweep
+              </button>
+            </div>
+            {!(adminUsage?.invoices ?? []).length ? (
+              <div className="p-6 text-center text-xs text-tx-tertiary">No GST invoices generated yet.</div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-[#e4e6ef] text-[10.5px] font-matter-semi-mono uppercase text-tx-tertiary bg-[#fafbfe]">
+                      <th className="py-2.5 px-4">Invoice #</th>
+                      <th className="py-2.5 px-3">Tenant</th>
+                      <th className="py-2.5 px-3">Subtotal + 18% GST</th>
+                      <th className="py-2.5 px-3">Total (INR)</th>
+                      <th className="py-2.5 px-3">Status</th>
+                      <th className="py-2.5 px-4 text-right">Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#eef0f6]">
+                    {(adminUsage?.invoices ?? []).map((inv) => (
+                      <tr key={inv.id} className="hover:bg-[#fafbfe]">
+                        <td className="py-2.5 px-4 font-mono font-medium text-tx">{inv.invoice_number}</td>
+                        <td className="py-2.5 px-3 font-mono text-sr-indigo-800">{inv.client_id}</td>
+                        <td className="py-2.5 px-3 tabular-nums text-tx-secondary">
+                          ₹{inv.subtotal_inr.toFixed(2)} + ₹{inv.gst_inr.toFixed(2)}
+                        </td>
+                        <td className="py-2.5 px-3 tabular-nums font-semibold text-tx">₹{inv.total_inr.toFixed(2)}</td>
+                        <td className="py-2.5 px-3">
+                          <span
+                            className={`px-2 py-0.5 rounded text-[10px] font-matter-semi-mono uppercase border ${
+                              inv.status === 'paid'
+                                ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                : 'bg-amber-50 text-amber-800 border-amber-200'
+                            }`}
+                          >
+                            {inv.status}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-4 text-right whitespace-nowrap space-x-1.5">
+                          <a
+                            href={inv.pdf_url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="px-2 py-1 rounded border border-[#dcdfe9] hover:bg-[#f4f5f8] text-[11px] text-tx"
+                          >
+                            Receipt ↗
+                          </a>
+                          <a
+                            href={`${inv.pdf_url}?format=pdf`}
+                            className="px-2 py-1 rounded border border-[#dcdfe9] hover:bg-[#f4f5f8] text-[11px] text-tx"
+                          >
+                            PDF ↓
+                          </a>
+                          {inv.status !== 'paid' && (
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                await apiFetch(`/api/v1/admin/billing/mark-paid/${inv.id}`, { method: 'POST' });
+                                await loadOverview();
+                                notify(`Marked ${inv.invoice_number} paid.`);
+                              }}
+                              className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] cursor-pointer"
+                            >
+                              Mark Paid
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* SUPPORT TRIAGE QUEUE */}
+      {activeNav === 'support' && (
+        <div className="rounded-xl border border-[#e4e6ef] bg-white overflow-hidden">
+          <div className="px-4 py-3 border-b border-[#e4e6ef] bg-[#fafbfe] flex items-center justify-between">
+            <h2 className="font-matter font-semibold text-sm text-tx">
+              Customer Support Queue ({adminSupport?.counts.open ?? 0} open · {adminSupport?.counts.p1_open ?? 0} P1 urgent)
+            </h2>
+          </div>
+          {!(adminSupport?.tickets ?? []).length ? (
+            <div className="p-8 text-center text-xs text-tx-tertiary">No support tickets logged yet.</div>
+          ) : (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead>
+                  <tr className="border-b border-[#e4e6ef] text-[10.5px] font-matter-semi-mono uppercase text-tx-tertiary bg-[#fafbfe]">
+                    <th className="py-2.5 px-4">Tenant &amp; Subject</th>
+                    <th className="py-2.5 px-3">Category</th>
+                    <th className="py-2.5 px-3">Priority</th>
+                    <th className="py-2.5 px-3">Status</th>
+                    <th className="py-2.5 px-4 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#eef0f6]">
+                  {(adminSupport?.tickets ?? []).map((t) => (
+                    <tr key={t.id} className="hover:bg-[#fafbfe]">
+                      <td className="py-3 px-4">
+                        <div className="font-medium text-tx">{t.subject}</div>
+                        <div className="text-[11px] text-tx-tertiary">
+                          <span className="font-mono">{t.client_id}</span>
+                          {t.call_session_id ? ` · Call: ${t.call_session_id}` : ''}
+                        </div>
+                        <p className="text-[11px] text-tx-secondary mt-0.5 max-w-md truncate">{t.description}</p>
+                      </td>
+                      <td className="py-3 px-3 text-tx-secondary">{t.category.replace(/_/g, ' ')}</td>
+                      <td className="py-3 px-3">
+                        <span
+                          className={`px-2 py-0.5 rounded text-[10px] font-matter-semi-mono uppercase border ${
+                            t.priority === 'p1'
+                              ? 'bg-red-50 text-red-700 border-red-200'
+                              : 'bg-[#f4f5f8] text-tx-secondary border-[#dcdfe9]'
+                          }`}
+                        >
+                          {t.priority}
+                        </span>
+                      </td>
+                      <td className="py-3 px-3">
+                        <span className="px-2 py-0.5 rounded text-[10px] font-matter-semi-mono uppercase bg-[#f4f5f8] border border-[#dcdfe9]">
+                          {t.status.replace(/_/g, ' ')}
+                        </span>
+                      </td>
+                      <td className="py-3 px-4 text-right whitespace-nowrap space-x-1.5">
+                        {t.status === 'open' && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await apiFetch(`/api/v1/admin/support/tickets/${t.id}`, {
+                                method: 'PATCH',
+                                body: JSON.stringify({ status: 'in_progress' }),
+                              });
+                              await loadOverview();
+                              notify(`Started work on "${t.subject}".`);
+                            }}
+                            className="px-2 py-1 rounded border border-[#dcdfe9] hover:bg-[#f4f5f8] text-[11px] cursor-pointer"
+                          >
+                            Start Work
+                          </button>
+                        )}
+                        {t.status !== 'resolved' && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await apiFetch(`/api/v1/admin/support/tickets/${t.id}`, {
+                                method: 'PATCH',
+                                body: JSON.stringify({ status: 'resolved' }),
+                              });
+                              await loadOverview();
+                              notify(`Resolved ticket "${t.subject}".`);
+                            }}
+                            className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] cursor-pointer"
+                          >
+                            Resolve
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
       )}
 

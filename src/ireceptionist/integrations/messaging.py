@@ -105,13 +105,15 @@ class MessagingDispatcher:
         agent_name: str,
         agent_phone: str,
         calendar_link: str = "",
+        manage_url: str = "",
         webhook_url: str = "",
         whatsapp_enabled: bool = True,
         sms_enabled: bool = True,
     ) -> ConfirmationReport:
+        manage_suffix = f" Manage or reschedule: {manage_url}" if manage_url else ""
         prospect_msg = (
             f"Hi {prospect_name}, your site visit for {project_name} with {agency_name} "
-            f"is confirmed for {visit_time_display}. Relationship Manager: {agent_name} ({agent_phone})."
+            f"is confirmed for {visit_time_display}. Relationship Manager: {agent_name} ({agent_phone}).{manage_suffix}"
         )
         agent_msg = (
             f"New Qualified Site Visit ({agency_name}): {prospect_name} ({prospect_phone}) "
@@ -187,6 +189,41 @@ class MessagingDispatcher:
             )
 
         return report
+
+    async def send_system_alert(
+        self,
+        *,
+        recipient_phone: str,
+        message: str,
+        whatsapp_enabled: bool = True,
+        sms_enabled: bool = True,
+    ) -> DispatchResult | None:
+        """Send an operational billing, quota, or dunning alert over WhatsApp or SMS."""
+        if not recipient_phone.strip() or not message.strip():
+            return None
+        if whatsapp_enabled:
+            ok = await self._dispatch_channel(
+                channel="whatsapp", recipient=recipient_phone, message=message
+            )
+            return DispatchResult(
+                channel="whatsapp",
+                recipient=recipient_phone,
+                delivered=ok,
+                provider=self._provider,
+                detail="system_alert",
+            )
+        if sms_enabled:
+            ok = await self._dispatch_channel(
+                channel="sms", recipient=recipient_phone, message=message
+            )
+            return DispatchResult(
+                channel="sms",
+                recipient=recipient_phone,
+                delivered=ok,
+                provider=self._provider,
+                detail="system_alert",
+            )
+        return None
 
     async def _dispatch_channel(
         self,

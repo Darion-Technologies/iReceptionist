@@ -12,6 +12,7 @@ from livekit.agents import RunContext, function_tool
 from ireceptionist.config.loader import format_inr_lakhs
 from ireceptionist.config.schema import ClientConfig
 from ireceptionist.integrations import CalendarService, CallStorage, MessagingDispatcher
+from ireceptionist.integrations.billing_storage import BillingStorage
 from ireceptionist.integrations.storage import QualificationStatus
 
 
@@ -71,6 +72,7 @@ class ReceptionistToolset:
         messaging: MessagingDispatcher,
         state: CallContextState,
         tts: Any = None,
+        billing: BillingStorage | None = None,
     ) -> None:
         self._config = config
         self._storage = storage
@@ -78,6 +80,7 @@ class ReceptionistToolset:
         self._messaging = messaging
         self._state = state
         self._tts = tts
+        self._billing = billing
 
     def as_tools(self) -> list[Any]:
         config = self._config
@@ -86,6 +89,7 @@ class ReceptionistToolset:
         messaging = self._messaging
         state = self._state
         tts = self._tts
+        billing = self._billing
 
         @function_tool
         async def record_qualified_lead(
@@ -258,6 +262,23 @@ class ReceptionistToolset:
                 whatsapp_dispatched=report.whatsapp_sent,
                 sms_dispatched=report.sms_sent,
             )
+            if billing is not None:
+                if report.whatsapp_sent:
+                    billing.record_usage_event(
+                        client_id=config.client_id,
+                        metric_type="whatsapp_msg",
+                        quantity=1.0,
+                        idempotency_key=f"notif:{booking.id}:whatsapp",
+                        metadata={"booking_id": booking.id, "source": "voice_agent"},
+                    )
+                if report.sms_sent:
+                    billing.record_usage_event(
+                        client_id=config.client_id,
+                        metric_type="sms_msg",
+                        quantity=1.0,
+                        idempotency_key=f"notif:{booking.id}:sms",
+                        metadata={"booking_id": booking.id, "source": "voice_agent"},
+                    )
 
             return json.dumps(
                 {

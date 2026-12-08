@@ -7,11 +7,15 @@ import {
   AuthMeResponse,
   ClientDashboardResponse,
   ClientSlotsResponse,
+  ClientSupportResponse,
+  ClientUsageSummary,
   FALLBACK_DASHBOARD,
   FALLBACK_TRANSCRIPT,
   formatInr,
   formatSlotTime,
+  InvoiceItem,
   QualificationStatus,
+  SupportTicketItem,
   TeamMember,
   TranscriptEntry,
 } from '../lib/api';
@@ -56,7 +60,23 @@ export function ClientPortalPage() {
 
   const [data, setData] = useState<ClientDashboardResponse>(FALLBACK_DASHBOARD);
   const [loading, setLoading] = useState(true);
-  const [activeNav, setActiveNav] = useState<'schedule' | 'leads' | 'calls' | 'inventory' | 'calendar' | 'team'>('schedule');
+  const [activeNav, setActiveNav] = useState<'schedule' | 'leads' | 'calls' | 'inventory' | 'calendar' | 'team' | 'usage' | 'support'>('schedule');
+  const [supportData, setSupportData] = useState<ClientSupportResponse | null>(null);
+  const [ticketCat, setTicketCat] = useState<SupportTicketItem['category']>('voice_tuning');
+  const [ticketPriority, setTicketPriority] = useState<SupportTicketItem['priority']>('p2');
+  const [ticketSubject, setTicketSubject] = useState('');
+  const [ticketDesc, setTicketDesc] = useState('');
+  const [ticketCallId, setTicketCallId] = useState<string | null>(null);
+  const [ticketSaving, setTicketSaving] = useState(false);
+  const [usageSummary, setUsageSummary] = useState<ClientUsageSummary | null>(null);
+  const [subPlan, setSubPlan] = useState<'pilot' | 'starter' | 'growth' | 'enterprise'>('growth');
+  const [subCycle, setSubCycle] = useState<'monthly' | 'annual'>('monthly');
+  const [subPolicy, setSubPolicy] = useState<'auto_overage' | 'failover_cap'>('auto_overage');
+  const [subGstin, setSubGstin] = useState('');
+  const [subEmail, setSubEmail] = useState('');
+  const [subSaving, setSubSaving] = useState(false);
+  const [invoices, setInvoices] = useState<InvoiceItem[]>([]);
+  const [checkoutBusy, setCheckoutBusy] = useState(false);
   const [members, setMembers] = useState<TeamMember[]>([]);
   const [inviteEmail, setInviteEmail] = useState('');
   const [inviteRole, setInviteRole] = useState<TeamMember['role']>('rm_coordinator');
@@ -94,6 +114,8 @@ export function ClientPortalPage() {
     return `${d.toISOString().slice(0, 10)}T11:00`;
   });
   const [bookNotes, setBookNotes] = useState('');
+  const [dpdpPhone, setDpdpPhone] = useState('');
+  const [dpdpBusy, setDpdpBusy] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
 
   const loadSlots = async (id: string, dateStr: string) => {
@@ -138,11 +160,41 @@ export function ClientPortalPage() {
     }
   };
 
+  const loadUsage = async (id: string) => {
+    try {
+      const [u, invRes] = await Promise.all([
+        apiFetch<ClientUsageSummary>(`/api/v1/clients/${encodeURIComponent(id)}/usage`),
+        apiFetch<{ invoices: InvoiceItem[] }>(`/api/v1/clients/${encodeURIComponent(id)}/invoices`).catch(() => ({ invoices: [] })),
+      ]);
+      setUsageSummary(u);
+      setInvoices(invRes.invoices || []);
+      setSubPlan(u.subscription.plan_code);
+      setSubCycle(u.subscription.billing_cycle);
+      setSubPolicy(u.subscription.overage_policy);
+      setSubGstin(u.subscription.gstin);
+      setSubEmail(u.subscription.billing_email);
+    } catch {
+      setUsageSummary(null);
+      setInvoices([]);
+    }
+  };
+
+  const loadSupport = async (id: string) => {
+    try {
+      const s = await apiFetch<ClientSupportResponse>(`/api/v1/clients/${encodeURIComponent(id)}/support`);
+      setSupportData(s);
+    } catch {
+      setSupportData(null);
+    }
+  };
+
   useEffect(() => {
     apiFetch<AuthMeResponse>('/api/v1/auth/me')
       .then((me) => {
         if (me.auth_mode === 'enforced' && !me.authenticated) return;
         loadDashboard(clientId);
+        loadUsage(clientId);
+        loadSupport(clientId);
         apiFetch<TeamMember[]>(`/api/v1/clients/${encodeURIComponent(clientId)}/members`)
           .then(setMembers)
           .catch(() => setMembers([]));
@@ -279,7 +331,7 @@ export function ClientPortalPage() {
           method: 'PATCH',
           body: JSON.stringify({ confirmation_status: nextStatus }),
         });
-        await Promise.all([loadDashboard(clientId), loadSlots(clientId, timelineDate)]);
+        await Promise.all([loadDashboard(clientId), loadSlots(clientId, timelineDate), loadUsage(clientId)]);
         showToast(`Booking updated to ${nextStatus}.`);
         return;
       } catch (err) {
@@ -336,7 +388,7 @@ export function ClientPortalPage() {
         setBookOpen(false);
         setBookName('');
         setBookNotes('');
-        await Promise.all([loadDashboard(clientId), loadSlots(clientId, timelineDate)]);
+        await Promise.all([loadDashboard(clientId), loadSlots(clientId, timelineDate), loadUsage(clientId)]);
         showToast(`Confirmed ${bookProject} visit.`);
         return;
       } catch (err) {
@@ -461,6 +513,18 @@ export function ClientPortalPage() {
       badge: liveSlots?.google_sync.connected ? 'Live' : 'Local',
     },
     { id: 'team', label: 'Team & Setup', iconKey: 'shield', badge: members.length || undefined },
+    {
+      id: 'usage',
+      label: 'Usage & Plan',
+      iconKey: 'pricing',
+      badge: usageSummary ? `${usageSummary.usage.minutes_pct}%` : undefined,
+    },
+    {
+      id: 'support',
+      label: 'Support & SLA',
+      iconKey: 'doc',
+      badge: supportData ? supportData.tickets.filter((t) => t.status !== 'resolved').length || undefined : undefined,
+    },
   ];
 
   const sectionTitle = navItems.find((n) => n.id === activeNav)?.label ?? terms.visitNoun;
@@ -511,6 +575,31 @@ export function ClientPortalPage() {
         </>
       }
     >
+      {usageSummary && usageSummary.usage.quota_alert !== 'ok' && (
+        <div
+          className={`rounded-xl border px-4 py-2.5 text-xs flex items-center justify-between ${
+            usageSummary.usage.quota_alert === 'failover_cap_reached'
+              ? 'border-red-200 bg-red-50 text-red-900'
+              : 'border-amber-200 bg-amber-50 text-amber-900'
+          }`}
+        >
+          <span>
+            {usageSummary.usage.quota_alert === 'failover_cap_reached'
+              ? `Monthly voice quota reached (${usageSummary.usage.voice_minutes_used}/${usageSummary.subscription.included_voice_minutes} mins). New calls transfer directly to your RM failover phone.`
+              : usageSummary.usage.quota_alert === 'overage_active'
+              ? `Included voice/message allowance reached (${usageSummary.usage.voice_minutes_used}/${usageSummary.subscription.included_voice_minutes} mins). Auto-overage is active (₹${usageSummary.usage.overage_inr.toFixed(2)} accrued).`
+              : `Approaching monthly quota: ${usageSummary.usage.minutes_pct}% of voice minutes used.`}
+          </span>
+          <button
+            type="button"
+            onClick={() => setActiveNav('usage')}
+            className="font-semibold underline cursor-pointer shrink-0 ml-3"
+          >
+            Review Plan
+          </button>
+        </div>
+      )}
+
       {toast && (
         <div className="rounded-xl border border-sr-indigo-200 bg-sr-indigo-50 px-4 py-2.5 text-xs text-sr-indigo-900 flex items-center justify-between">
           <span>{toast}</span>
@@ -927,9 +1016,26 @@ export function ClientPortalPage() {
           </div>
 
           <div className="lg:col-span-7 rounded-xl border border-[#e4e6ef] bg-white overflow-hidden">
-            <div className="px-4 py-3 border-b border-[#e4e6ef] bg-[#fafbfe] flex items-center justify-between">
+            <div className="px-4 py-3 border-b border-[#e4e6ef] bg-[#fafbfe] flex items-center justify-between gap-2">
               <h2 className="font-matter font-semibold text-sm text-tx">Transcript Inspector</h2>
-              <span className="font-mono text-[11px] text-tx-tertiary">{selectedCallId ?? 'Select a call'}</span>
+              <div className="flex items-center gap-2">
+                <span className="font-mono text-[11px] text-tx-tertiary">{selectedCallId ?? 'Select a call'}</span>
+                {selectedCallId && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTicketCallId(selectedCallId);
+                      setTicketCat('voice_tuning');
+                      setTicketSubject(`Review call ${selectedCallId.slice(0, 8)}`);
+                      setTicketDesc('');
+                      setActiveNav('support');
+                    }}
+                    className="px-2.5 py-1 rounded-md border border-[#dcdfe9] bg-white hover:bg-[#f4f5f8] text-[11px] font-medium text-tx cursor-pointer"
+                  >
+                    ⚑ Report Call Issue
+                  </button>
+                )}
+              </div>
             </div>
             <div className="p-4 space-y-2.5 max-h-[540px] overflow-y-auto">
               {transcriptEntries.length === 0 ? (
@@ -1357,6 +1463,567 @@ export function ClientPortalPage() {
                   <p className="text-[11px] font-mono break-all text-emerald-800">{lastInviteUrl}</p>
                 </div>
               )}
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* USAGE METERING & PLAN QUOTAS */}
+      {activeNav === 'usage' && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+          <div className="lg:col-span-7 space-y-4">
+            <div className="rounded-xl border border-[#e4e6ef] bg-white p-5 space-y-4 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h2 className="font-matter font-semibold text-sm text-tx">
+                    Current Plan: {usageSummary?.subscription.plan_name ?? 'Growth'} ({usageSummary?.subscription.billing_cycle ?? 'monthly'})
+                  </h2>
+                  <p className="text-[11px] text-tx-tertiary">
+                    ₹{(usageSummary?.subscription.monthly_price_inr ?? 12999).toLocaleString('en-IN')}/mo · Overage ₹{usageSummary?.subscription.overage_rate_inr ?? 11}/min
+                  </p>
+                </div>
+                <span className="px-2 py-0.5 rounded-md bg-sr-indigo-50 text-sr-indigo-800 border border-sr-indigo-200 text-[10.5px] font-matter-semi-mono uppercase">
+                  {usageSummary?.subscription.status ?? 'trialing'}
+                </span>
+              </div>
+
+              <div className="space-y-3">
+                <div>
+                  <div className="flex justify-between mb-1">
+                    <span className="font-medium text-tx">Answered Voice Minutes</span>
+                    <span className="tabular-nums text-tx-secondary">
+                      {usageSummary?.usage.voice_minutes_used ?? 0} / {usageSummary?.subscription.included_voice_minutes ?? 1500} mins ({usageSummary?.usage.minutes_pct ?? 0}%)
+                    </span>
+                  </div>
+                  <div className="h-2 rounded-full bg-[#eef0f6] overflow-hidden">
+                    <div
+                      className="h-full bg-sr-indigo-600 rounded-full transition-all"
+                      style={{ width: `${Math.min(100, usageSummary?.usage.minutes_pct ?? 0)}%` }}
+                    />
+                  </div>
+                </div>
+
+                <div>
+                  <div className="flex justify-between mb-1">
+                    <span className="font-medium text-tx">WhatsApp &amp; SMS Confirmations</span>
+                    <span className="tabular-nums text-tx-secondary">
+                      {usageSummary?.usage.notifications_used ?? 0} / {usageSummary?.subscription.included_notifications ?? 1000} alerts ({usageSummary?.usage.notifications_pct ?? 0}%)
+                    </span>
+                  </div>
+                  <div className="h-2 rounded-full bg-[#eef0f6] overflow-hidden">
+                    <div
+                      className="h-full bg-emerald-600 rounded-full transition-all"
+                      style={{ width: `${Math.min(100, usageSummary?.usage.notifications_pct ?? 0)}%` }}
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <div className="rounded-lg bg-[#fafbfe] border border-[#e4e6ef] p-3 flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <span className="text-tx-secondary block">Accrued Cycle Overage Charges</span>
+                  <span className="font-semibold text-sm text-tx tabular-nums">
+                    ₹{(usageSummary?.usage.overage_inr ?? 0).toFixed(2)}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={checkoutBusy}
+                    onClick={async () => {
+                      setCheckoutBusy(true);
+                      try {
+                        const res = await apiFetch<{
+                          mode: string;
+                          short_url?: string | null;
+                          detail: string;
+                        }>(`/api/v1/clients/${encodeURIComponent(data.client.client_id)}/billing/checkout`, {
+                          method: 'POST',
+                          body: JSON.stringify({ plan_code: subPlan, billing_cycle: subCycle }),
+                        });
+                        if (res.short_url) {
+                          window.open(res.short_url, '_blank', 'noopener,noreferrer');
+                        }
+                        await loadUsage(clientId);
+                        showToast(res.detail);
+                      } catch (err) {
+                        showToast(err instanceof Error ? err.message : 'Unable to start Razorpay checkout.');
+                      } finally {
+                        setCheckoutBusy(false);
+                      }
+                    }}
+                    className="h-8 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white text-xs font-medium cursor-pointer"
+                  >
+                    {checkoutBusy
+                      ? 'Connecting…'
+                      : usageSummary?.subscription.razorpay_subscription_id
+                      ? 'Manage / Renew Autopay'
+                      : 'Activate UPI / Card Autopay'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        await apiFetch(
+                          `/api/v1/clients/${encodeURIComponent(data.client.client_id)}/billing/generate-invoice`,
+                          { method: 'POST' }
+                        );
+                        await loadUsage(clientId);
+                        showToast('Generated GST tax invoice for current cycle.');
+                      } catch (err) {
+                        showToast(err instanceof Error ? err.message : 'Could not generate invoice.');
+                      }
+                    }}
+                    className="h-8 px-3 rounded-lg border border-[#dcdfe9] bg-white hover:bg-[#f4f5f8] text-xs font-medium text-tx cursor-pointer"
+                  >
+                    + Generate GST Invoice
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* GST Tax Invoices Table */}
+            <div className="rounded-xl border border-[#e4e6ef] bg-white overflow-hidden">
+              <div className="px-4 py-3 border-b border-[#e4e6ef] bg-[#fafbfe] flex items-center justify-between">
+                <h3 className="font-matter font-semibold text-sm text-tx">GST Tax Invoices ({invoices.length})</h3>
+                <span className="text-[11px] text-tx-tertiary font-matter-semi-mono">SAC 998314 · 18% GST</span>
+              </div>
+              {invoices.length === 0 ? (
+                <div className="p-6 text-center text-xs text-tx-tertiary">
+                  No invoices issued yet. Click &quot;Activate UPI / Card Autopay&quot; or &quot;+ Generate GST Invoice&quot;.
+                </div>
+              ) : (
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-[#e4e6ef] text-[10.5px] font-matter-semi-mono uppercase text-tx-tertiary bg-[#fafbfe]">
+                      <th className="py-2 px-4">Invoice #</th>
+                      <th className="py-2 px-3">Total (incl. GST)</th>
+                      <th className="py-2 px-3">Status</th>
+                      <th className="py-2 px-4 text-right">Receipt</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#eef0f6]">
+                    {invoices.map((inv) => (
+                      <tr key={inv.id}>
+                        <td className="py-2.5 px-4 font-mono font-medium text-tx">{inv.invoice_number}</td>
+                        <td className="py-2.5 px-3 tabular-nums font-medium text-tx">₹{inv.total_inr.toFixed(2)}</td>
+                        <td className="py-2.5 px-3">
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-matter-semi-mono uppercase border ${
+                              inv.status === 'paid'
+                                ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                : 'bg-amber-50 text-amber-800 border-amber-200'
+                            }`}
+                          >
+                            {inv.status}
+                          </span>
+                        </td>
+                        <td className="py-2.5 px-4 text-right space-x-2 whitespace-nowrap">
+                          <a
+                            href={inv.pdf_url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="text-sr-indigo-700 hover:underline font-medium"
+                          >
+                            View ↗
+                          </a>
+                          <a
+                            href={`${inv.pdf_url}?format=pdf`}
+                            className="text-tx-secondary hover:text-tx underline font-medium"
+                          >
+                            PDF ↓
+                          </a>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+
+            <div className="rounded-xl border border-[#e4e6ef] bg-white overflow-hidden">
+              <div className="px-4 py-3 border-b border-[#e4e6ef] bg-[#fafbfe]">
+                <h3 className="font-matter font-semibold text-sm text-tx">Recent Usage Ledger</h3>
+              </div>
+              {!usageSummary?.recent_events.length ? (
+                <div className="p-6 text-center text-xs text-tx-tertiary">
+                  No metered calls or messages recorded yet in this billing cycle.
+                </div>
+              ) : (
+                <table className="w-full text-left border-collapse text-xs">
+                  <thead>
+                    <tr className="border-b border-[#e4e6ef] text-[10.5px] font-matter-semi-mono uppercase text-tx-tertiary bg-[#fafbfe]">
+                      <th className="py-2 px-4">Metric</th>
+                      <th className="py-2 px-3">Qty</th>
+                      <th className="py-2 px-3">Overage</th>
+                      <th className="py-2 px-4 text-right">Time</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#eef0f6]">
+                    {usageSummary.recent_events.map((ev) => (
+                      <tr key={ev.id}>
+                        <td className="py-2.5 px-4 font-medium text-tx">{ev.metric_type}</td>
+                        <td className="py-2.5 px-3 tabular-nums">{ev.quantity}</td>
+                        <td className="py-2.5 px-3 tabular-nums">₹{ev.amount_inr.toFixed(2)}</td>
+                        <td className="py-2.5 px-4 text-right text-tx-tertiary tabular-nums">
+                          {formatSlotTime(ev.recorded_at, data.client.agency.timezone)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          </div>
+
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              setSubSaving(true);
+              try {
+                await apiFetch(`/api/v1/clients/${encodeURIComponent(data.client.client_id)}/subscription`, {
+                  method: 'PUT',
+                  body: JSON.stringify({
+                    plan_code: subPlan,
+                    billing_cycle: subCycle,
+                    overage_policy: subPolicy,
+                    gstin: subGstin,
+                    billing_email: subEmail,
+                  }),
+                });
+                await loadUsage(clientId);
+                showToast('Subscription plan & quota settings updated.');
+              } catch (err) {
+                showToast(err instanceof Error ? err.message : 'Could not save plan settings.');
+              } finally {
+                setSubSaving(false);
+              }
+            }}
+            className="lg:col-span-5 rounded-xl border border-[#e4e6ef] bg-white overflow-hidden h-fit"
+          >
+            <div className="px-4 py-3 border-b border-[#e4e6ef] bg-[#fafbfe]">
+              <h2 className="font-matter font-semibold text-sm text-tx">Plan, Overages &amp; GST Details</h2>
+            </div>
+            <div className="p-4 space-y-3 text-xs">
+              <div>
+                <label className="block font-medium text-tx mb-1">SaaS Plan Tier</label>
+                <select
+                  value={subPlan}
+                  onChange={(e) => setSubPlan(e.target.value as typeof subPlan)}
+                  className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9] bg-white"
+                >
+                  <option value="pilot">14-Day Pilot (₹999 · 100 mins)</option>
+                  <option value="starter">Starter (₹4,999/mo · 400 mins)</option>
+                  <option value="growth">Growth (₹12,999/mo · 1,500 mins)</option>
+                  <option value="enterprise">Enterprise (₹29,999/mo · 4,500 mins)</option>
+                </select>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-medium text-tx mb-1">Billing Cycle</label>
+                  <select
+                    value={subCycle}
+                    onChange={(e) => setSubCycle(e.target.value as typeof subCycle)}
+                    className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9] bg-white"
+                  >
+                    <option value="monthly">Monthly</option>
+                    <option value="annual">Annual (20% Off)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-medium text-tx mb-1">At 100% Quota</label>
+                  <select
+                    value={subPolicy}
+                    onChange={(e) => setSubPolicy(e.target.value as typeof subPolicy)}
+                    className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9] bg-white"
+                  >
+                    <option value="auto_overage">Allow Overage</option>
+                    <option value="failover_cap">Transfer to RM</option>
+                  </select>
+                </div>
+              </div>
+              <div>
+                <label className="block font-medium text-tx mb-1">Billing Email</label>
+                <input
+                  type="email"
+                  value={subEmail}
+                  onChange={(e) => setSubEmail(e.target.value)}
+                  placeholder="accounts@company.in"
+                  className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9]"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-tx mb-1">Company GSTIN (Optional)</label>
+                <input
+                  type="text"
+                  value={subGstin}
+                  onChange={(e) => setSubGstin(e.target.value)}
+                  placeholder="36AABCU9603R1ZM"
+                  className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9] uppercase font-mono"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={subSaving}
+                className="w-full h-9 rounded-lg bg-sr-indigo-600 hover:bg-sr-indigo-500 disabled:opacity-60 text-white font-medium cursor-pointer"
+              >
+                {subSaving ? 'Updating Plan…' : 'Update Plan & Quotas'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* IN-PORTAL SUPPORT & SLA */}
+      {activeNav === 'support' && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+          <div className="lg:col-span-7 space-y-4">
+            <div className="rounded-xl border border-[#e4e6ef] bg-white p-5 space-y-3 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <div>
+                  <h2 className="font-matter font-semibold text-sm text-tx">
+                    Support Plan Coverage ({(supportData?.plan_code ?? 'growth').toUpperCase()})
+                  </h2>
+                  <p className="text-[11px] text-tx-tertiary">{supportData?.sla.channels ?? 'WhatsApp + In-Portal + Email'}</p>
+                </div>
+                <span className="px-2.5 py-0.5 rounded-md bg-emerald-50 text-emerald-800 border border-emerald-200 text-[10.5px] font-matter-semi-mono uppercase">
+                  Active Desk
+                </span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <div className="rounded-lg bg-[#fafbfe] border border-[#e4e6ef] p-3">
+                  <span className="text-[10.5px] text-tx-tertiary block">Coverage Window</span>
+                  <span className="font-semibold text-tx">{supportData?.sla.coverage ?? '7 Days/Week, 9 AM–9 PM IST'}</span>
+                </div>
+                <div className="rounded-lg bg-[#fafbfe] border border-[#e4e6ef] p-3">
+                  <span className="text-[10.5px] text-tx-tertiary block">P1 Outage SLA</span>
+                  <span className="font-semibold text-sr-indigo-700">{supportData?.sla.p1_sla ?? '< 1 hour'}</span>
+                </div>
+                <div className="rounded-lg bg-[#fafbfe] border border-[#e4e6ef] p-3">
+                  <span className="text-[10.5px] text-tx-tertiary block">P2 Functional SLA</span>
+                  <span className="font-semibold text-tx">{supportData?.sla.p2_sla ?? '< 6 hours'}</span>
+                </div>
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-[#e4e6ef] bg-white overflow-hidden">
+              <div className="px-4 py-3 border-b border-[#e4e6ef] bg-[#fafbfe]">
+                <h3 className="font-matter font-semibold text-sm text-tx">
+                  Support Tickets ({supportData?.tickets.length ?? 0})
+                </h3>
+              </div>
+              {!(supportData?.tickets.length) ? (
+                <div className="p-6 text-center text-xs text-tx-tertiary">
+                  No tickets opened yet. Flag any call from Call Logs or open a request on the right.
+                </div>
+              ) : (
+                <div className="divide-y divide-[#eef0f6]">
+                  {supportData.tickets.map((t) => (
+                    <div key={t.id} className="p-4 flex items-start justify-between gap-3 text-xs">
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex items-center gap-2">
+                          <span className="font-semibold text-tx">{t.subject}</span>
+                          <span className="px-1.5 py-0.5 rounded bg-[#f4f5f8] border border-[#dcdfe9] text-[10px] font-matter-semi-mono uppercase">
+                            {t.priority}
+                          </span>
+                          {t.call_session_id && (
+                            <span className="px-1.5 py-0.5 rounded bg-sr-indigo-50 text-sr-indigo-800 text-[10px] font-mono">
+                              Call {t.call_session_id.slice(0, 8)}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-tx-secondary">{t.description}</p>
+                        <p className="text-[11px] text-tx-tertiary">
+                          {t.category.replace(/_/g, ' ')} · {formatSlotTime(t.created_at, data.client.agency.timezone)}
+                        </p>
+                      </div>
+                      <span
+                        className={`shrink-0 px-2 py-0.5 rounded text-[10px] font-matter-semi-mono uppercase border ${
+                          t.status === 'resolved'
+                            ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                            : 'bg-amber-50 text-amber-800 border-amber-200'
+                        }`}
+                      >
+                        {t.status.replace(/_/g, ' ')}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="rounded-xl border border-[#e4e6ef] bg-white overflow-hidden">
+              <div className="px-4 py-3 border-b border-[#e4e6ef] bg-[#fafbfe] flex items-center justify-between">
+                <div>
+                  <h3 className="font-matter font-semibold text-sm text-tx">DPDP Privacy · Caller Data Export &amp; Erasure</h3>
+                  <p className="text-[11px] text-tx-secondary">Export or anonymize a prospect&apos;s phone number, leads, and call transcripts on request.</p>
+                </div>
+              </div>
+              <div className="p-4 flex flex-wrap items-center gap-2 text-xs">
+                <input
+                  type="text"
+                  value={dpdpPhone}
+                  onChange={(e) => setDpdpPhone(e.target.value)}
+                  placeholder="Caller phone e.g. +919876543210"
+                  className="flex-1 min-w-[200px] h-9 px-3 rounded-lg border border-[#dcdfe9]"
+                />
+                <button
+                  type="button"
+                  disabled={dpdpBusy || dpdpPhone.trim().length < 6}
+                  onClick={async () => {
+                    setDpdpBusy(true);
+                    try {
+                      const exported = await apiFetch<Record<string, unknown>>(
+                        `/api/v1/clients/${encodeURIComponent(data.client.client_id)}/dpdp/export?phone=${encodeURIComponent(dpdpPhone.trim())}`
+                      );
+                      const blob = new Blob([JSON.stringify(exported, null, 2)], { type: 'application/json' });
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement('a');
+                      a.href = url;
+                      a.download = `dpdp-${data.client.client_id}-${dpdpPhone.replace(/\D/g, '')}.json`;
+                      a.click();
+                      URL.revokeObjectURL(url);
+                      showToast('Downloaded DPDP caller data JSON bundle.');
+                    } catch (err) {
+                      showToast(err instanceof Error ? err.message : 'Export failed.');
+                    } finally {
+                      setDpdpBusy(false);
+                    }
+                  }}
+                  className="h-9 px-3 rounded-lg border border-[#dcdfe9] bg-white hover:bg-[#f7f8fc] font-medium text-tx cursor-pointer disabled:opacity-50"
+                >
+                  Export Data JSON
+                </button>
+                <button
+                  type="button"
+                  disabled={dpdpBusy || dpdpPhone.trim().length < 6}
+                  onClick={async () => {
+                    setDpdpBusy(true);
+                    try {
+                      const res = await apiFetch<{ calls_anonymized: number; leads_anonymized: number }>(
+                        `/api/v1/clients/${encodeURIComponent(data.client.client_id)}/dpdp/erase`,
+                        { method: 'POST', body: JSON.stringify({ phone: dpdpPhone.trim() }) }
+                      );
+                      await loadDashboard(clientId);
+                      showToast(`Anonymized ${res.calls_anonymized} call(s) & ${res.leads_anonymized} lead(s) per DPDP.`);
+                    } catch (err) {
+                      showToast(err instanceof Error ? err.message : 'Erasure failed.');
+                    } finally {
+                      setDpdpBusy(false);
+                    }
+                  }}
+                  className="h-9 px-3 rounded-lg border border-red-200 bg-red-50 hover:bg-red-100 font-medium text-red-700 cursor-pointer disabled:opacity-50"
+                >
+                  Erase Caller PII
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <form
+            onSubmit={async (e) => {
+              e.preventDefault();
+              setTicketSaving(true);
+              try {
+                await apiFetch(`/api/v1/clients/${encodeURIComponent(data.client.client_id)}/support/tickets`, {
+                  method: 'POST',
+                  body: JSON.stringify({
+                    category: ticketCat,
+                    priority: ticketPriority,
+                    subject: ticketSubject,
+                    description: ticketDesc,
+                    call_session_id: ticketCallId,
+                  }),
+                });
+                setTicketSubject('');
+                setTicketDesc('');
+                setTicketCallId(null);
+                await loadSupport(clientId);
+                showToast('Support ticket submitted to concierge desk.');
+              } catch (err) {
+                showToast(err instanceof Error ? err.message : 'Unable to submit ticket.');
+              } finally {
+                setTicketSaving(false);
+              }
+            }}
+            className="lg:col-span-5 rounded-xl border border-[#e4e6ef] bg-white overflow-hidden h-fit"
+          >
+            <div className="px-4 py-3 border-b border-[#e4e6ef] bg-[#fafbfe]">
+              <h2 className="font-matter font-semibold text-sm text-tx">Open Support Request</h2>
+            </div>
+            <div className="p-4 space-y-3 text-xs">
+              {ticketCallId && (
+                <div className="rounded-lg bg-sr-indigo-50 border border-sr-indigo-200 px-3 py-2 flex items-center justify-between text-sr-indigo-900">
+                  <span>Attached Call: <strong className="font-mono">{ticketCallId}</strong></span>
+                  <button
+                    type="button"
+                    onClick={() => setTicketCallId(null)}
+                    className="underline cursor-pointer text-[11px]"
+                  >
+                    Detach
+                  </button>
+                </div>
+              )}
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-medium text-tx mb-1">Category</label>
+                  <select
+                    value={ticketCat}
+                    onChange={(e) => setTicketCat(e.target.value as SupportTicketItem['category'])}
+                    className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9] bg-white"
+                  >
+                    <option value="voice_tuning">Voice / Pronunciation</option>
+                    <option value="calendar_sync">Google Calendar Sync</option>
+                    <option value="outage">Call Outage (P1)</option>
+                    <option value="billing">Billing &amp; GST</option>
+                    <option value="telephony">Phone Number / DID</option>
+                    <option value="other">Other</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-medium text-tx mb-1">Priority</label>
+                  <select
+                    value={ticketPriority}
+                    onChange={(e) => setTicketPriority(e.target.value as SupportTicketItem['priority'])}
+                    className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9] bg-white"
+                  >
+                    <option value="p2">P2 · Standard</option>
+                    <option value="p1">P1 · Urgent Outage</option>
+                    <option value="p3">P3 · General Question</option>
+                  </select>
+                </div>
+              </div>
+              <div>
+                <label className="block font-medium text-tx mb-1">Subject</label>
+                <input
+                  type="text"
+                  required
+                  minLength={3}
+                  value={ticketSubject}
+                  onChange={(e) => setTicketSubject(e.target.value)}
+                  placeholder="E.g. Pronounce Kokapet clearly in Telugu"
+                  className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9]"
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-tx mb-1">Details</label>
+                <textarea
+                  required
+                  minLength={5}
+                  rows={4}
+                  value={ticketDesc}
+                  onChange={(e) => setTicketDesc(e.target.value)}
+                  placeholder="Describe what happened or what FAQ wording to adjust..."
+                  className="w-full p-2.5 rounded-lg border border-[#dcdfe9]"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={ticketSaving}
+                className="w-full h-9 rounded-lg bg-sr-indigo-600 hover:bg-sr-indigo-500 disabled:opacity-60 text-white font-medium cursor-pointer"
+              >
+                {ticketSaving ? 'Submitting…' : 'Submit Support Ticket'}
+              </button>
             </div>
           </form>
         </div>

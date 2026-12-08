@@ -151,7 +151,13 @@ export function PublicBookingPage() {
           </p>
           <div className="flex flex-wrap justify-center gap-3 pt-2">
             {bookedResult.id && (
-              <Link to={`/visit/${bookedResult.id}`}>
+              <Link
+                to={
+                  bookedResult.manage_token
+                    ? `/visit/${bookedResult.id}?token=${encodeURIComponent(bookedResult.manage_token)}`
+                    : `/visit/${bookedResult.id}`
+                }
+              >
                 <GlowButton variant="primary">Manage / Reschedule Visit →</GlowButton>
               </Link>
             )}

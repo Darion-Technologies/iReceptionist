@@ -59,6 +59,13 @@ CREATE TABLE IF NOT EXISTS team_invites (
     accepted_at TEXT,
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS password_reset_tokens (
+    token_hash TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    used_at TEXT,
+    created_at TEXT NOT NULL
+);
 """
 
 
@@ -150,6 +157,7 @@ class AuthStorage:
         self._memberships: list[MembershipRecord] = []
         self._sessions: dict[str, SessionRecord] = {}
         self._invites: dict[str, InviteRecord] = {}
+        self._reset_tokens: dict[str, dict[str, Any]] = {}
 
     @property
     def is_postgres_enabled(self) -> bool:
@@ -725,3 +733,95 @@ class AuthStorage:
             full_name="Platform Superadmin",
             global_role="superadmin",
         )
+
+    def create_password_reset_token(
+        self, email: str, *, ttl_minutes: int = 30
+    ) -> tuple[str, UserRecord] | None:
+        """Create a single-use password reset token if a matching active user exists."""
+        user = self.get_user_by_email(email)
+        if user is None or not user.is_active:
+            return None
+        raw_token = secrets.token_urlsafe(32)
+        token_hash = _hash_session_token(raw_token)
+        now = datetime.now(UTC)
+        expires_at = now + timedelta(minutes=ttl_minutes)
+        if self.is_postgres_enabled:
+            with psycopg.connect(self._database_url) as conn, conn.cursor() as cur:
+                cur.execute(
+                    """
+                    INSERT INTO password_reset_tokens (token_hash, user_id, expires_at, created_at)
+                    VALUES (%s, %s::uuid, %s, %s)
+                    """,
+                    (token_hash, user.id, expires_at, now),
+                )
+                conn.commit()
+        elif self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO password_reset_tokens (token_hash, user_id, expires_at, created_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (token_hash, user.id, expires_at.isoformat(), now.isoformat()),
+                )
+                conn.commit()
+        else:
+            self._reset_tokens[token_hash] = {
+                "token_hash": token_hash,
+                "user_id": user.id,
+                "expires_at": expires_at,
+                "used_at": None,
+                "created_at": now,
+            }
+        return raw_token, user
+
+    def consume_password_reset_token(self, raw_token: str, new_password: str) -> bool:
+        """Validate a single-use reset token, update the password, and revoke active sessions."""
+        if not raw_token or not new_password:
+            return False
+        token_hash = _hash_session_token(raw_token.strip())
+        now = datetime.now(UTC)
+        user_id: str | None = None
+
+        if self.is_postgres_enabled:
+            with (
+                psycopg.connect(self._database_url, row_factory=dict_row) as conn,
+                conn.cursor() as cur,
+            ):
+                cur.execute(
+                    """
+                    UPDATE password_reset_tokens
+                    SET used_at = %s
+                    WHERE token_hash = %s AND used_at IS NULL AND expires_at > %s
+                    RETURNING user_id
+                    """,
+                    (now, token_hash, now),
+                )
+                row = cur.fetchone()
+                conn.commit()
+                if row:
+                    user_id = str(row["user_id"])
+        elif self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                row = conn.execute(
+                    "SELECT user_id, expires_at, used_at FROM password_reset_tokens WHERE token_hash = ?",
+                    (token_hash,),
+                ).fetchone()
+                if row and row["used_at"] is None and _parse_dt(row["expires_at"]) > now:
+                    conn.execute(
+                        "UPDATE password_reset_tokens SET used_at = ? WHERE token_hash = ? AND used_at IS NULL",
+                        (now.isoformat(), token_hash),
+                    )
+                    conn.commit()
+                    user_id = str(row["user_id"])
+        else:
+            rec = self._reset_tokens.get(token_hash)
+            if rec and rec["used_at"] is None and rec["expires_at"] > now:
+                rec["used_at"] = now
+                user_id = str(rec["user_id"])
+
+        if not user_id:
+            return False
+        self.update_password(user_id, new_password)
+        self.revoke_all_user_sessions(user_id)
+        return True

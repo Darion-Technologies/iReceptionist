@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import os
 import re
+import time as time_module
+from collections import deque
+from contextlib import asynccontextmanager
 from dataclasses import asdict
 from datetime import date as date_type, datetime, time, timedelta
 from functools import lru_cache
 from pathlib import Path
+from threading import Lock
 from typing import Annotated, Any
 from urllib.parse import urlencode
 from uuid import uuid4
@@ -22,11 +28,27 @@ from pydantic import BaseModel, Field
 
 from ireceptionist.api.auth_routes import (
     SessionCtxDep,
+    _require_client_admin,
+    create_visit_manage_token,
     require_client_access,
     require_superadmin,
+    require_visit_manage_access,
     router as auth_router,
 )
-from ireceptionist.api.telephony import build_exotel_sip_payload, build_plivo_sip_xml
+from ireceptionist.api.billing_routes import (
+    BillingStorageDep,
+    execute_billing_sweep,
+    get_billing_storage,
+    meter_booking_notifications,
+    router as billing_router,
+)
+from ireceptionist.api.support_routes import router as support_router
+from ireceptionist.api.telephony import (
+    build_exotel_sip_payload,
+    build_plivo_sip_xml,
+    verify_exotel_signature,
+    verify_plivo_signature,
+)
 from ireceptionist.config import (
     ClientConfig,
     ClientConfigNotFoundError,
@@ -153,6 +175,10 @@ class DemoTokenRequest(BaseModel):
     participant_name: str = "Browser Prospect"
 
 
+class DpdpEraseRequest(BaseModel):
+    phone: str = Field(min_length=6, max_length=32)
+
+
 def _enrich_bookings(storage: CallStorage, client_id: str | None = None) -> list[dict[str, Any]]:
     leads_by_id = {lead.id: lead for lead in storage.list_leads(client_id=client_id)}
     sessions_by_id = {
@@ -223,13 +249,78 @@ def _persist_active_client_env(client_id: str) -> None:
     get_settings.cache_clear()
 
 
+class SlidingWindowRateLimiter:
+    """Thread-safe per-IP fixed-window / sliding-window rate limiter."""
+
+    def __init__(self) -> None:
+        self._hits: dict[str, deque[float]] = {}
+        self._lock = Lock()
+
+    def check(self, key: str, *, limit: int, window_seconds: int = 60) -> tuple[bool, int]:
+        if limit <= 0:
+            return True, 0
+        now = time_module.monotonic()
+        cutoff = now - window_seconds
+        with self._lock:
+            q = self._hits.setdefault(key, deque())
+            while q and q[0] <= cutoff:
+                q.popleft()
+            if len(q) >= limit:
+                retry_after = max(1, int(q[0] + window_seconds - now))
+                return False, retry_after
+            q.append(now)
+            return True, 0
+
+
+_APP_LOGGER = logging.getLogger(__name__)
+
+
+def _client_ip(request: Request) -> str:
+    xff = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
+    if xff:
+        return xff
+    return request.client.host if request.client else "unknown"
+
+
 def create_app() -> FastAPI:
+    demo_rate_limiter = SlidingWindowRateLimiter()
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        settings = get_settings()
+        interval = settings.billing_sweep_interval_seconds
+        task: asyncio.Task[None] | None = None
+        if settings.app_env != "test" and interval > 0:
+            async def _sweep_loop() -> None:
+                while True:
+                    await asyncio.sleep(interval)
+                    try:
+                        live_settings = get_settings()
+                        billing = get_billing_storage(live_settings)
+                        await execute_billing_sweep(live_settings, billing)
+                    except Exception:
+                        _APP_LOGGER.exception("Periodic billing sweep failed")
+
+            task = asyncio.create_task(_sweep_loop())
+        try:
+            yield
+        finally:
+            if task is not None:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+
     app = FastAPI(
         title="Darion Group iReceptionist API",
         version="0.1.0",
         description="Telephony webhook bridge, Superadmin Control Plane, and Client Schedule Portal.",
+        lifespan=lifespan,
     )
     app.include_router(auth_router)
+    app.include_router(billing_router)
+    app.include_router(support_router)
 
     if FRONTEND_DIST_DIR.is_dir():
         for mount_name in ("assets", "cdn-assets", "fonts"):
@@ -256,6 +347,8 @@ def create_app() -> FastAPI:
     @app.get("/visit/{booking_id}", response_class=HTMLResponse)
     @app.get("/login", response_class=HTMLResponse)
     @app.get("/signup", response_class=HTMLResponse)
+    @app.get("/forgot-password", response_class=HTMLResponse)
+    @app.get("/reset-password", response_class=HTMLResponse)
     @app.get("/onboarding", response_class=HTMLResponse)
     @app.get("/account", response_class=HTMLResponse)
     @app.get("/invite/{token}", response_class=HTMLResponse)
@@ -447,6 +540,7 @@ def create_app() -> FastAPI:
 
     @app.post("/telephony/plivo/inbound")
     def plivo_inbound_webhook(
+        request: Request,
         settings: SettingsDep,
         config: ClientConfigDep,
         storage: StorageDep,
@@ -454,6 +548,20 @@ def create_app() -> FastAPI:
         To: str = Form(default=""),
         CallUUID: str = Form(default=""),
     ) -> Response:
+        plivo_sig = request.headers.get("X-Plivo-Signature-V2", "")
+        plivo_nonce = request.headers.get("X-Plivo-Signature-V2-Nonce", "")
+        if settings.plivo_auth_token and (
+            settings.auth_mode.lower() == "enforced" or plivo_sig
+        ):
+            req_url = str(request.url).split("?")[0]
+            if not verify_plivo_signature(
+                request_url=req_url,
+                nonce=plivo_nonce,
+                signature=plivo_sig,
+                auth_token=settings.plivo_auth_token,
+            ):
+                raise HTTPException(status_code=401, detail="Invalid Plivo webhook signature.")
+
         sip_uri = settings.livekit_sip_trunk_uri
         if not sip_uri:
             raise HTTPException(
@@ -478,13 +586,28 @@ def create_app() -> FastAPI:
 
     @app.post("/telephony/exotel/inbound")
     def exotel_inbound_webhook(
+        request: Request,
         settings: SettingsDep,
         config: ClientConfigDep,
         storage: StorageDep,
         From: str = Query(default=""),
         To: str = Query(default=""),
         CallSid: str = Query(default=""),
+        token: str = Query(default=""),
     ) -> dict[str, str]:
+        exo_sig = request.headers.get("X-Exotel-Signature", "")
+        if settings.exotel_api_token and (
+            settings.auth_mode.lower() == "enforced" or exo_sig or token
+        ):
+            payload_str = f"CallSid={CallSid}&From={From}&To={To}"
+            if not verify_exotel_signature(
+                payload_str=payload_str,
+                signature=exo_sig,
+                token_param=token,
+                api_token=settings.exotel_api_token,
+            ):
+                raise HTTPException(status_code=401, detail="Invalid Exotel webhook signature.")
+
         sip_uri = settings.livekit_sip_trunk_uri
         if not sip_uri:
             raise HTTPException(
@@ -508,28 +631,50 @@ def create_app() -> FastAPI:
             call_sid=CallSid,
         )
 
+    def _require_tenant_or_superadmin(
+        client_id: str | None,
+        settings: AppSettings,
+        ctx: SessionCtxDep,
+    ) -> None:
+        if client_id:
+            require_client_access(client_id, settings, ctx)
+        else:
+            require_superadmin(settings, ctx)
+
     @app.get("/api/v1/calls")
     def list_calls(
+        settings: SettingsDep,
         storage: StorageDep,
+        ctx: SessionCtxDep,
         client_id: str | None = Query(default=None),
     ) -> list[dict[str, Any]]:
+        _require_tenant_or_superadmin(client_id, settings, ctx)
         return [
             asdict(call) for call in storage.list_call_sessions(client_id=client_id)
         ]
 
     @app.get("/api/v1/leads")
     def list_leads(
+        settings: SettingsDep,
         storage: StorageDep,
+        ctx: SessionCtxDep,
         client_id: str | None = Query(default=None),
     ) -> list[dict[str, Any]]:
+        _require_tenant_or_superadmin(client_id, settings, ctx)
         return [asdict(lead) for lead in storage.list_leads(client_id=client_id)]
 
     @app.patch("/api/v1/leads/{lead_id}")
     def patch_lead(
         lead_id: str,
         payload: LeadPatch,
+        settings: SettingsDep,
         storage: StorageDep,
+        ctx: SessionCtxDep,
     ) -> dict[str, Any]:
+        existing_lead = next((x for x in storage.list_leads() if x.id == lead_id), None)
+        if existing_lead is None:
+            raise HTTPException(status_code=404, detail="Lead not found.")
+        require_client_access(existing_lead.client_id, settings, ctx)
         updated = storage.update_lead_status(
             lead_id,
             payload.qualification_status,
@@ -541,10 +686,13 @@ def create_app() -> FastAPI:
 
     @app.get("/api/v1/bookings")
     def list_bookings(
+        settings: SettingsDep,
         storage: StorageDep,
+        ctx: SessionCtxDep,
         client_id: str | None = Query(default=None),
         enriched: bool = Query(default=False),
     ) -> list[dict[str, Any]]:
+        _require_tenant_or_superadmin(client_id, settings, ctx)
         if enriched:
             return _enrich_bookings(storage, client_id=client_id)
         return [
@@ -553,9 +701,11 @@ def create_app() -> FastAPI:
 
     @app.post("/api/v1/bookings", status_code=201)
     async def create_manual_booking(
+        request: Request,
         payload: ManualBookingRequest,
         settings: SettingsDep,
         storage: StorageDep,
+        billing: BillingStorageDep,
     ) -> dict[str, Any]:
         try:
             config = load_client_config(payload.client_id, settings.client_configs_dir)
@@ -624,6 +774,10 @@ def create_app() -> FastAPI:
             gupshup_source_number=settings.gupshup_source_number,
         )
         visit_display = cal_res.start.strftime("%d %b %Y, %I:%M %p").replace(" 0", " ")
+        booking_id = str(uuid4())
+        manage_token = create_visit_manage_token(booking_id, settings)
+        base_url = str(request.base_url).rstrip("/")
+        manage_url = f"{base_url}/visit/{booking_id}?token={manage_token}"
         report = await messaging.send_visit_confirmations(
             agency_name=config.agency.name,
             project_name=payload.project_name,
@@ -633,6 +787,7 @@ def create_app() -> FastAPI:
             agent_name=config.agency.failover_agent_name,
             agent_phone=config.agency.failover_agent_phone,
             calendar_link=cal_res.html_link,
+            manage_url=manage_url,
             webhook_url=config.integrations.notification_webhook_url,
             whatsapp_enabled=config.integrations.whatsapp_enabled,
             sms_enabled=config.integrations.sms_enabled,
@@ -646,8 +801,19 @@ def create_app() -> FastAPI:
             lead_id=lead.id,
             whatsapp_dispatched=report.whatsapp_sent,
             sms_dispatched=report.sms_sent,
+            booking_id=booking_id,
         )
-        return asdict(booking)
+        meter_booking_notifications(
+            billing,
+            client_id=config.client_id,
+            booking_id=booking.id,
+            whatsapp_sent=report.whatsapp_sent,
+            sms_sent=report.sms_sent,
+            provider=settings.messaging_provider,
+        )
+        result = asdict(booking)
+        result["manage_token"] = manage_token
+        return result
 
     @app.get("/api/v1/clients/{client_id}/slots")
     def get_client_slots(
@@ -936,15 +1102,33 @@ def create_app() -> FastAPI:
             "google_calendar_id": "primary",
         }
 
+    def _booking_prospect_phone(storage: CallStorage, lead_id: str | None) -> str:
+        if not lead_id:
+            return ""
+        lead = next((ld for ld in storage.list_leads() if ld.id == lead_id), None)
+        return lead.caller_phone if lead else ""
+
     @app.get("/api/v1/bookings/{booking_id}")
     def get_single_booking(
         booking_id: str,
         settings: SettingsDep,
         storage: StorageDep,
+        ctx: SessionCtxDep,
+        token: str = Query(default=""),
+        phone_last4: str = Query(default=""),
     ) -> dict[str, Any]:
         booking = storage.get_booking(booking_id)
         if booking is None:
             raise HTTPException(status_code=404, detail="Booking not found.")
+        require_visit_manage_access(
+            booking_id=booking.id,
+            client_id=booking.client_id,
+            prospect_phone=_booking_prospect_phone(storage, booking.lead_id),
+            manage_token=token,
+            phone_last4=phone_last4,
+            settings=settings,
+            ctx=ctx,
+        )
         enriched = next(
             (b for b in _enrich_bookings(storage, client_id=booking.client_id) if b["id"] == booking_id),
             asdict(booking),
@@ -968,10 +1152,22 @@ def create_app() -> FastAPI:
         payload: BookingStatusPatch,
         settings: SettingsDep,
         storage: StorageDep,
+        ctx: SessionCtxDep,
+        token: str = Query(default=""),
+        phone_last4: str = Query(default=""),
     ) -> dict[str, Any]:
         existing = storage.get_booking(booking_id)
         if existing is None:
             raise HTTPException(status_code=404, detail="Booking not found.")
+        require_visit_manage_access(
+            booking_id=existing.id,
+            client_id=existing.client_id,
+            prospect_phone=_booking_prospect_phone(storage, existing.lead_id),
+            manage_token=token,
+            phone_last4=phone_last4,
+            settings=settings,
+            ctx=ctx,
+        )
 
         try:
             cfg = load_client_config(existing.client_id, settings.client_configs_dir)
@@ -1035,15 +1231,58 @@ def create_app() -> FastAPI:
     @app.get("/api/v1/calls/{call_session_id}/transcript")
     def get_call_transcript(
         call_session_id: str,
+        settings: SettingsDep,
         storage: StorageDep,
+        ctx: SessionCtxDep,
     ) -> list[dict[str, Any]]:
+        session = next((c for c in storage.list_call_sessions() if c.id == call_session_id), None)
+        if session is not None:
+            require_client_access(session.client_id, settings, ctx)
+        else:
+            if settings.auth_mode.lower() == "enforced" and ctx.user is None:
+                raise HTTPException(status_code=401, detail="Authentication required.")
         return [asdict(entry) for entry in storage.get_transcript(call_session_id)]
+
+    @app.get("/api/v1/clients/{client_id}/dpdp/export")
+    def export_dpdp_caller_data(
+        client_id: str,
+        settings: SettingsDep,
+        storage: StorageDep,
+        ctx: SessionCtxDep,
+        phone: str = Query(min_length=6, max_length=32),
+    ) -> dict[str, Any]:
+        _require_client_admin(client_id, settings, ctx)
+        return storage.export_caller_data(client_id, phone)
+
+    @app.post("/api/v1/clients/{client_id}/dpdp/erase")
+    def erase_dpdp_caller_data(
+        client_id: str,
+        payload: DpdpEraseRequest,
+        settings: SettingsDep,
+        storage: StorageDep,
+        ctx: SessionCtxDep,
+    ) -> dict[str, Any]:
+        _require_client_admin(client_id, settings, ctx)
+        counts = storage.erase_caller_pii(client_id, payload.phone)
+        return {"erased": True, "client_id": client_id, **counts}
 
     @app.post("/api/v1/demo/token")
     def create_demo_token(
+        request: Request,
         payload: DemoTokenRequest,
         settings: SettingsDep,
     ) -> dict[str, Any]:
+        allowed, retry_after = demo_rate_limiter.check(
+            _client_ip(request),
+            limit=settings.demo_token_rate_limit_per_min,
+            window_seconds=60,
+        )
+        if not allowed:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many voice demo token requests. Please retry in a minute.",
+                headers={"Retry-After": str(retry_after)},
+            )
         try:
             config = load_client_config(payload.client_id, settings.client_configs_dir)
         except ClientConfigNotFoundError as exc:

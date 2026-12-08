@@ -1,0 +1,280 @@
+"""Razorpay Subscriptions / Webhook verification and GST Tax Invoice renderer."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import html
+import json
+from typing import Any
+
+import httpx
+
+from ireceptionist.integrations.billing_storage import (
+    PLAN_CATALOG,
+    InvoiceRecord,
+    SubscriptionRecord,
+)
+from ireceptionist.settings import AppSettings
+
+RAZORPAY_SUBSCRIPTIONS_URL = "https://api.razorpay.com/v1/subscriptions"
+
+
+def is_razorpay_configured(settings: AppSettings) -> bool:
+    return bool(settings.razorpay_key_id.strip() and settings.razorpay_key_secret.strip())
+
+
+def verify_razorpay_signature(body: bytes, signature: str, secret: str) -> bool:
+    """Verify `X-Razorpay-Signature` HMAC-SHA256 hex signature."""
+    if not secret or not signature:
+        return False
+    expected = hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(expected, signature.strip())
+
+
+async def create_razorpay_subscription(
+    *,
+    client_id: str,
+    plan_code: str,
+    billing_cycle: str,
+    customer_email: str,
+    settings: AppSettings,
+) -> dict[str, Any]:
+    """Create a Razorpay recurring subscription (or sandbox preview when keys are unset)."""
+    plan_key = f"{plan_code}_{billing_cycle}"
+    plan_id = ""
+    if settings.razorpay_plan_ids_json.strip():
+        try:
+            mapping = json.loads(settings.razorpay_plan_ids_json)
+            plan_id = str(mapping.get(plan_key, "")).strip()
+        except Exception:
+            plan_id = ""
+
+    if not is_razorpay_configured(settings) or not plan_id:
+        sandbox_sub_id = f"sub_sandbox_{client_id[:16]}_{plan_code}"
+        return {
+            "mode": "sandbox",
+            "subscription_id": sandbox_sub_id,
+            "customer_id": f"cust_sandbox_{client_id[:16]}",
+            "short_url": None,
+            "status": "active",
+            "detail": (
+                f"Activated in local sandbox mode ({PLAN_CATALOG[plan_code]['name']}). "
+                "Add RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET, and RAZORPAY_PLAN_IDS_JSON to enable live UPI Autopay checkout."
+            ),
+        }
+
+    total_count = 12 if billing_cycle == "monthly" else 5
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        resp = await client.post(
+            RAZORPAY_SUBSCRIPTIONS_URL,
+            auth=(settings.razorpay_key_id.strip(), settings.razorpay_key_secret.strip()),
+            json={
+                "plan_id": plan_id,
+                "total_count": total_count,
+                "customer_notify": 1,
+                "notes": {"client_id": client_id, "plan_code": plan_code, "billing_cycle": billing_cycle},
+                **({"notify_info": {"notify_email": customer_email}} if customer_email else {}),
+            },
+        )
+        resp.raise_for_status()
+        data = resp.json()
+    return {
+        "mode": "live",
+        "subscription_id": str(data.get("id", "")),
+        "customer_id": str(data.get("customer_id", "")),
+        "short_url": data.get("short_url"),
+        "status": str(data.get("status", "created")),
+        "detail": "Redirecting to Razorpay UPI Autopay / Card mandate checkout.",
+    }
+
+
+def render_gst_invoice_html(
+    *,
+    invoice: InvoiceRecord,
+    subscription: SubscriptionRecord | None,
+    agency_name: str,
+    supplier_name: str,
+    supplier_gstin: str,
+    supplier_state_code: str,
+) -> str:
+    """Render a clean, printable 18% GST Tax Invoice (SAC 998314)."""
+    client_gstin = subscription.gstin if subscription else ""
+    same_state = (
+        bool(client_gstin)
+        and len(client_gstin) >= 2
+        and client_gstin[:2] == supplier_state_code
+    )
+    tax_rows = (
+        f"""
+        <tr><td>CGST @ 9% (SAC 998314)</td><td style="text-align:right">₹{invoice.gst_inr / 2:,.2f}</td></tr>
+        <tr><td>SGST @ 9% (SAC 998314)</td><td style="text-align:right">₹{invoice.gst_inr / 2:,.2f}</td></tr>
+        """
+        if same_state
+        else f"""
+        <tr><td>IGST @ 18% (SAC 998314)</td><td style="text-align:right">₹{invoice.gst_inr:,.2f}</td></tr>
+        """
+    )
+    plan_label = (
+        PLAN_CATALOG.get(subscription.plan_code, {}).get("name", "Subscription")
+        if subscription
+        else "Subscription"
+    )
+    status_color = "#15803d" if invoice.status == "paid" else "#b45309"
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Tax Invoice {html.escape(invoice.invoice_number)}</title>
+  <style>
+    body {{ font-family: system-ui, -apple-system, sans-serif; color: #131313; background: #f8f9fc; margin: 0; padding: 32px; }}
+    .sheet {{ max-width: 720px; margin: 0 auto; background: #fff; border: 1px solid #e4e6ef; border-radius: 16px; padding: 36px; }}
+    .row {{ display: flex; justify-content: space-between; align-items: flex-start; gap: 24px; }}
+    h1 {{ margin: 0; font-size: 22px; }}
+    .muted {{ color: #64748b; font-size: 13px; }}
+    .badge {{ display: inline-block; padding: 4px 10px; border-radius: 999px; font-size: 11px; font-weight: 700; text-transform: uppercase; border: 1px solid {status_color}; color: {status_color}; }}
+    table {{ width: 100%; border-collapse: collapse; margin-top: 24px; font-size: 14px; }}
+    th, td {{ padding: 12px 8px; border-bottom: 1px solid #eef0f6; text-align: left; }}
+    th {{ font-size: 11px; text-transform: uppercase; color: #64748b; }}
+    .total {{ font-size: 17px; font-weight: 700; }}
+    @media print {{ body {{ background: #fff; padding: 0; }} .sheet {{ border: none; }} .no-print {{ display: none; }} }}
+  </style>
+</head>
+<body>
+  <div class="sheet">
+    <div class="row">
+      <div>
+        <div class="muted">TAX INVOICE · SAC 998314</div>
+        <h1>{html.escape(invoice.invoice_number)}</h1>
+        <p class="muted">Billing Period: {html.escape(invoice.period_start)} to {html.escape(invoice.period_end)}</p>
+      </div>
+      <div style="text-align:right">
+        <span class="badge">{html.escape(invoice.status)}</span>
+        <div style="margin-top:10px;display:flex;gap:8px;justify-content:flex-end;">
+          <a class="no-print" href="/api/v1/invoices/{html.escape(invoice.id)}/receipt?format=pdf" style="padding:8px 14px;border-radius:8px;border:1px solid #4f46e5;background:#4f46e5;color:#fff;text-decoration:none;font-size:12px;">Download PDF</a>
+          <button class="no-print" onclick="window.print()" style="padding:8px 14px;border-radius:8px;border:1px solid #dcdfe9;background:#fff;cursor:pointer;font-size:12px;">Print</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="row" style="margin-top:24px;padding-top:20px;border-top:1px solid #eef0f6;">
+      <div>
+        <div class="muted">SUPPLIER</div>
+        <strong>{html.escape(supplier_name)}</strong><br/>
+        <span class="muted">GSTIN: {html.escape(supplier_gstin or 'Pending Registration')}</span>
+      </div>
+      <div style="text-align:right">
+        <div class="muted">BILLED TO</div>
+        <strong>{html.escape(agency_name)}</strong><br/>
+        <span class="muted">Tenant ID: {html.escape(invoice.client_id)}</span><br/>
+        <span class="muted">GSTIN: {html.escape(client_gstin or 'Unregistered / B2C')}</span>
+      </div>
+    </div>
+
+    <table>
+      <thead>
+        <tr><th>Description</th><th style="text-align:right">Amount (INR)</th></tr>
+      </thead>
+      <tbody>
+        <tr><td>iReceptionist {html.escape(plan_label)} Plan &amp; Metered Overages</td><td style="text-align:right">₹{invoice.subtotal_inr:,.2f}</td></tr>
+        {tax_rows}
+        <tr class="total"><td>Total Payable (incl. 18% GST)</td><td style="text-align:right">₹{invoice.total_inr:,.2f}</td></tr>
+      </tbody>
+    </table>
+
+    <p class="muted" style="margin-top:24px;">
+      Payment Reference: {html.escape(invoice.razorpay_payment_id or 'Pending / Sandbox Settlement')} · Generated electronically by iReceptionist Billing.
+    </p>
+  </div>
+</body>
+</html>
+"""
+
+
+def _pdf_escape(text: str) -> str:
+    ascii_safe = text.encode("latin-1", "replace").decode("latin-1")
+    return ascii_safe.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+
+def render_gst_invoice_pdf(
+    *,
+    invoice: InvoiceRecord,
+    subscription: SubscriptionRecord | None,
+    agency_name: str,
+    supplier_name: str,
+    supplier_gstin: str,
+    supplier_state_code: str,
+) -> bytes:
+    """Render a valid single-page PDF 1.4 GST Tax Invoice (SAC 998314) without external deps."""
+    client_gstin = subscription.gstin if subscription else ""
+    same_state = (
+        bool(client_gstin)
+        and len(client_gstin) >= 2
+        and client_gstin[:2] == supplier_state_code
+    )
+    plan_label = (
+        PLAN_CATALOG.get(subscription.plan_code, {}).get("name", "Subscription")
+        if subscription
+        else "Subscription"
+    )
+    lines: list[tuple[str, int, int]] = [
+        (f"TAX INVOICE (SAC 998314) - {invoice.invoice_number}", 16, 750),
+        (f"Status: {invoice.status.upper()}    Period: {invoice.period_start} to {invoice.period_end}", 10, 728),
+        ("--------------------------------------------------------------------------", 10, 710),
+        (f"Supplier: {supplier_name} | GSTIN: {supplier_gstin or 'Pending Registration'}", 10, 688),
+        (f"Billed To: {agency_name} (Tenant: {invoice.client_id})", 10, 670),
+        (f"Buyer GSTIN: {client_gstin or 'Unregistered / B2C'}", 10, 652),
+        ("--------------------------------------------------------------------------", 10, 634),
+        (f"iReceptionist {plan_label} Plan & Metered Usage:  INR {invoice.subtotal_inr:,.2f}", 11, 610),
+    ]
+    if same_state:
+        lines.append((f"CGST @ 9% (SAC 998314):                            INR {invoice.gst_inr / 2:,.2f}", 11, 590))
+        lines.append((f"SGST @ 9% (SAC 998314):                            INR {invoice.gst_inr / 2:,.2f}", 11, 572))
+    else:
+        lines.append((f"IGST @ 18% (SAC 998314):                           INR {invoice.gst_inr:,.2f}", 11, 590))
+    lines.extend(
+        [
+            ("--------------------------------------------------------------------------", 10, 550),
+            (f"TOTAL PAYABLE (incl. 18% GST):                     INR {invoice.total_inr:,.2f}", 13, 526),
+            (
+                f"Payment Ref: {invoice.razorpay_payment_id or 'Pending / Sandbox Settlement'}",
+                10,
+                492,
+            ),
+            ("Generated electronically by Darion Group iReceptionist Billing.", 9, 468),
+        ]
+    )
+
+    stream_cmds = ["BT"]
+    for text, size, y in lines:
+        stream_cmds.append(f"/F1 {size} Tf")
+        stream_cmds.append(f"1 0 0 1 54 {y} Tm")
+        stream_cmds.append(f"({_pdf_escape(text)}) Tj")
+    stream_cmds.append("ET")
+    stream_bytes = "\n".join(stream_cmds).encode("latin-1")
+
+    objects = [
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n",
+        b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>\nendobj\n",
+        f"5 0 obj\n<< /Length {len(stream_bytes)} >>\nstream\n".encode("ascii")
+        + stream_bytes
+        + b"\nendstream\nendobj\n",
+    ]
+
+    pdf = bytearray(b"%PDF-1.4\n")
+    offsets: list[int] = [0]
+    for obj in objects:
+        offsets.append(len(pdf))
+        pdf.extend(obj)
+    xref_pos = len(pdf)
+    pdf.extend(f"xref\n0 {len(offsets)}\n0000000000 65535 f \n".encode("ascii"))
+    for off in offsets[1:]:
+        pdf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+    pdf.extend(
+        f"trailer\n<< /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode(
+            "ascii"
+        )
+    )
+    return bytes(pdf)

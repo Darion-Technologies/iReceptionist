@@ -15,6 +15,7 @@ from ireceptionist.agent.pipeline import build_llm, build_stt, build_tts, build_
 from ireceptionist.agent.tools import CallContextState, ReceptionistToolset
 from ireceptionist.config import build_agent_instructions, load_client_config
 from ireceptionist.integrations import CalendarService, CallStorage, MessagingDispatcher
+from ireceptionist.integrations.billing_storage import BillingStorage
 from ireceptionist.settings import get_settings
 
 load_dotenv()
@@ -87,6 +88,10 @@ async def entrypoint(ctx: agents.JobContext) -> None:
         database_url=settings.database_url,
         sqlite_path=str(settings.sqlite_db_path),
     )
+    billing = BillingStorage(
+        database_url=settings.database_url,
+        sqlite_path=str(settings.sqlite_db_path),
+    )
     calendar = CalendarService(
         credentials_file=config.integrations.google_credentials_file
         or settings.google_calendar_credentials_file,
@@ -131,6 +136,7 @@ async def entrypoint(ctx: agents.JobContext) -> None:
         messaging=messaging,
         state=state,
         tts=tts_inst,
+        billing=billing,
     )
 
     session = AgentSession(
@@ -207,7 +213,20 @@ async def entrypoint(ctx: agents.JobContext) -> None:
 
     @session.on("close")
     def _on_session_close(_event) -> None:
-        storage.complete_call_session(call_record.id)
+        duration_sec = storage.complete_call_session(call_record.id)
+        try:
+            billing.record_call_duration(
+                client_id=config.client_id,
+                call_session_id=call_record.id,
+                duration_seconds=max(1, duration_sec),
+            )
+            from ireceptionist.api.billing_routes import maybe_dispatch_quota_alert
+
+            asyncio.create_task(
+                maybe_dispatch_quota_alert(config.client_id, settings, billing)
+            )
+        except Exception:
+            logger.exception("Failed to record call usage for session %s", call_record.id)
         logger.info("Closed call session %s for room %s", call_record.id, ctx.room.name)
 
     agent = RealEstateReceptionistAgent(
@@ -216,6 +235,16 @@ async def entrypoint(ctx: agents.JobContext) -> None:
     )
 
     await session.start(room=ctx.room, agent=agent)
+    if billing.should_failover_inbound(config.client_id):
+        await session.say(
+            (
+                f"Thank you for calling {config.agency.name}. "
+                f"Let me connect you directly with our team coordinator {config.agency.failover_agent_name} "
+                f"at {config.agency.failover_agent_phone} right away."
+            ),
+            allow_interruptions=True,
+        )
+        return
     await session.say(
         f"Hi, thanks for calling {config.agency.name}, this is Kavya. How can I help you today?",
         allow_interruptions=True,

@@ -104,9 +104,14 @@ export function LoginPage() {
           </div>
 
           <div>
-            <label htmlFor="login-password" className="block font-medium text-tx mb-1">
-              Password
-            </label>
+            <div className="flex items-center justify-between mb-1">
+              <label htmlFor="login-password" className="block font-medium text-tx">
+                Password
+              </label>
+              <Link to="/forgot-password" className="text-[11px] text-sr-indigo-700 hover:underline">
+                Forgot password?
+              </Link>
+            </div>
             <input
               id="login-password"
               type="password"
@@ -585,6 +590,134 @@ export function AccountPage() {
           </form>
         </div>
       )}
+    </PortalShell>
+  );
+}
+
+export function ForgotPasswordPage() {
+  const [email, setEmail] = useState('');
+  const [sentMsg, setSentMsg] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSubmitting(true);
+    try {
+      const res = await apiFetch<{ message: string }>('/api/v1/auth/forgot-password', {
+        method: 'POST',
+        body: JSON.stringify({ email }),
+      });
+      setSentMsg(res.message);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <PortalShell
+      badge="Account Recovery"
+      title="Reset Your Password"
+      subtitle="Enter your work email and we will send a single-use reset link."
+    >
+      <div className="max-w-md mx-auto rounded-2xl border border-[#e4e6ef] bg-white p-6 md:p-8 space-y-5 text-xs">
+        {sentMsg ? (
+          <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3.5 py-3 text-emerald-800 space-y-2">
+            <p>{sentMsg}</p>
+            <Link to="/login" className="inline-block font-semibold text-sr-indigo-700 hover:underline">
+              Back to Sign In →
+            </Link>
+          </div>
+        ) : (
+          <form onSubmit={handleSubmit} className="space-y-4">
+            <div>
+              <label className="block font-medium text-tx mb-1">Work Email</label>
+              <input
+                type="email"
+                required
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="founder@signatureestates.in"
+                className="w-full h-10 px-3 rounded-lg border border-[#dcdfe9]"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={submitting}
+              className="w-full h-10 rounded-xl bg-sr-indigo-600 hover:bg-sr-indigo-500 disabled:opacity-60 text-white font-semibold cursor-pointer"
+            >
+              {submitting ? 'Sending link…' : 'Send Reset Instructions'}
+            </button>
+            <p className="text-center text-tx-secondary">
+              Remembered your password?{' '}
+              <Link to="/login" className="text-sr-indigo-700 font-semibold hover:underline">
+                Sign In
+              </Link>
+            </p>
+          </form>
+        )}
+      </div>
+    </PortalShell>
+  );
+}
+
+export function ResetPasswordPage() {
+  const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const token = searchParams.get('token') || '';
+  const [newPassword, setNewPassword] = useState('');
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSubmitting(true);
+    setErrorMsg(null);
+    try {
+      await apiFetch('/api/v1/auth/reset-password', {
+        method: 'POST',
+        body: JSON.stringify({ token, new_password: newPassword }),
+      });
+      navigate('/login');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to reset password.');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <PortalShell
+      badge="Set New Password"
+      title="Choose a New Password"
+      subtitle="All existing sessions on other devices will be signed out after reset."
+    >
+      <div className="max-w-md mx-auto rounded-2xl border border-[#e4e6ef] bg-white p-6 md:p-8 space-y-4 text-xs">
+        {errorMsg && (
+          <div className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-red-700">
+            {errorMsg}
+          </div>
+        )}
+        <form onSubmit={handleSubmit} className="space-y-4">
+          <div>
+            <label className="block font-medium text-tx mb-1">New Password (min 8 characters)</label>
+            <input
+              type="password"
+              required
+              minLength={8}
+              value={newPassword}
+              onChange={(e) => setNewPassword(e.target.value)}
+              className="w-full h-10 px-3 rounded-lg border border-[#dcdfe9]"
+            />
+          </div>
+          <button
+            type="submit"
+            disabled={submitting || !token}
+            className="w-full h-10 rounded-xl bg-sr-indigo-600 hover:bg-sr-indigo-500 disabled:opacity-60 text-white font-semibold cursor-pointer"
+          >
+            {submitting ? 'Updating password…' : 'Update Password & Sign In'}
+          </button>
+        </form>
+      </div>
     </PortalShell>
   );
 }

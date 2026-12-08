@@ -1,6 +1,62 @@
-"""Plivo and Exotel inbound SIP/telephony routing helpers."""
+"""Plivo and Exotel inbound SIP/telephony routing & webhook signature helpers."""
 
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
 from xml.sax.saxutils import escape
+
+
+def verify_plivo_signature(
+    *,
+    request_url: str,
+    nonce: str,
+    signature: str,
+    auth_token: str,
+) -> bool:
+    """Verify Plivo Signature V2 header (`HMAC-SHA256(auth_token, url + nonce)`)."""
+    if not (auth_token and nonce and signature and request_url):
+        return False
+    digest = hmac.new(
+        auth_token.encode("utf-8"),
+        f"{request_url}{nonce}".encode("utf-8"),
+        hashlib.sha256,
+    ).digest()
+    expected = base64.b64encode(digest).decode("ascii")
+    return hmac.compare_digest(expected, signature.strip())
+
+
+def verify_exotel_signature(
+    *,
+    payload_str: str,
+    signature: str = "",
+    token_param: str = "",
+    api_token: str = "",
+) -> bool:
+    """Verify Exotel webhook via `X-Exotel-Signature` HMAC-SHA256 or shared token."""
+    if not api_token:
+        return True
+    if signature:
+        digest_b64 = base64.b64encode(
+            hmac.new(
+                api_token.encode("utf-8"),
+                payload_str.encode("utf-8"),
+                hashlib.sha256,
+            ).digest()
+        ).decode("ascii")
+        digest_hex = hmac.new(
+            api_token.encode("utf-8"),
+            payload_str.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        sig_clean = signature.strip()
+        return hmac.compare_digest(digest_b64, sig_clean) or hmac.compare_digest(
+            digest_hex, sig_clean.lower()
+        )
+    if token_param:
+        return hmac.compare_digest(api_token, token_param.strip())
+    return False
 
 
 def build_plivo_sip_xml(

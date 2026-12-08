@@ -29,6 +29,15 @@ class AppSettings(BaseSettings):
     auth_session_ttl_hours: int = 168
     bootstrap_superadmin_email: str = ""
     bootstrap_superadmin_password: str = ""
+    demo_token_rate_limit_per_min: int = 12
+    billing_sweep_interval_seconds: int = 3600
+
+    # Transactional Email (Optional SMTP for password resets / billing alerts)
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_user: str = ""
+    smtp_password: str = ""
+    smtp_from: str = "noreply@ireceptionist.in"
 
     # LiveKit & SIP
     livekit_url: str = ""
@@ -68,7 +77,7 @@ class AppSettings(BaseSettings):
     supabase_url: str = ""
     supabase_service_role_key: str = ""
 
-    # Google Calendar & OAuth (Per-Client "Sign in with Google")
+    # Google Calendar & Per-Client Sign-In (OAuth 2.0 Web App)
     google_calendar_credentials_file: str = ""
     google_calendar_default_id: str = "primary"
     google_oauth_client_id: str = ""
@@ -76,6 +85,15 @@ class AppSettings(BaseSettings):
     google_oauth_redirect_uri: str = ""
     google_oauth_state_secret: str = ""
     google_tokens_dir: Path = Path("secrets/google_oauth")
+
+    # Billing, Razorpay Subscriptions & GST Invoicing
+    razorpay_key_id: str = ""
+    razorpay_key_secret: str = ""
+    razorpay_webhook_secret: str = ""
+    razorpay_plan_ids_json: str = ""
+    supplier_legal_name: str = "Darion Group Technologies Pvt Ltd"
+    supplier_gstin: str = ""
+    supplier_state_code: str = "36"
 
     # Messaging (WhatsApp / SMS)
     messaging_provider: str = "dry_run"

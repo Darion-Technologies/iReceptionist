@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import logging
 import re
+import smtplib
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from email.message import EmailMessage
 from functools import lru_cache
 from typing import Annotated, Any, Literal
 from urllib.parse import urlencode
@@ -44,6 +49,7 @@ from ireceptionist.integrations.google_oauth import (
 from ireceptionist.settings import AppSettings, get_settings
 
 SettingsDep = Annotated[AppSettings, Depends(get_settings)]
+logger = logging.getLogger(__name__)
 
 _BOOKING_VERTICAL_DEFAULTS: dict[str, dict[str, Any]] = {
     "real_estate": {
@@ -224,9 +230,77 @@ def _require_client_admin(client_id: str, settings: SettingsDep, ctx: SessionCon
         )
 
 
+def _visit_token_secret(settings: AppSettings) -> str:
+    return (
+        settings.auth_session_secret
+        or settings.google_oauth_state_secret
+        or settings.google_oauth_client_secret
+        or f"irecep-dev-visit-secret:{settings.active_client_id}"
+    )
+
+
+def create_visit_manage_token(booking_id: str, settings: AppSettings) -> str:
+    """Create a deterministic HMAC-SHA256 possession token for self-serve visit management."""
+    return hmac.new(
+        _visit_token_secret(settings).encode("utf-8"),
+        f"visit:{booking_id}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()[:32]
+
+
+def verify_visit_manage_token(booking_id: str, token: str, settings: AppSettings) -> bool:
+    if not token:
+        return False
+    expected = create_visit_manage_token(booking_id, settings)
+    return hmac.compare_digest(expected, token.strip())
+
+
+def require_visit_manage_access(
+    *,
+    booking_id: str,
+    client_id: str,
+    prospect_phone: str,
+    manage_token: str,
+    phone_last4: str,
+    settings: AppSettings,
+    ctx: SessionContext,
+) -> None:
+    """Enforce possession token, phone last-4 match, or workspace session when AUTH_MODE=enforced."""
+    if settings.auth_mode.lower() != "enforced":
+        return
+    if ctx.user is not None and (
+        ctx.user.global_role == "superadmin"
+        or any(m.client_id == client_id for m in ctx.memberships)
+    ):
+        return
+    if manage_token and verify_visit_manage_token(booking_id, manage_token, settings):
+        return
+    expected_digits = re.sub(r"\D+", "", prospect_phone)
+    provided_digits = re.sub(r"\D+", "", phone_last4)
+    if (
+        len(expected_digits) >= 4
+        and len(provided_digits) == 4
+        and hmac.compare_digest(expected_digits[-4:], provided_digits)
+    ):
+        return
+    raise HTTPException(
+        status_code=401,
+        detail="Enter the last 4 digits of your registered phone number or use your WhatsApp manage link.",
+    )
+
+
 class LoginRequest(BaseModel):
     email: str = Field(min_length=3)
     password: str = Field(min_length=1)
+
+
+class ForgotPasswordRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=160)
+
+
+class ResetPasswordRequest(BaseModel):
+    token: str = Field(min_length=16, max_length=256)
+    new_password: str = Field(min_length=8, max_length=128)
 
 
 class SignupRequest(BaseModel):
@@ -510,6 +584,65 @@ def revoke_other_sessions(
     )
     _set_session_cookie(response, new_token, settings)
     return {"revoked": True}
+
+
+def _send_reset_email(recipient_email: str, reset_url: str, settings: AppSettings) -> bool:
+    if not settings.smtp_host.strip():
+        logger.info("[PASSWORD RESET DEV LOG] recipient=%s url=%s", recipient_email, reset_url)
+        return False
+    msg = EmailMessage()
+    msg["Subject"] = "Reset your iReceptionist password"
+    msg["From"] = settings.smtp_from
+    msg["To"] = recipient_email
+    msg.set_content(
+        "Use the link below within 30 minutes to reset your iReceptionist password:\n\n"
+        f"{reset_url}\n\n"
+        "If you did not request this, you can safely ignore this email."
+    )
+    try:
+        with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=10) as smtp:
+            smtp.starttls()
+            if settings.smtp_user and settings.smtp_password:
+                smtp.login(settings.smtp_user, settings.smtp_password)
+            smtp.send_message(msg)
+        return True
+    except Exception:
+        logger.exception("Failed sending password reset email to %s", recipient_email)
+        return False
+
+
+@router.post("/api/v1/auth/forgot-password")
+def forgot_password(
+    payload: ForgotPasswordRequest,
+    request: Request,
+    settings: SettingsDep,
+    auth_store: AuthStorageDep,
+) -> dict[str, Any]:
+    issued = auth_store.create_password_reset_token(payload.email, ttl_minutes=30)
+    if issued is not None:
+        raw_token, user = issued
+        base = str(request.base_url).rstrip("/")
+        reset_url = f"{base}/reset-password?token={raw_token}"
+        _send_reset_email(user.email, reset_url, settings)
+    # Generic 200 prevents email enumeration regardless of account existence.
+    return {
+        "ok": True,
+        "message": "If an account exists for that email, password reset instructions have been sent.",
+    }
+
+
+@router.post("/api/v1/auth/reset-password")
+def reset_password(
+    payload: ResetPasswordRequest,
+    auth_store: AuthStorageDep,
+) -> dict[str, Any]:
+    ok = auth_store.consume_password_reset_token(payload.token, payload.new_password)
+    if not ok:
+        raise HTTPException(
+            status_code=400,
+            detail="Reset link is invalid, expired, or has already been used.",
+        )
+    return {"reset": True}
 
 
 @router.get("/api/v1/auth/google/start", response_model=None)

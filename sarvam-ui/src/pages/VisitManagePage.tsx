@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { PortalShell } from '../components/PortalShell';
 import { GlowButton } from '../components/SarvamPrimitives';
 import {
@@ -40,6 +40,11 @@ function downloadIcsInvite(detail: SingleBookingDetailResponse) {
 
 export function VisitManagePage() {
   const { bookingId = 'bk-demo-101' } = useParams();
+  const [searchParams] = useSearchParams();
+  const manageToken = searchParams.get('token') || '';
+  const [phoneLast4, setPhoneLast4] = useState('');
+  const [needsPhoneVerify, setNeedsPhoneVerify] = useState(false);
+
   const [detail, setDetail] = useState<SingleBookingDetailResponse | null>(null);
   const [isFallback, setIsFallback] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -54,17 +59,34 @@ export function VisitManagePage() {
   const [slots, setSlots] = useState<CalendarSlotItem[]>([]);
   const [selectedSlot, setSelectedSlot] = useState('11:30');
 
-  const loadDetail = async () => {
+  const authQuerySuffix = (overrideLast4?: string) => {
+    const p = new URLSearchParams();
+    if (manageToken) p.set('token', manageToken);
+    const l4 = (overrideLast4 ?? phoneLast4).trim();
+    if (l4) p.set('phone_last4', l4);
+    const qs = p.toString();
+    return qs ? `?${qs}` : '';
+  };
+
+  const loadDetail = async (overrideLast4?: string) => {
     setLoading(true);
     setErrorMsg(null);
     try {
       const res = await apiFetch<SingleBookingDetailResponse>(
-        `/api/v1/bookings/${encodeURIComponent(bookingId)}`
+        `/api/v1/bookings/${encodeURIComponent(bookingId)}${authQuerySuffix(overrideLast4)}`
       );
       setDetail(res);
       setIsFallback(false);
+      setNeedsPhoneVerify(false);
       setReschedDate(res.booking.scheduled_start.slice(0, 10));
-    } catch {
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg.includes('401') || msg.toLowerCase().includes('last 4 digits')) {
+        setNeedsPhoneVerify(true);
+        setDetail(null);
+        setIsFallback(false);
+        return;
+      }
       const fb = FALLBACK_DASHBOARD.bookings.find((b) => b.id === bookingId) ?? FALLBACK_DASHBOARD.bookings[0];
       setDetail({
         booking: fb,
@@ -79,7 +101,7 @@ export function VisitManagePage() {
 
   useEffect(() => {
     loadDetail();
-  }, [bookingId]);
+  }, [bookingId, manageToken]);
 
   useEffect(() => {
     if (!reschedOpen || !detail) return;
@@ -103,10 +125,13 @@ export function VisitManagePage() {
     const newIso = `${reschedDate}T${selectedSlot}:00`;
     if (!isFallback) {
       try {
-        await apiFetch(`/api/v1/bookings/${encodeURIComponent(detail.booking.id)}`, {
-          method: 'PATCH',
-          body: JSON.stringify({ confirmation_status: 'rescheduled', scheduled_start: newIso }),
-        });
+        await apiFetch(
+          `/api/v1/bookings/${encodeURIComponent(detail.booking.id)}${authQuerySuffix()}`,
+          {
+            method: 'PATCH',
+            body: JSON.stringify({ confirmation_status: 'rescheduled', scheduled_start: newIso }),
+          }
+        );
         setReschedOpen(false);
         await loadDetail();
         setToast(`Rescheduled to ${reschedDate} at ${selectedSlot}. Calendar updated.`);
@@ -132,10 +157,13 @@ export function VisitManagePage() {
     if (!detail) return;
     if (!isFallback) {
       try {
-        await apiFetch(`/api/v1/bookings/${encodeURIComponent(detail.booking.id)}`, {
-          method: 'PATCH',
-          body: JSON.stringify({ confirmation_status: 'cancelled' }),
-        });
+        await apiFetch(
+          `/api/v1/bookings/${encodeURIComponent(detail.booking.id)}${authQuerySuffix()}`,
+          {
+            method: 'PATCH',
+            body: JSON.stringify({ confirmation_status: 'cancelled' }),
+          }
+        );
         await loadDetail();
         setToast('Visit cancelled and removed from Google Calendar.');
         return;
@@ -170,6 +198,37 @@ export function VisitManagePage() {
         )
       }
     >
+      {needsPhoneVerify && (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            loadDetail(phoneLast4);
+          }}
+          className="max-w-md mx-auto rounded-2xl border border-[#e4e6ef] bg-white p-6 space-y-4 text-xs mb-6"
+        >
+          <h2 className="font-matter font-semibold text-base text-tx">Verify Your Mobile Number</h2>
+          <p className="text-tx-secondary">
+            To protect your visit itinerary, enter the last 4 digits of the phone number used when booking.
+          </p>
+          <input
+            type="text"
+            inputMode="numeric"
+            maxLength={4}
+            minLength={4}
+            required
+            value={phoneLast4}
+            onChange={(e) => setPhoneLast4(e.target.value.replace(/\D/g, '').slice(0, 4))}
+            placeholder="Last 4 digits (e.g. 6454)"
+            className="w-full h-10 px-3 rounded-lg border border-[#dcdfe9] text-sm tracking-widest"
+          />
+          <button
+            type="submit"
+            className="w-full h-10 rounded-xl bg-sr-indigo-600 hover:bg-sr-indigo-500 text-white font-semibold cursor-pointer"
+          >
+            Unlock Visit Itinerary
+          </button>
+        </form>
+      )}
       {toast && (
         <div className="mb-4 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs text-emerald-900">
           {toast}
