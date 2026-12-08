@@ -7,11 +7,13 @@ import hmac
 from pathlib import Path
 import shutil
 
+import pytest
 from fastapi.testclient import TestClient
 
-from ireceptionist.api.app import create_app, get_storage
+from ireceptionist.api.app import _validate_production_settings, create_app, get_storage
 from ireceptionist.api.auth_routes import get_auth_storage
 from ireceptionist.api.billing_routes import get_billing_storage
+from ireceptionist.api.telephony import verify_exotel_signature
 from ireceptionist.integrations import CallStorage
 from ireceptionist.integrations.auth_storage import AuthStorage
 from ireceptionist.integrations.billing_storage import BillingStorage
@@ -271,3 +273,43 @@ def test_pdf_invoice_dunning_sweep_and_dpdp_erasure(tmp_path: Path) -> None:
     assert erase_res.json()["leads_anonymized"] == 1
     assert erase_res.json()["transcripts_redacted"] == 1
     assert call_store.get_transcript(call.id)[0].content == "[Redacted per DPDP request]"
+
+
+def test_fail_closed_webhooks_production_guard_and_rate_limits(tmp_path: Path) -> None:
+    # verify_exotel_signature fails closed when api_token is missing
+    assert verify_exotel_signature(payload_str="x", api_token="") is False
+
+    # Production startup guard blocks missing AUTH_MODE=enforced / secret / DATABASE_URL
+    with pytest.raises(RuntimeError, match="Production startup blocked"):
+        _validate_production_settings(
+            AppSettings(app_env="production", auth_mode="open", database_url="")
+        )
+
+    app, _, _, _ = _setup_app(
+        tmp_path,
+        auth_mode="enforced",
+        plivo_auth_token="",
+        exotel_api_token="",
+        rate_limit=1,
+        livekit=True,
+    )
+    client = TestClient(app)
+
+    # Enforced mode refuses unsigned webhooks when secrets are unset (503)
+    assert client.post("/telephony/plivo/inbound").status_code == 503
+    assert client.post("/telephony/exotel/inbound").status_code == 503
+    assert client.post("/api/v1/billing/webhooks/razorpay", content=b"{}").status_code == 503
+
+    # Spoofing X-Forwarded-For does NOT bypass rate limit when trust_proxy_headers=False
+    r1 = client.post(
+        "/api/v1/demo/token",
+        headers={"X-Forwarded-For": "1.1.1.1"},
+        json={"client_id": "darion_demo_realty"},
+    )
+    r2 = client.post(
+        "/api/v1/demo/token",
+        headers={"X-Forwarded-For": "2.2.2.2"},
+        json={"client_id": "darion_demo_realty"},
+    )
+    assert r1.status_code == 200
+    assert r2.status_code == 429

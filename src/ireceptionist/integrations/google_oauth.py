@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import json
 import os
+import secrets
 import time
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,7 @@ GOOGLE_CALENDAR_SCOPES = (
     "https://www.googleapis.com/auth/userinfo.email"
 )
 _STATE_TTL_SECONDS = 900
+_EPHEMERAL_DEV_STATE_SECRET = secrets.token_hex(32)
 
 
 def is_google_oauth_configured(settings: AppSettings) -> bool:
@@ -36,12 +38,19 @@ def is_google_oauth_configured(settings: AppSettings) -> bool:
 
 
 def _state_secret(settings: AppSettings) -> str:
-    return (
+    configured = (
         settings.google_oauth_state_secret.strip()
+        or settings.auth_session_secret.strip()
         or settings.google_oauth_client_secret.strip()
         or settings.livekit_api_secret.strip()
-        or "ireceptionist-local-oauth-state"
     )
+    if configured:
+        return configured
+    if settings.app_env.lower() == "production":
+        raise RuntimeError(
+            "GOOGLE_OAUTH_STATE_SECRET or AUTH_SESSION_SECRET must be set in production."
+        )
+    return _EPHEMERAL_DEV_STATE_SECRET
 
 
 def create_signed_state(client_id: str, return_to: str, settings: AppSettings) -> str:

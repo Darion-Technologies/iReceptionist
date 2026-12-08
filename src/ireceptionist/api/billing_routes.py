@@ -521,6 +521,15 @@ async def razorpay_webhook(
 ) -> dict[str, Any]:
     body_bytes = await request.body()
     secret = settings.razorpay_webhook_secret.strip()
+    strict_mode = (
+        settings.app_env.lower() == "production"
+        or settings.auth_mode.lower() == "enforced"
+    )
+    if strict_mode and not secret:
+        raise HTTPException(
+            status_code=503,
+            detail="RAZORPAY_WEBHOOK_SECRET is not configured.",
+        )
     if secret:
         sig = request.headers.get("X-Razorpay-Signature", "")
         if not verify_razorpay_signature(body_bytes, sig, secret):

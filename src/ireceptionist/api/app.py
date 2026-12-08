@@ -7,14 +7,11 @@ import json
 import logging
 import os
 import re
-import time as time_module
-from collections import deque
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from datetime import date as date_type, datetime, time, timedelta
 from functools import lru_cache
 from pathlib import Path
-from threading import Lock
 from typing import Annotated, Any
 from urllib.parse import urlencode
 from uuid import uuid4
@@ -42,6 +39,7 @@ from ireceptionist.api.billing_routes import (
     meter_booking_notifications,
     router as billing_router,
 )
+from ireceptionist.api.rate_limit import SlidingWindowRateLimiter, get_client_ip
 from ireceptionist.api.support_routes import router as support_router
 from ireceptionist.api.telephony import (
     build_exotel_sip_payload,
@@ -249,45 +247,34 @@ def _persist_active_client_env(client_id: str) -> None:
     get_settings.cache_clear()
 
 
-class SlidingWindowRateLimiter:
-    """Thread-safe per-IP fixed-window / sliding-window rate limiter."""
-
-    def __init__(self) -> None:
-        self._hits: dict[str, deque[float]] = {}
-        self._lock = Lock()
-
-    def check(self, key: str, *, limit: int, window_seconds: int = 60) -> tuple[bool, int]:
-        if limit <= 0:
-            return True, 0
-        now = time_module.monotonic()
-        cutoff = now - window_seconds
-        with self._lock:
-            q = self._hits.setdefault(key, deque())
-            while q and q[0] <= cutoff:
-                q.popleft()
-            if len(q) >= limit:
-                retry_after = max(1, int(q[0] + window_seconds - now))
-                return False, retry_after
-            q.append(now)
-            return True, 0
-
-
 _APP_LOGGER = logging.getLogger(__name__)
 
 
-def _client_ip(request: Request) -> str:
-    xff = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
-    if xff:
-        return xff
-    return request.client.host if request.client else "unknown"
+def _validate_production_settings(settings: AppSettings) -> None:
+    if settings.app_env.lower() != "production":
+        return
+    missing: list[str] = []
+    if settings.auth_mode.lower() != "enforced":
+        missing.append("AUTH_MODE=enforced")
+    if not settings.auth_session_secret.strip():
+        missing.append("AUTH_SESSION_SECRET")
+    if not settings.database_url.strip():
+        missing.append("DATABASE_URL")
+    if missing:
+        raise RuntimeError(
+            "Production startup blocked; missing required configuration: "
+            + ", ".join(missing)
+        )
 
 
 def create_app() -> FastAPI:
     demo_rate_limiter = SlidingWindowRateLimiter()
+    booking_rate_limiter = SlidingWindowRateLimiter()
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         settings = get_settings()
+        _validate_production_settings(settings)
         interval = settings.billing_sweep_interval_seconds
         task: asyncio.Task[None] | None = None
         if settings.app_env != "test" and interval > 0:
@@ -318,6 +305,7 @@ def create_app() -> FastAPI:
         description="Telephony webhook bridge, Superadmin Control Plane, and Client Schedule Portal.",
         lifespan=lifespan,
     )
+    app.state.signup_rate_limiter = SlidingWindowRateLimiter()
     app.include_router(auth_router)
     app.include_router(billing_router)
     app.include_router(support_router)
@@ -550,9 +538,16 @@ def create_app() -> FastAPI:
     ) -> Response:
         plivo_sig = request.headers.get("X-Plivo-Signature-V2", "")
         plivo_nonce = request.headers.get("X-Plivo-Signature-V2-Nonce", "")
-        if settings.plivo_auth_token and (
-            settings.auth_mode.lower() == "enforced" or plivo_sig
-        ):
+        strict_webhooks = (
+            settings.app_env.lower() == "production"
+            or settings.auth_mode.lower() == "enforced"
+        )
+        if strict_webhooks and not settings.plivo_auth_token.strip():
+            raise HTTPException(
+                status_code=503,
+                detail="PLIVO_AUTH_TOKEN is not configured for webhook verification.",
+            )
+        if strict_webhooks or (settings.plivo_auth_token and plivo_sig):
             req_url = str(request.url).split("?")[0]
             if not verify_plivo_signature(
                 request_url=req_url,
@@ -596,9 +591,16 @@ def create_app() -> FastAPI:
         token: str = Query(default=""),
     ) -> dict[str, str]:
         exo_sig = request.headers.get("X-Exotel-Signature", "")
-        if settings.exotel_api_token and (
-            settings.auth_mode.lower() == "enforced" or exo_sig or token
-        ):
+        strict_webhooks = (
+            settings.app_env.lower() == "production"
+            or settings.auth_mode.lower() == "enforced"
+        )
+        if strict_webhooks and not settings.exotel_api_token.strip():
+            raise HTTPException(
+                status_code=503,
+                detail="EXOTEL_API_TOKEN is not configured for webhook verification.",
+            )
+        if strict_webhooks or (settings.exotel_api_token and (exo_sig or token)):
             payload_str = f"CallSid={CallSid}&From={From}&To={To}"
             if not verify_exotel_signature(
                 payload_str=payload_str,
@@ -707,6 +709,17 @@ def create_app() -> FastAPI:
         storage: StorageDep,
         billing: BillingStorageDep,
     ) -> dict[str, Any]:
+        allowed, retry_after = booking_rate_limiter.check(
+            get_client_ip(request, trust_proxy_headers=settings.trust_proxy_headers),
+            limit=settings.booking_rate_limit_per_min,
+            window_seconds=60,
+        )
+        if not allowed:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many booking requests. Please retry in a minute.",
+                headers={"Retry-After": str(retry_after)},
+            )
         try:
             config = load_client_config(payload.client_id, settings.client_configs_dir)
         except ClientConfigNotFoundError as exc:
@@ -1273,7 +1286,7 @@ def create_app() -> FastAPI:
         settings: SettingsDep,
     ) -> dict[str, Any]:
         allowed, retry_after = demo_rate_limiter.check(
-            _client_ip(request),
+            get_client_ip(request, trust_proxy_headers=settings.trust_proxy_headers),
             limit=settings.demo_token_rate_limit_per_min,
             window_seconds=60,
         )

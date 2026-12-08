@@ -10,7 +10,9 @@ from ireceptionist.settings import AppSettings, get_settings
 
 def _test_settings() -> AppSettings:
     return AppSettings(
+        _env_file=None,
         app_env="test",
+        auth_mode="open",
         active_client_id="darion_demo_realty",
         livekit_sip_trunk_uri="sip:darion@sip.livekit.cloud",
         plivo_did_number="+914012345678",
@@ -74,7 +76,9 @@ def test_superadmin_and_client_ui_and_booking_flow(tmp_path: Path) -> None:
 
     storage = CallStorage(sqlite_path=str(tmp_path / "test.db"))
     test_settings = AppSettings(
+        _env_file=None,
         app_env="test",
+        auth_mode="open",
         active_client_id="darion_demo_realty",
         client_configs_dir=configs_dir,
         database_url="",
@@ -201,7 +205,9 @@ def test_calendar_slots_reschedule_and_client_sync(tmp_path: Path) -> None:
 
     storage = CallStorage(sqlite_path=str(tmp_path / "slots.db"))
     test_settings = AppSettings(
+        _env_file=None,
         app_env="test",
+        auth_mode="open",
         active_client_id="darion_demo_realty",
         client_configs_dir=configs_dir,
         database_url="",
@@ -289,7 +295,9 @@ def test_google_oauth_sign_in_and_disconnect(
     shutil.copytree("configs/clients", tmp_path / "clients")
     tokens_dir = tmp_path / "google_oauth"
     settings = AppSettings(
+        _env_file=None,
         app_env="test",
+        auth_mode="open",
         client_configs_dir=tmp_path / "clients",
         google_tokens_dir=tokens_dir,
         google_oauth_client_id="",
@@ -306,7 +314,9 @@ def test_google_oauth_sign_in_and_disconnect(
 
     # Configure OAuth Web Client ID & Secret
     oauth_settings = AppSettings(
+        _env_file=None,
         app_env="test",
+        auth_mode="open",
         client_configs_dir=tmp_path / "clients",
         google_tokens_dir=tokens_dir,
         google_oauth_client_id="12345.apps.googleusercontent.com",

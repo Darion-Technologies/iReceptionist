@@ -30,6 +30,9 @@ class AppSettings(BaseSettings):
     bootstrap_superadmin_email: str = ""
     bootstrap_superadmin_password: str = ""
     demo_token_rate_limit_per_min: int = 12
+    booking_rate_limit_per_min: int = 10
+    signup_rate_limit_per_min: int = 5
+    trust_proxy_headers: bool = False
     billing_sweep_interval_seconds: int = 3600
 
     # Transactional Email (Optional SMTP for password resets / billing alerts)

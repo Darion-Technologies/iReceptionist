@@ -36,7 +36,7 @@ def verify_exotel_signature(
 ) -> bool:
     """Verify Exotel webhook via `X-Exotel-Signature` HMAC-SHA256 or shared token."""
     if not api_token:
-        return True
+        return False
     if signature:
         digest_b64 = base64.b64encode(
             hmac.new(

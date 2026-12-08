@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import logging
 import re
+import secrets
 import smtplib
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -18,6 +19,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 
+from ireceptionist.api.rate_limit import get_client_ip, shared_rate_limiter
 from ireceptionist.config import (
     ClientConfig,
     ClientConfigNotFoundError,
@@ -230,13 +232,20 @@ def _require_client_admin(client_id: str, settings: SettingsDep, ctx: SessionCon
         )
 
 
+_EPHEMERAL_VISIT_SECRET = secrets.token_hex(32)
+
+
 def _visit_token_secret(settings: AppSettings) -> str:
-    return (
-        settings.auth_session_secret
-        or settings.google_oauth_state_secret
-        or settings.google_oauth_client_secret
-        or f"irecep-dev-visit-secret:{settings.active_client_id}"
+    configured = (
+        settings.auth_session_secret.strip()
+        or settings.google_oauth_state_secret.strip()
+        or settings.google_oauth_client_secret.strip()
     )
+    if configured:
+        return configured
+    if settings.app_env.lower() == "production":
+        raise RuntimeError("AUTH_SESSION_SECRET must be set in production.")
+    return _EPHEMERAL_VISIT_SECRET
 
 
 def create_visit_manage_token(booking_id: str, settings: AppSettings) -> str:
@@ -461,6 +470,19 @@ def auth_signup(
     settings: SettingsDep,
     auth_store: AuthStorageDep,
 ) -> dict[str, Any]:
+    client_ip = get_client_ip(request, trust_proxy_headers=settings.trust_proxy_headers)
+    limiter = getattr(request.app.state, "signup_rate_limiter", shared_rate_limiter)
+    allowed, retry_after = limiter.check(
+        f"signup:{client_ip}",
+        limit=settings.signup_rate_limit_per_min,
+        window_seconds=60,
+    )
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many signup attempts. Please retry in a minute.",
+            headers={"Retry-After": str(retry_after)},
+        )
     if auth_store.get_user_by_email(payload.email):
         raise HTTPException(status_code=409, detail="An account with this email already exists.")
 
