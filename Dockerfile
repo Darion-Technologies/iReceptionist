@@ -34,6 +34,11 @@ COPY --from=frontend-builder /frontend/dist ./sarvam-ui/dist
 RUN groupadd --system appgroup && useradd --system --gid appgroup --create-home appuser \
     && install -d -o appuser -g appgroup /app/data /app/secrets/google_oauth
 
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends --only-upgrade \
+        libssl3t64 openssl openssl-provider-legacy libzstd1 \
+    && rm -rf /var/lib/apt/lists/*
+
 USER appuser
 
 EXPOSE 8000
