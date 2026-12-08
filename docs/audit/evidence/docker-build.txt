@@ -1,0 +1,299 @@
+ Image ireceptionist-blackbox-resumeeekhez-api Building
+#1 [internal] load local bake definitions
+#1 reading from stdin 578B done
+#1 DONE 0.0s
+
+#2 [internal] load build definition from Dockerfile
+#2 transferring dockerfile: 1.21kB done
+#2 DONE 0.0s
+
+#3 resolve image config for docker-image://docker.io/docker/dockerfile:1
+#3 DONE 1.1s
+
+#4 docker-image://docker.io/docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
+#4 resolve docker.io/docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183 0.0s done
+#4 CACHED
+
+#5 [internal] load metadata for ghcr.io/astral-sh/uv:0.12.10
+#5 ...
+
+#6 [internal] load metadata for docker.io/library/node:22-alpine
+#6 DONE 5.4s
+
+#7 [internal] load metadata for docker.io/library/python:3.12-slim
+#7 DONE 5.5s
+
+#5 [internal] load metadata for ghcr.io/astral-sh/uv:0.12.10
+#5 DONE 5.5s
+
+#8 [internal] load .dockerignore
+#8 transferring context: 182B done
+#8 DONE 0.2s
+
+#9 [internal] load build context
+#9 DONE 0.0s
+
+#10 [frontend-builder 1/6] FROM docker.io/library/node:22-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694
+#10 resolve docker.io/library/node:22-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694
+#10 resolve docker.io/library/node:22-alpine@sha256:4e5e4d771c83a7427bf92fa7706b43a3bb0e0374ff2583319a4af2e46e05e694 0.8s done
+#10 DONE 0.8s
+
+#11 [runtime  1/10] FROM docker.io/library/python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+#11 resolve docker.io/library/python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 0.8s done
+#11 DONE 0.8s
+
+#9 [internal] load build context
+#9 transferring context: 1.76MB 0.0s done
+#9 DONE 0.1s
+
+#12 FROM ghcr.io/astral-sh/uv:0.12.10@sha256:2bb3ebca0a796a155094a27773d290c4b074572e6107f171d88d086682fd2500
+#12 resolve ghcr.io/astral-sh/uv:0.12.10@sha256:2bb3ebca0a796a155094a27773d290c4b074572e6107f171d88d086682fd2500 0.8s done
+#12 DONE 0.9s
+
+#13 [runtime  2/10] WORKDIR /app
+#13 CACHED
+
+#14 [runtime  3/10] COPY --from=ghcr.io/astral-sh/uv:0.12.10 /uv /usr/local/bin/uv
+#14 CACHED
+
+#15 [runtime  4/10] COPY pyproject.toml uv.lock README.md ./
+#15 CACHED
+
+#16 [frontend-builder 2/6] WORKDIR /frontend
+#16 CACHED
+
+#17 [frontend-builder 3/6] COPY sarvam-ui/package.json sarvam-ui/package-lock.json ./
+#17 CACHED
+
+#18 [frontend-builder 4/6] RUN npm ci
+#18 CACHED
+
+#19 [runtime  5/10] COPY src ./src
+#19 ...
+
+#20 [frontend-builder 5/6] COPY sarvam-ui/ ./
+#20 DONE 5.9s
+
+#21 [frontend-builder 6/6] RUN npm run build
+#21 ...
+
+#19 [runtime  5/10] COPY src ./src
+#19 DONE 6.1s
+
+#22 [runtime  6/10] RUN uv sync --locked --no-dev --no-editable --no-cache
+#22 2.074 Using CPython 3.12.16 interpreter at: /usr/local/bin/python3
+#22 2.074 Creating virtual environment at: .venv
+#22 2.086 Resolved 116 packages in 3ms
+#22 2.113    Building ireceptionist @ file:///app
+#22 2.517 Downloading pillow (6.8MiB)
+#22 2.517 Downloading uvloop (4.3MiB)
+#22 2.518 Downloading openai (2.4MiB)
+#22 2.518 Downloading pydantic-core (2.2MiB)
+#22 2.518 Downloading pygments (1.2MiB)
+#22 2.581 Downloading cryptography (4.7MiB)
+#22 2.581 Downloading grpcio (7.0MiB)
+#22 2.582 Downloading livekit (11.3MiB)
+#22 2.582 Downloading livekit-local-inference (90.0MiB)
+#22 2.583 Downloading livekit-plugins-silero (3.7MiB)
+#22 2.583 Downloading onnxruntime (26.5MiB)
+#22 2.583 Downloading livekit-agents (2.9MiB)
+#22 2.583 Downloading av (33.4MiB)
+#22 2.584 Downloading aiohttp (1.8MiB)
+#22 2.584 Downloading google-api-python-client (16.4MiB)
+#22 2.585 Downloading numpy (15.0MiB)
+#22 2.586 Downloading psycopg-binary (3.7MiB)
+#22 11.41  Downloaded pygments
+#22 ...
+
+#21 [frontend-builder 6/6] RUN npm run build
+#21 2.172
+#21 2.172 > sarvam-ui@1.0.0 build
+#21 2.172 > vite build
+#21 2.172
+#21 2.743 vite v6.4.6 building for production...
+#21 2.832 transforming...
+#21 5.526 ✓ 61 modules transformed.
+#21 5.813 rendering chunks...
+#21 6.003 computing gzip size...
+#21 6.043 dist/index.html                                 0.60 kB │ gzip:   0.38 kB
+#21 6.043 dist/assets/index-D9JuXPlI.css                 43.26 kB │ gzip:   8.73 kB
+#21 6.043 dist/assets/PortalShell-Z4dVNJmd.js             2.65 kB │ gzip:   1.15 kB
+#21 6.043 dist/assets/VisitManagePage-BVD-UGN-.js         8.35 kB │ gzip:   3.02 kB
+#21 6.043 dist/assets/PublicBookingPage-Co_LPSJt.js       8.49 kB │ gzip:   3.03 kB
+#21 6.043 dist/assets/operationsApi-BFqI0UC9.js          12.34 kB │ gzip:   3.33 kB
+#21 6.043 dist/assets/OnboardingWizardPage-CbC5CaKo.js   12.49 kB │ gzip:   3.49 kB
+#21 6.043 dist/assets/AuthPages-CkChw5M-.js              22.16 kB │ gzip:   5.39 kB
+#21 6.043 dist/assets/AdminPortalPage-DVbc1Kd5.js        40.74 kB │ gzip:   8.06 kB
+#21 6.043 dist/assets/ClientPortalPage-B5P-oo46.js      111.03 kB │ gzip:  20.88 kB
+#21 6.043 dist/assets/index-BUIxWV4N.js                 285.13 kB │ gzip:  90.45 kB
+#21 6.043 dist/assets/VoiceDemoPage-CjmHV0HO.js         619.38 kB │ gzip: 165.23 kB
+#21 6.043
+#21 6.043 (!) Some chunks are larger than 500 kB after minification. Consider:
+#21 6.043 - Using dynamic import() to code-split the application
+#21 6.043 - Use build.rollupOptions.output.manualChunks to improve chunking: https://rollupjs.org/configuration-options/#output-manualchunks
+#21 6.043 - Adjust chunk size limit for this warning via build.chunkSizeWarningLimit.
+#21 6.044 ✓ built in 3.26s
+#21 ...
+
+#22 [runtime  6/10] RUN uv sync --locked --no-dev --no-editable --no-cache
+#22 12.40  Downloaded aiohttp
+#22 17.12  Downloaded pydantic-core
+#22 17.76  Downloaded openai
+#22 18.68  Downloaded livekit-agents
+#22 19.70  Downloaded livekit-plugins-silero
+#22 19.81  Downloaded psycopg-binary
+#22 23.32  Downloaded uvloop
+#22 24.93  Downloaded cryptography
+#22 25.27  Downloaded pillow
+#22 25.82  Downloaded grpcio
+#22 33.43  Downloaded livekit
+#22 36.19  Downloaded numpy
+#22 36.38  Downloaded google-api-python-client
+#22 ...
+
+#21 [frontend-builder 6/6] RUN npm run build
+#21 DONE 36.6s
+
+#22 [runtime  6/10] RUN uv sync --locked --no-dev --no-editable --no-cache
+#22 36.54       Built ireceptionist @ file:///app
+#22 41.83  Downloaded av
+#22 42.93  Downloaded onnxruntime
+#22 61.06  Downloaded livekit-local-inference
+#22 61.06 Prepared 107 packages in 58.49s
+#22 62.90 Installed 107 packages in 1.83s
+#22 62.90  + aiofiles==25.1.0
+#22 62.90  + aiohappyeyeballs==2.7.1
+#22 62.90  + aiohttp==3.14.5
+#22 62.90  + aiosignal==1.4.0
+#22 62.90  + annotated-doc==0.0.7
+#22 62.90  + annotated-types==0.8.0
+#22 62.90  + anyio==4.16.0
+#22 62.90  + attrs==26.1.0
+#22 62.90  + av==19.0.2
+#22 62.90  + certifi==2026.11.20
+#22 62.90  + cffi==2.1.1
+#22 62.90  + charset-normalizer==3.5.3
+#22 62.90  + click==8.5.1
+#22 62.90  + colorama==0.4.6
+#22 62.90  + cryptography==51.0.1
+#22 62.90  + docstring-parser==0.18.0
+#22 62.90  + eval-type-backport==0.4.0
+#22 62.90  + fastapi==0.165.2
+#22 62.90  + flatbuffers==25.12.19
+#22 62.90  + frozenlist==1.8.0
+#22 62.90  + google-api-core==2.46.0
+#22 62.90  + google-api-python-client==2.203.0
+#22 62.90  + google-auth==2.63.3
+#22 62.90  + google-auth-httplib2==0.4.4
+#22 62.90  + googleapis-common-protos==1.76.0
+#22 62.90  + grpcio==1.86.0
+#22 62.90  + h11==0.16.0
+#22 62.90  + httpcore==1.0.9
+#22 62.90  + httpcore2==2.18.1
+#22 62.90  + httplib2==0.32.1
+#22 62.90  + httptools==0.9.0
+#22 62.90  + httpx==0.29.0
+#22 62.90  + httpx2==2.18.1
+#22 62.90  + idna==3.21
+#22 62.90  + ireceptionist==0.1.0 (from file:///app)
+#22 62.90  + jiter==0.19.0
+#22 62.90  + json-repair==0.63.5
+#22 62.90  + livekit==1.2.1
+#22 62.90  + livekit-agents==1.9.1
+#22 62.90  + livekit-api==2.0.1
+#22 62.90  + livekit-blingfire==1.2.1
+#22 62.90  + livekit-local-inference==0.3.2
+#22 62.90  + livekit-plugins-cartesia==1.9.1
+#22 62.90  + livekit-plugins-deepgram==1.9.1
+#22 62.90  + livekit-plugins-elevenlabs==1.9.1
+#22 62.90  + livekit-plugins-groq==1.9.1
+#22 62.90  + livekit-plugins-openai==1.9.1
+#22 62.90  + livekit-plugins-sarvam==1.9.1
+#22 62.90  + livekit-plugins-silero==1.9.1
+#22 62.90  + livekit-protocol==2.0.1
+#22 62.90  + markdown-it-py==4.3.0
+#22 62.90  + mdurl==0.1.2
+#22 62.90  + multidict==7.2.1
+#22 62.90  + nest-asyncio==1.6.0
+#22 62.90  + numpy==2.5.5
+#22 62.90  + onnxruntime==1.32.0
+#22 62.90  + openai==3.65.0
+#22 62.90  + opentelemetry-api==1.45.3
+#22 62.90  + opentelemetry-exporter-http-transport==0.66b3
+#22 62.90  + opentelemetry-exporter-otlp==1.45.3
+#22 62.90  + opentelemetry-exporter-otlp-common==0.66b3
+#22 62.90  + opentelemetry-exporter-otlp-proto-common==1.45.3
+#22 62.90  + opentelemetry-exporter-otlp-proto-grpc==1.45.3
+#22 62.90  + opentelemetry-exporter-otlp-proto-http==1.45.3
+#22 62.90  + opentelemetry-proto==1.45.3
+#22 62.90  + opentelemetry-sdk==1.45.3
+#22 62.90  + opentelemetry-semantic-conventions==0.66b3
+#22 62.90  + packaging==26.4
+#22 62.90  + pillow==13.0.0
+#22 62.90  + prometheus-client==0.26.0
+#22 62.90  + propcache==0.5.4
+#22 62.90  + proto-plus==1.29.0
+#22 62.90  + protobuf==7.36.2
+#22 62.90  + psutil==7.2.2
+#22 62.90  + psycopg==3.3.9
+#22 62.90  + psycopg-binary==3.3.9
+#22 62.90  + psycopg-pool==3.3.3
+#22 62.90  + pyasn1==0.6.5
+#22 62.90  + pyasn1-modules==0.4.2
+#22 62.90  + pycparser==3.12
+#22 62.90  + pydantic==2.14.4
+#22 62.90  + pydantic-core==2.50.5
+#22 62.90  + pydantic-settings==2.16.4
+#22 62.90  + pygments==2.21.0
+#22 62.90  + pyjwt==2.15.1
+#22 62.90  + pyparsing==3.3.3
+#22 62.90  + python-dotenv==1.2.4
+#22 62.90  + python-multipart==0.0.34
+#22 62.90  + pyyaml==6.0.4
+#22 62.90  + requests==2.34.2
+#22 62.90  + rich==15.0.0
+#22 62.90  + shellingham==1.5.4
+#22 62.90  + sniffio==1.3.1
+#22 62.90  + sounddevice==0.5.6
+#22 62.90  + starlette==1.10.0
+#22 62.90  + truststore==0.10.5
+#22 62.90  + typer==0.29.3
+#22 62.90  + types-protobuf==7.35.1.20261122
+#22 62.90  + typing-extensions==4.16.0
+#22 62.90  + typing-inspection==0.4.5
+#22 62.90  + uritemplate==4.2.0
+#22 62.90  + urllib3==2.8.0
+#22 62.90  + uvicorn==0.56.0
+#22 62.90  + uvloop==0.23.0
+#22 62.90  + watchfiles==1.3.0
+#22 62.90  + websockets==17.4
+#22 62.90  + yarl==1.25.1
+#22 DONE 63.3s
+
+#23 [runtime  7/10] COPY configs ./configs
+#23 DONE 2.5s
+
+#24 [runtime  8/10] COPY migrations ./migrations
+#24 DONE 1.4s
+
+#25 [runtime  9/10] COPY --from=frontend-builder /frontend/dist ./sarvam-ui/dist
+#25 DONE 1.3s
+
+#26 [runtime 10/10] RUN groupadd --system appgroup && useradd --system --gid appgroup --create-home appuser     && install -d -o appuser -g appgroup /app/data /app/secrets/google_oauth
+#26 DONE 1.9s
+
+#27 exporting to image
+#27 exporting layers
+#27 exporting layers 14.0s done
+#27 exporting manifest sha256:8477b7c4d50e3afe5afbc790e77ce181eee895065e9be1ca335ad7a289b930f0 0.0s done
+#27 exporting config sha256:9f53c037690fbcfab3e0a86f930b955552c87268eb636b7c30036f3cf03aa43a 0.0s done
+#27 exporting attestation manifest sha256:6f0b62530d2654f317c73c78dd82028ee024eaf5466699d21d6596eaac0899b6 0.0s done
+#27 exporting manifest list sha256:90b21e7fd1a0552bf197468117582b68cf4019cbadf4aa5b2393a26ef5def5b9 0.0s done
+#27 naming to docker.io/library/ireceptionist-blackbox-resumeeekhez-api:latest done
+#27 unpacking to docker.io/library/ireceptionist-blackbox-resumeeekhez-api:latest
+#27 unpacking to docker.io/library/ireceptionist-blackbox-resumeeekhez-api:latest 5.6s done
+#27 DONE 19.7s
+
+#28 resolving provenance for metadata file
+#28 DONE 0.0s
+ Image ireceptionist-blackbox-resumeeekhez-api Built

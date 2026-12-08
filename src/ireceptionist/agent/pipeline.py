@@ -111,18 +111,22 @@ def build_tts(profile: VoicePipelineProfile, settings: AppSettings) -> Any:
     provider = profile.tts_provider
     if provider == "sarvam":
         voice = (profile.tts_voice or "").strip()
-        if voice.startswith("svc-"):
+        cloned_voice = voice.startswith("svc-")
+        if cloned_voice and settings.app_env.strip().lower() != "production":
             return SarvamClonedVoiceTTS(
                 voice_id=voice,
                 target_language_code=profile.tts_language or "en-IN",
                 pace=1.02,
                 api_key=settings.sarvam_api_key,
             )
+        # Production needs a tenant-scoped voice-owner authorization record before using a clone.
+        if cloned_voice:
+            voice = ""
         model = profile.tts_model or "bulbul:v4-flash"
         kwargs: dict[str, Any] = {
             "model": model,
             "target_language_code": profile.tts_language or "en-IN",
-            "speaker": profile.tts_voice or (
+            "speaker": voice or (
                 "simran_en_sales" if model == "bulbul:v4-flash" else "priya"
             ),
             "pace": 1.03,

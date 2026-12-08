@@ -15,6 +15,7 @@ export function AdminUnitEconomicsPanel({ mode, onNotify }: Props) {
   const [econ, setEcon] = useState<AdminUnitEconomicsResponse | null>(null);
   const [auditLogs, setAuditLogs] = useState<SecurityAuditItem[]>([]);
   const [gates, setGates] = useState<ReleaseGatesResponse | null>(null);
+  const [gatesUnavailable, setGatesUnavailable] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const [costClient, setCostClient] = useState('*');
@@ -30,12 +31,15 @@ export function AdminUnitEconomicsPanel({ mode, onNotify }: Props) {
         const res = await operationsApi.getAdminUnitEconomics();
         setEcon(res);
       } else {
+        setGates(null);
+        setGatesUnavailable(false);
         const [logs, gatesRes] = await Promise.all([
           operationsApi.listAdminAuditLogs(),
           operationsApi.getReleaseGates().catch(() => null),
         ]);
         setAuditLogs(logs);
         setGates(gatesRes);
+        setGatesUnavailable(gatesRes === null);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load admin telemetry.');
@@ -103,35 +107,54 @@ export function AdminUnitEconomicsPanel({ mode, onNotify }: Props) {
             Run Global Recovery Sweep
           </button>
         </div>
-        {gates && (
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-            {(['A', 'B', 'C'] as const).map((k) => {
-              const g = gates.gates[k];
-              return (
-                <div key={k} className="rounded-xl border border-[#e4e6ef] bg-white p-4 space-y-2 text-xs">
-                  <div className="flex items-center justify-between">
-                    <span className="font-semibold text-tx">{g.name}</span>
-                    <span
-                      className={`px-2 py-0.5 rounded font-medium ${
-                        g.ready ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-800'
-                      }`}
-                    >
-                      {g.ready ? 'READY' : 'BLOCKED'}
-                    </span>
-                  </div>
-                  <div className="space-y-1 text-[11px] text-tx-secondary">
-                    {Object.entries(g.checks).map(([ck, val]) => (
-                      <div key={ck} className="flex justify-between gap-2">
-                        <span className="truncate">{ck}</span>
-                        <span className="font-matter-semi-mono">{String(val)}</span>
+        <section aria-labelledby="release-gates-heading" className="space-y-3">
+          <h3 id="release-gates-heading" className="font-semibold text-tx">Release readiness</h3>
+          {gatesUnavailable && <p role="alert" className="text-sm text-red-800">Release evidence could not be loaded.</p>}
+          {!gates && !gatesUnavailable && <p role="status" className="text-sm">Loading release evidence…</p>}
+          {gates && (
+            <>
+              <p className="text-xs text-tx-secondary break-all">
+                Release commit {gates.release_commit || 'unassigned'}
+              </p>
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                {(['A', 'B', 'C', 'D'] as const).map((key) => {
+                  const gate = gates.gates[key];
+                  return (
+                    <div key={key} className="rounded-xl border border-[#e4e6ef] bg-white p-4 space-y-2 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h4 className="font-semibold text-tx">{gate.name}</h4>
+                        <span className={`px-2 py-0.5 rounded font-medium ${
+                          gate.status === 'PASS' ? 'bg-emerald-50 text-emerald-800' : 'bg-amber-50 text-amber-900'
+                        }`}>
+                          {gate.status}
+                        </span>
                       </div>
-                    ))}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
+                      <dl className="space-y-1 text-tx-secondary">
+                        {Object.entries(gate.evidence).map(([check, evidence]) => (
+                          <div key={check} className="flex flex-wrap justify-between gap-x-2">
+                            <dt>{check.replaceAll('_', ' ')}</dt>
+                            <dd className="font-mono">{evidence.status}</dd>
+                            {evidence.timestamp && evidence.environment && (
+                              <dd className="w-full text-tx-secondary">{evidence.timestamp} · {evidence.environment}</dd>
+                            )}
+                          </div>
+                        ))}
+                      </dl>
+                      {gate.blocking_reasons.length > 0 && (
+                        <details className="text-tx-secondary">
+                          <summary className="cursor-pointer font-medium">Blocking reasons</summary>
+                          <ul className="list-disc pl-4">
+                            {gate.blocking_reasons.map((reason) => <li key={reason}>{reason}</li>)}
+                          </ul>
+                        </details>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </>
+          )}
+        </section>
         <div className="rounded-xl border border-[#e4e6ef] bg-white p-5 space-y-2 text-xs">
           {auditLogs.map((ev) => (
             <div key={ev.id} className="flex flex-wrap justify-between py-2 border-b border-[#f2f3f8]">

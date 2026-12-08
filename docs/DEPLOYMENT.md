@@ -24,11 +24,11 @@ iReceptionist runs as **two lightweight processes**:
 2. **Sarvam AI:** `SARVAM_API_KEY` (handles STT `saaras:v4`, LLM `sarvam-105b-conversations`, and TTS `bulbul:v4-flash`)
 3. **Plivo:** `PLIVO_AUTH_ID`, `PLIVO_AUTH_TOKEN`, `PLIVO_DID_NUMBER`
 
-### Optional Production Upgrades
-- **PostgreSQL / Supabase** *(recommended for production)*:
-  1. Set `DATABASE_URL=postgresql://...` in `.env`.
-  2. Apply [`migrations/001_init_supabase.sql`](../migrations/001_init_supabase.sql) in the Supabase SQL Editor or via `psql "$DATABASE_URL" -f migrations/001_init_supabase.sql`.
-  3. *(If left blank, both containers share `./data/ireceptionist.db` via SQLite.)*
+### Required Production Database and Optional Integrations
+- **PostgreSQL / Supabase**:
+  1. Apply all numbered migrations with a migration-role connection supplied as `MIGRATION_DATABASE_URL` to `uv run --locked python scripts/migrate_supabase.py`. Use `--allow-local` for an intentionally selected isolated non-Supabase environment. The runner applies pending migrations in one transaction and records file checksums.
+  2. Provision distinct non-superuser, non-owner runtime logins on the same database. Use a tenant login that inherits `irecep_app` for `DATABASE_URL`, and a platform login that inherits `irecep_system` for `SYSTEM_DATABASE_URL`. Keep the migration credential out of application containers. Production startup verifies runtime role membership.
+  3. Default storage for development and production is PostgreSQL. Use a dedicated database and restricted roles for staging as well.
 - **Google Calendar** *(live site-visit slots)*:
   1. Place your service-account JSON at `secrets/google-calendar-sa.json`.
   2. Set `GOOGLE_CALENDAR_CREDENTIALS_FILE=secrets/google-calendar-sa.json` in `.env` and share the target calendar with the service account email (**Make changes to events**).
@@ -59,7 +59,7 @@ cp .env.example .env
 nano .env   # Paste your LiveKit, Sarvam, Plivo, and optional DB/Calendar/Twilio keys
 ```
 
-Set `APP_ENV=production` in `.env`. If using Google Calendar, place your key file at `secrets/google-calendar-sa.json`.
+Set `APP_ENV=production` and `AUTH_MODE=enforced` in `.env`, and provision a high-entropy `AUTH_SESSION_SECRET`. Stage against a separate database and separate provider credentials. Use the evidence requirements in the [release gate report](audit/RELEASE_GATE_EVIDENCE.md) before external deployment.
 
 ### Step 3: Build & Start Services
 ```bash
@@ -72,6 +72,7 @@ Verify both containers are healthy:
 docker compose ps
 docker compose logs -f voice-worker
 curl http://127.0.0.1:8000/health
+curl --fail http://127.0.0.1:8000/readyz
 ```
 
 Expected `/health` output:
@@ -84,7 +85,6 @@ Expected `/health` output:
   "storage_backend": "postgresql"
 }
 ```
-*(Or `"storage_backend": "sqlite"` if `DATABASE_URL` is blank.)*
 
 ### Step 4: Put HTTPS in Front with Caddy (Automatic SSL)
 Point your domain (for example `reception.yourdomain.com`) to the VPS IP (`A` record), then install Caddy:

@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 import sqlite3
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -135,8 +136,12 @@ def chunk_text(text: str, max_chars: int = 450) -> list[str]:
 
 
 def _tokenize(text: str) -> set[str]:
-    tokens = {t for t in re.findall(r"[a-z0-9]{2,}", (text or "").lower()) if t not in _STOPWORDS}
-    return tokens
+    normalized = unicodedata.normalize("NFC", text.casefold())
+    words = "".join(
+        char if char.isalnum() or unicodedata.category(char).startswith("M") else " "
+        for char in normalized
+    )
+    return {token for token in words.split() if len(token) >= 2 and token not in _STOPWORDS}
 
 
 @dataclass
@@ -710,7 +715,7 @@ class KnowledgeStorage:
         scored: list[dict[str, Any]] = []
         for r in rows:
             doc_tokens = _tokenize(f"{r['title']} {r['content']}")
-            overlap = len(q_tokens & doc_tokens) if q_tokens else 1
+            overlap = len(q_tokens & doc_tokens)
             if overlap <= 0:
                 continue
             scored.append(

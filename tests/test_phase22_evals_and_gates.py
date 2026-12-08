@@ -168,7 +168,7 @@ def test_live_postgres_009_evaluations_rls() -> None:
                     )
                 conn.rollback()
     finally:
-        with pg_connection(dsn, tenant_id="*") as conn, conn.cursor() as cur:
+        with pg_connection(dsn, system=True) as conn, conn.cursor() as cur:
             cur.execute(
                 "DELETE FROM evaluation_runs WHERE client_id IN (%s, %s)",
                 (tenant_a, tenant_b),

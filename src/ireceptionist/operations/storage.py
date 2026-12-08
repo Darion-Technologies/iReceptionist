@@ -831,7 +831,7 @@ class OperationsStorage:
         now = reference_now or datetime.now(UTC)
         if self.is_postgres_enabled:
             with (
-                pg_connection(self._database_url, row_factory=dict_row, tenant_id=client_id or "*") as conn,
+                pg_connection(self._database_url, row_factory=dict_row, tenant_id=client_id, system=client_id is None) as conn,
                 conn.cursor() as cur,
             ):
                 filter_sql = "AND client_id = %s" if client_id else ""

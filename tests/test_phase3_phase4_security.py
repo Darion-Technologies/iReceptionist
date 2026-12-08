@@ -268,7 +268,7 @@ def test_live_postgres_005_rls_audit_branches_lockout() -> None:
                     )
                 conn.rollback()
     finally:
-        with pg_connection(dsn, tenant_id="*") as conn, conn.cursor() as cur:
+        with pg_connection(dsn, system=True) as conn, conn.cursor() as cur:
             for tbl in ("security_audit_logs", "departments", "branches"):
                 cur.execute(f"DELETE FROM {tbl} WHERE client_id IN (%s, %s)", (tenant_a, tenant_b))
             if invite_token:

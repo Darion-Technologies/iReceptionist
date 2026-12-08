@@ -17,7 +17,7 @@ from ireceptionist.api.operations_routes import get_operations_storage
 from ireceptionist.api.support_routes import get_support_storage
 from ireceptionist.integrations import CallStorage
 from ireceptionist.integrations.auth_storage import AuthStorage
-from ireceptionist.integrations.messaging import MessagingDispatcher
+from ireceptionist.integrations.messaging import DispatchResult, MessagingDispatcher
 from ireceptionist.integrations.pg_pool import close_all_pg_pools, pg_connection
 from ireceptionist.integrations.support_storage import SupportStorage
 from ireceptionist.operations import (
@@ -255,8 +255,10 @@ async def test_workflow_retries_dead_letter_and_compensation(tmp_path: Path) -> 
     ops_store = OperationsStorage()
 
     class FailingDispatcher(MessagingDispatcher):
-        async def send_system_alert(self, *, recipient_phone: str, message: str) -> bool:
-            return False
+        async def send_system_alert(
+            self, *, recipient_phone: str, message: str
+        ) -> DispatchResult:
+            return DispatchResult("whatsapp", recipient_phone, False, "twilio")
 
     opp, _ = ops_store.upsert_opportunity(
         client_id="darion_demo_realty",
@@ -300,6 +302,45 @@ async def test_workflow_retries_dead_letter_and_compensation(tmp_path: Path) -> 
     final_opp = ops_store.get_opportunity("darion_demo_realty", opp.id)
     assert final_wf is not None and final_wf.state == "dead_letter" and final_wf.compensation_state == "compensated"
     assert final_opp is not None and final_opp.state == "escalated"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["dry_run", "twilio"])
+async def test_production_pauses_customer_workflow_without_verified_consent(
+    tmp_path: Path, provider: str
+) -> None:
+    settings = _ops_settings(tmp_path).model_copy(
+        update={"app_env": "production", "messaging_provider": provider}
+    )
+    store = OperationsStorage()
+    tenant = "darion_demo_realty"
+    run, _ = store.create_workflow_run(
+        client_id=tenant,
+        workflow_type="missed_call_callback",
+        definition_version="1.0",
+        opportunity_id=None,
+        idempotency_key=f"blocked-{provider}",
+        input_payload={"recipient_phone": "+919811110000", "message_summary": "Test callback"},
+        action_tier=3,
+        approval_required=False,
+    )
+
+    class UnexpectedDispatcher(MessagingDispatcher):
+        async def send_system_alert(
+            self, *, recipient_phone: str, message: str
+        ) -> DispatchResult:
+            pytest.fail("The workflow must pause before calling a provider")
+
+    result = await execute_due_workflows(
+        ops_storage=store,
+        settings=settings,
+        dispatcher=UnexpectedDispatcher(provider=provider),
+    )
+    saved = store.get_workflow_run(tenant, run.id)
+    assert result["blocked"] == 1
+    assert result["completed"] == result["retried"] == 0
+    assert saved is not None and saved.state == "paused" and saved.attempt_count == 0
+    assert store.list_outcomes(tenant) == []
 
 
 def test_live_postgres_006_operations_rls() -> None:
@@ -385,7 +426,7 @@ def test_live_postgres_006_operations_rls() -> None:
                     )
                 conn.rollback()
     finally:
-        with pg_connection(dsn, tenant_id="*") as conn, conn.cursor() as cur:
+        with pg_connection(dsn, system=True) as conn, conn.cursor() as cur:
             for tbl in ("outcome_evidence", "workflow_runs", "opportunities"):
                 cur.execute(f"DELETE FROM {tbl} WHERE client_id IN (%s, %s)", (tenant_a, tenant_b))
             conn.commit()

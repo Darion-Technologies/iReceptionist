@@ -350,7 +350,7 @@ class ReceptionistToolset:
             except BookingConflictError as exc:
                 return json.dumps({"error": str(exc)})
 
-            is_prod = app_env.lower() == "production"
+            is_prod = app_env.strip().lower() == "production"
             cal_event_id = ""
             cal_html_link = ""
             final_status = "confirmed"
@@ -379,15 +379,31 @@ class ReceptionistToolset:
             except Exception:  # noqa: BLE001 - calendar SDK failure enters reconciliation state
                 final_status = "reconciliation_required"
 
-            storage.update_booking_details(
+            saved_booking = storage.update_booking_details(
                 booking.id,
                 calendar_event_id=cal_event_id,
                 confirmation_status=final_status,
             )
+            if saved_booking is None:
+                return json.dumps({"error": "Booking status could not be saved. Ask staff to reconcile it."})
+            booking = saved_booking
 
             visit_time_display = cal_start.strftime(
                 "%d %b %Y, %I:%M %p"
             ).replace(" 0", " ")
+            provider = getattr(messaging, "_provider", "dry_run")
+            booking_result = {
+                "booking_id": booking.id,
+                "confirmation_status": final_status,
+                "calendar_event_id": cal_event_id,
+                "project_name": project_name,
+                "visit_time": visit_time_display,
+                "whatsapp_dispatched": False,
+                "sms_dispatched": False,
+            }
+            if final_status != "confirmed" or (is_prod and provider == "dry_run"):
+                return json.dumps(booking_result)
+
             manage_url = ""
             if settings is not None and settings.public_base_url.strip():
                 manage_token = create_visit_manage_token(booking.id, settings)
@@ -413,7 +429,6 @@ class ReceptionistToolset:
                 whatsapp_dispatched=report.whatsapp_sent,
                 sms_dispatched=report.sms_sent,
             ) or booking
-            provider = getattr(messaging, "_provider", "dry_run")
             if billing is not None:
                 meter_booking_notifications(
                     billing,
@@ -425,17 +440,11 @@ class ReceptionistToolset:
                     app_env=app_env,
                 )
 
-            return json.dumps(
-                {
-                    "booking_id": booking.id,
-                    "confirmation_status": final_status,
-                    "calendar_event_id": cal_event_id,
-                    "project_name": project_name,
-                    "visit_time": visit_time_display,
-                    "whatsapp_dispatched": report.whatsapp_sent,
-                    "sms_dispatched": report.sms_sent,
-                }
+            booking_result.update(
+                whatsapp_dispatched=report.whatsapp_sent,
+                sms_dispatched=report.sms_sent,
             )
+            return json.dumps(booking_result)
 
         @function_tool
         async def request_human_callback(
@@ -443,23 +452,28 @@ class ReceptionistToolset:
             reason: str,
             caller_phone: str = "",
         ) -> str:
-            """Log an urgent human relationship-manager callback request.
+            """Record a human callback request in the call transcript.
 
             Args:
                 reason: Summary of why the caller requested human assistance.
                 caller_phone: Caller callback number.
             """
             phone = caller_phone.strip() or state.caller_phone
-            if state.call_session_id:
-                storage.append_transcript(
-                    call_session_id=state.call_session_id,
-                    speaker="system",
-                    content=f"Human callback requested for {phone}: {reason}",
+            if not state.call_session_id or not phone:
+                return json.dumps(
+                    {"status": "not_recorded", "agent_phone": config.agency.failover_agent_phone}
                 )
+            await asyncio.to_thread(
+                storage.append_transcript,
+                call_session_id=state.call_session_id,
+                speaker="system",
+                content=f"Human callback requested for {phone}: {reason}",
+            )
             return json.dumps(
                 {
-                    "status": "escalated",
-                    "assigned_agent": config.agency.failover_agent_name,
+                    "status": "logged",
+                    "staff_notified": False,
+                    "agent_name": config.agency.failover_agent_name,
                     "agent_phone": config.agency.failover_agent_phone,
                     "caller_phone": phone,
                 }
@@ -535,7 +549,8 @@ class ReceptionistToolset:
                 Args:
                     query: Concise caller question keywords (e.g. "refund policy", "villa price").
                 """
-                matches = knowledge.retrieve_approved(
+                matches = await asyncio.to_thread(
+                    knowledge.retrieve_approved,
                     config.client_id,
                     query,
                     limit=3,
@@ -559,8 +574,11 @@ class ReceptionistToolset:
             tools.append(lookup_business_knowledge)
 
         if tts is not None and hasattr(tts, "update_options"):
+            configured_voice = config.voice_pipeline.tts_voice
+            if configured_voice.startswith("svc-") and not getattr(tts, "is_cloned_voice", False):
+                configured_voice = ""
             flash_speakers = {
-                "en-IN": config.voice_pipeline.tts_voice or "simran_en_sales",
+                "en-IN": configured_voice or "simran_en_sales",
                 "te-IN": "pooja_te_conversation",
                 "hi-IN": "simran_hi_sales",
             }
@@ -570,7 +588,7 @@ class ReceptionistToolset:
                 "hi-IN": {"pace": 1.03, "pitch": 0.0, "loudness": 1.05, "temperature": 0.75},
             }
             v3_speakers = {
-                "en-IN": config.voice_pipeline.tts_voice or "priya",
+                "en-IN": configured_voice or "priya",
                 "te-IN": "pooja",
                 "hi-IN": "simran",
             }

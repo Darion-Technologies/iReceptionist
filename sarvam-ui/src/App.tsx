@@ -1,27 +1,7 @@
 import { lazy, Suspense, useEffect } from 'react';
 import { BrowserRouter, Link, Route, Routes, useNavigate } from 'react-router-dom';
 import { apiFetch, AuthMeResponse } from './lib/api';
-import { Header } from './components/Header';
-import { HeroSection } from './components/HeroSection';
-import { PlaygroundSection } from './components/PlaygroundSection';
-import { IndusCoworkAccordion } from './components/IndusCoworkAccordion';
-import { DeveloperSection } from './components/DeveloperSection';
-import {
-  IndiaCanSection,
-  WhyIReceptionistSection,
-  FullStackSection,
-} from './components/IndiaCanAndWhySections';
-import {
-  EnterpriseSection,
-  DeployAnywhereSection,
-} from './components/EnterpriseAndDeploySection';
-import {
-  TestimonialSection,
-  ResearchSection,
-  FinalCtaSection,
-} from './components/TestimonialAndResearchSection';
-import { Footer, CookieConsent } from './components/FooterAndConsent';
-import { GlowButton } from './components/SarvamPrimitives';
+import { LandingPage } from './pages/LandingPage';
 
 const ClientPortalPage = lazy(() =>
   import('./pages/ClientPortalPage').then((m) => ({ default: m.ClientPortalPage }))
@@ -62,35 +42,6 @@ const SignupPage = lazy(() =>
 const VerifyMobilePage = lazy(() =>
   import('./pages/AuthPages').then((m) => ({ default: m.VerifyMobilePage }))
 );
-
-function LandingPage() {
-  return (
-    <div id="top" className="min-h-screen bg-white text-tx font-sans antialiased">
-      <Header />
-
-      <main className="flex flex-col">
-        <HeroSection />
-
-        <div className="flex flex-col gap-20 md:gap-28 pt-12 md:pt-16">
-          <PlaygroundSection />
-          <IndusCoworkAccordion />
-          <DeveloperSection />
-          <IndiaCanSection />
-          <WhyIReceptionistSection />
-          <FullStackSection />
-          <EnterpriseSection />
-          <DeployAnywhereSection />
-          <TestimonialSection />
-          <ResearchSection />
-          <FinalCtaSection />
-        </div>
-      </main>
-
-      <Footer />
-      <CookieConsent />
-    </div>
-  );
-}
 
 function ClientEntryRedirect() {
   const navigate = useNavigate();
@@ -137,12 +88,8 @@ function BookWorkspaceNotice() {
         Sign in or create a new account to launch yours.
       </p>
       <div className="flex gap-3 pt-2">
-        <Link to="/login">
-          <GlowButton variant="secondary">Sign in</GlowButton>
-        </Link>
-        <Link to="/signup">
-          <GlowButton variant="primary">Create account</GlowButton>
-        </Link>
+        <Link to="/login" className="landing-action landing-action-secondary">Sign in</Link>
+        <Link to="/signup" className="landing-action">Create account</Link>
       </div>
     </div>
   );
@@ -156,9 +103,7 @@ function NotFoundPage() {
       <p className="font-matter text-base text-tx-secondary max-w-md">
         The route you requested does not match an active tenant portal or workspace.
       </p>
-      <Link to="/">
-        <GlowButton variant="primary">Back to Home</GlowButton>
-      </Link>
+      <Link to="/" className="landing-action">Back to home</Link>
     </div>
   );
 }

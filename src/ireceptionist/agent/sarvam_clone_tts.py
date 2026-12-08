@@ -321,8 +321,6 @@ class ClonedVoiceStream(tts.SynthesizeStream):
         segment_id = utils.shortuuid()
         output_emitter.start_segment(segment_id=segment_id)
         input_sent = asyncio.Event()
-        segment_ended = False
-
         async def _send_task(ws: aiohttp.ClientWebSocketResponse) -> None:
             try:
                 config_msg = {
@@ -355,7 +353,6 @@ class ClonedVoiceStream(tts.SynthesizeStream):
                 input_sent.set()
 
         async def _recv_task(ws: aiohttp.ClientWebSocketResponse) -> None:
-            nonlocal segment_ended
             await input_sent.wait()
             while True:
                 try:
@@ -374,10 +371,7 @@ class ClonedVoiceStream(tts.SynthesizeStream):
                             message=f"Sarvam clone WebSocket closed unexpectedly ({close_code})",
                             status_code=int(close_code) if isinstance(close_code, int) else -1,
                         )
-                    if not segment_ended:
-                        output_emitter.end_segment()
-                        segment_ended = True
-                    break
+                    raise APIConnectionError("Sarvam clone WebSocket closed before synthesis completed")
 
                 if msg.type == aiohttp.WSMsgType.ERROR:
                     raise APIConnectionError(f"Sarvam clone WebSocket error: {msg.data}")
@@ -390,7 +384,7 @@ class ClonedVoiceStream(tts.SynthesizeStream):
                 if msg_type == "audio":
                     b64 = resp.get("data", {}).get("audio", "")
                     if b64:
-                        output_emitter.push(base64.b64decode(b64))
+                        output_emitter.push(base64.b64decode(b64, validate=True))
                 elif msg_type == "error":
                     err_data = resp.get("data", {})
                     err_msg = err_data.get("message", "Unknown clone TTS error")
@@ -401,9 +395,7 @@ class ClonedVoiceStream(tts.SynthesizeStream):
                         else 500,
                     )
                 elif msg_type == "event" and resp.get("data", {}).get("event_type") == "final":
-                    if not segment_ended:
-                        output_emitter.end_segment()
-                        segment_ended = True
+                    output_emitter.end_segment()
                     break
 
         async with self._tts._pool.connection(timeout=self._conn_options.timeout) as ws:
@@ -417,7 +409,7 @@ class ClonedVoiceStream(tts.SynthesizeStream):
                 with contextlib.suppress(Exception):
                     self._tts._pool.remove(ws)
                 with contextlib.suppress(Exception):
-                    await ws.close()
+                    await self._tts._close_ws(ws)
                 raise
             finally:
                 input_sent.set()

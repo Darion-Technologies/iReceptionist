@@ -293,6 +293,11 @@ def record_client_outcome(
     ctx: SessionCtxDep,
 ) -> dict[str, Any]:
     _require_client_admin(client_id, settings, ctx)
+    if settings.app_env.strip().lower() == "production":
+        raise HTTPException(
+            status_code=409,
+            detail="Live outcome evidence requires a verified source integration.",
+        )
     try:
         rec, created = record_verified_outcome(
             client_id=client_id,

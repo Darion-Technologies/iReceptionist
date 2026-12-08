@@ -5,10 +5,13 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
+from collections.abc import Callable
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
+from threading import Lock
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -104,6 +107,7 @@ CREATE TABLE IF NOT EXISTS tenant_subscriptions (
     billing_email TEXT NOT NULL DEFAULT '',
     current_period_start TEXT NOT NULL,
     current_period_end TEXT NOT NULL,
+    razorpay_event_created_at INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS usage_ledger (
@@ -250,6 +254,25 @@ class ProviderCostEntry:
     recorded_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
 
+@dataclass(frozen=True)
+class RazorpayCharge:
+    payment_id: str
+    amount_minor: int
+    period_start: str
+    period_end: str
+
+    def matches(self, invoice: InvoiceRecord) -> bool:
+        return (
+            invoice.period_start == self.period_start
+            and invoice.period_end == self.period_end
+            and Decimal(str(invoice.total_inr)) * 100 == self.amount_minor
+        )
+
+
+class PaymentReconciliationRequired(ValueError):
+    """A provider charge cannot safely settle a local invoice."""
+
+
 class BillingStorage:
     """Persists tenant subscriptions, usage ledger events, and GST invoices."""
 
@@ -264,6 +287,8 @@ class BillingStorage:
         self._seen_alert_keys: set[str] = set()
         self._costs: list[ProviderCostEntry] = []
         self._seen_cost_keys: set[str] = set()
+        self._razorpay_event_times: dict[str, int] = {}
+        self._razorpay_lock = Lock()
         self._next_id = 1
 
     @property
@@ -549,6 +574,32 @@ class BillingStorage:
         matching = [e for e in self._events if e.client_id == client_id]
         return list(reversed(matching[-limit:]))
 
+    @staticmethod
+    def _postgres_period_totals(
+        cur: psycopg.Cursor, client_id: str, period_start: datetime, period_end: datetime
+    ) -> tuple[Decimal, Decimal, Decimal, Decimal]:
+        cur.execute(
+            """
+            SELECT
+                COALESCE(SUM(CASE WHEN metric_type = 'voice_minute' THEN quantity ELSE 0 END), 0) AS voice_mins,
+                COALESCE(SUM(CASE WHEN metric_type = 'whatsapp_msg' THEN quantity ELSE 0 END), 0) AS wa_msgs,
+                COALESCE(SUM(CASE WHEN metric_type = 'sms_msg' THEN quantity ELSE 0 END), 0) AS sms_msgs,
+                COALESCE(SUM(amount_inr), 0) AS overage_inr
+            FROM usage_ledger
+            WHERE client_id = %s
+              AND recorded_at >= %s
+              AND recorded_at <= %s
+            """,
+            (client_id, period_start, period_end),
+        )
+        r = cur.fetchone() or {}
+        return (
+            r.get("voice_mins") or Decimal(0),
+            r.get("wa_msgs") or Decimal(0),
+            r.get("sms_msgs") or Decimal(0),
+            r.get("overage_inr") or Decimal(0),
+        )
+
     def _period_totals(
         self, client_id: str, period_start: datetime, period_end: datetime
     ) -> tuple[float, float, float, float]:
@@ -561,27 +612,8 @@ class BillingStorage:
                 ) as conn,
                 conn.cursor() as cur,
             ):
-                cur.execute(
-                    """
-                    SELECT
-                        COALESCE(SUM(CASE WHEN metric_type = 'voice_minute' THEN quantity ELSE 0 END), 0) AS voice_mins,
-                        COALESCE(SUM(CASE WHEN metric_type = 'whatsapp_msg' THEN quantity ELSE 0 END), 0) AS wa_msgs,
-                        COALESCE(SUM(CASE WHEN metric_type = 'sms_msg' THEN quantity ELSE 0 END), 0) AS sms_msgs,
-                        COALESCE(SUM(amount_inr), 0) AS overage_inr
-                    FROM usage_ledger
-                    WHERE client_id = %s
-                      AND recorded_at >= %s
-                      AND recorded_at <= %s
-                    """,
-                    (client_id, period_start, period_end),
-                )
-                r = cur.fetchone() or {}
-                return (
-                    float(r.get("voice_mins") or 0.0),
-                    float(r.get("wa_msgs") or 0.0),
-                    float(r.get("sms_msgs") or 0.0),
-                    _money(r.get("overage_inr") or 0.0),
-                )
+                voice, whatsapp, sms, overage = self._postgres_period_totals(cur, client_id, period_start, period_end)
+                return float(voice), float(whatsapp), float(sms), _money(overage)
         if self.is_sqlite_enabled:
             with self._sqlite_conn() as conn:
                 rows = conn.execute(
@@ -617,6 +649,30 @@ class BillingStorage:
         overage_inr = _money(sum(Decimal(str(e.amount_inr)) for e in events))
         return voice_mins, wa_msgs, sms_msgs, overage_inr
 
+    @staticmethod
+    def _overage_charge(
+        sub: SubscriptionRecord,
+        metric_type: MetricType,
+        quantity: Decimal,
+        used_mins: Decimal,
+        wa_msgs: Decimal,
+        sms_msgs: Decimal,
+    ) -> tuple[Decimal, Decimal]:
+        spec = PLAN_CATALOG[sub.plan_code]
+        rate = Decimal(0)
+        remaining = Decimal(0)
+        if metric_type == "voice_minute":
+            rate = Decimal(str(spec["overage_rate_inr"]))
+            remaining = max(Decimal(0), sub.included_voice_minutes - used_mins)
+        elif metric_type in ("whatsapp_msg", "sms_msg"):
+            rate_key = "whatsapp_overage_inr" if metric_type == "whatsapp_msg" else "sms_overage_inr"
+            rate = Decimal(str(spec[rate_key]))
+            remaining = max(Decimal(0), sub.included_notifications - wa_msgs - sms_msgs)
+        amount = (max(Decimal(0), quantity - remaining) * rate).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
+        return rate if amount > 0 else Decimal(0), amount
+
     def record_usage_event(
         self,
         *,
@@ -627,29 +683,12 @@ class BillingStorage:
         metadata: dict[str, Any] | None = None,
     ) -> UsageEventRecord | None:
         """Record an idempotent usage ledger event; computes overage automatically."""
-        if quantity <= 0:
+        if not math.isfinite(quantity) or quantity <= 0 or quantity > 9_999_999_999.99:
+            return None
+        units = Decimal(str(quantity)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if not units:
             return None
         sub = self.get_or_create_subscription(client_id)
-        spec = PLAN_CATALOG[sub.plan_code]
-        used_mins, wa_msgs, sms_msgs, _ = self._period_totals(
-            client_id, sub.current_period_start, sub.current_period_end
-        )
-
-        unit_rate = 0.0
-        billable_overage_qty = 0.0
-        if metric_type == "voice_minute":
-            unit_rate = float(spec["overage_rate_inr"])
-            remaining = max(0.0, float(sub.included_voice_minutes) - used_mins)
-            billable_overage_qty = max(0.0, quantity - remaining)
-        elif metric_type in ("whatsapp_msg", "sms_msg"):
-            unit_rate = float(
-                spec["whatsapp_overage_inr"] if metric_type == "whatsapp_msg" else spec["sms_overage_inr"]
-            )
-            remaining = max(0.0, float(sub.included_notifications) - (wa_msgs + sms_msgs))
-            billable_overage_qty = max(0.0, quantity - remaining)
-
-        amount_inr = _money(Decimal(str(billable_overage_qty)) * Decimal(str(unit_rate)))
-        now = datetime.now(UTC)
         meta = metadata or {}
 
         if self.is_postgres_enabled:
@@ -661,6 +700,13 @@ class BillingStorage:
                 ) as conn,
                 conn.cursor() as cur,
             ):
+                cur.execute("SELECT * FROM tenant_subscriptions WHERE client_id = %s FOR UPDATE", (client_id,))
+                locked = self._row_to_sub(cur.fetchone())
+                used_mins, wa_msgs, sms_msgs, _ = self._postgres_period_totals(
+                    cur, client_id, locked.current_period_start, locked.current_period_end
+                )
+                unit_rate, amount_inr = self._overage_charge(locked, metric_type, units, used_mins, wa_msgs, sms_msgs)
+                now = datetime.now(UTC)
                 cur.execute(
                     """
                     INSERT INTO usage_ledger (
@@ -672,8 +718,8 @@ class BillingStorage:
                     (
                         client_id,
                         metric_type,
-                        quantity,
-                        unit_rate if amount_inr > 0 else 0.0,
+                        units,
+                        unit_rate,
                         amount_inr,
                         idempotency_key,
                         json.dumps(meta),
@@ -684,6 +730,14 @@ class BillingStorage:
                 conn.commit()
                 return self._row_to_event(r) if r else None
 
+        used_mins, wa_msgs, sms_msgs, _ = self._period_totals(
+            client_id, sub.current_period_start, sub.current_period_end
+        )
+        rate, amount = self._overage_charge(
+            sub, metric_type, units, Decimal(str(used_mins)), Decimal(str(wa_msgs)), Decimal(str(sms_msgs))
+        )
+        quantity, unit_rate, amount_inr = float(units), float(rate), float(amount)
+        now = datetime.now(UTC)
         if self.is_sqlite_enabled:
             with self._sqlite_conn() as conn:
                 cur = conn.execute(
@@ -858,7 +912,7 @@ class BillingStorage:
                 pg_connection(
                     self._database_url,
                     row_factory=dict_row,
-                    tenant_id="*",
+                    system=True,
                 ) as conn,
                 conn.cursor() as cur,
             ):
@@ -995,7 +1049,7 @@ class BillingStorage:
                 pg_connection(
                     self._database_url,
                     row_factory=dict_row,
-                    tenant_id=client_id or "*",
+                    tenant_id=client_id, system=client_id is None,
                 ) as conn,
                 conn.cursor() as cur,
             ):
@@ -1028,7 +1082,7 @@ class BillingStorage:
                 pg_connection(
                     self._database_url,
                     row_factory=dict_row,
-                    tenant_id="*",
+                    system=True,
                 ) as conn,
                 conn.cursor() as cur,
             ):
@@ -1049,7 +1103,7 @@ class BillingStorage:
                 pg_connection(
                     self._database_url,
                     row_factory=dict_row,
-                    tenant_id="*",
+                    system=True,
                 ) as conn,
                 conn.cursor() as cur,
             ):
@@ -1109,11 +1163,13 @@ class BillingStorage:
                 cur.execute(
                     """
                     UPDATE tenant_subscriptions
-                    SET razorpay_customer_id = %s, razorpay_subscription_id = %s, status = %s, updated_at = %s
+                    SET razorpay_customer_id = %s, razorpay_subscription_id = %s, status = %s, updated_at = %s,
+                        razorpay_event_created_at = CASE WHEN razorpay_subscription_id = %s
+                                                        THEN razorpay_event_created_at ELSE 0 END
                     WHERE client_id = %s
                     RETURNING *
                     """,
-                    (customer_id, subscription_id, status, now, client_id),
+                    (customer_id, subscription_id, status, now, subscription_id, client_id),
                 )
                 r = cur.fetchone()
                 conn.commit()
@@ -1148,7 +1204,7 @@ class BillingStorage:
                 pg_connection(
                     self._database_url,
                     row_factory=dict_row,
-                    tenant_id="*",
+                    system=True,
                 ) as conn,
                 conn.cursor() as cur,
             ):
@@ -1232,7 +1288,7 @@ class BillingStorage:
         now = datetime.now(UTC)
         ev_id = str(uuid4())
         if self.is_postgres_enabled:
-            with pg_connection(self._database_url, tenant_id="*") as conn, conn.cursor() as cur:
+            with pg_connection(self._database_url, system=True) as conn, conn.cursor() as cur:
                 cur.execute(
                     """
                     INSERT INTO webhook_events (id, provider, idempotency_key, event_name, created_at)
@@ -1261,6 +1317,128 @@ class BillingStorage:
             return False
         self._seen_alert_keys.add(mem_key)
         return True
+
+    def apply_razorpay_event(
+        self,
+        *,
+        subscription_id: str,
+        event_key: str,
+        event_name: str,
+        event_created_at: int,
+        status: SubscriptionStatus,
+        charge: RazorpayCharge | None = None,
+    ) -> tuple[str, str]:
+        """Apply a provider event and its idempotency record in one transaction."""
+        if self.is_postgres_enabled:
+            with pg_connection(self._database_url, system=True, row_factory=dict_row) as conn:
+                return self._apply_razorpay_db(
+                    conn.execute, subscription_id, event_key, event_name, event_created_at, status, charge
+                )
+        if self.is_sqlite_enabled:
+            with closing(self._sqlite_conn()) as conn, conn:
+                conn.execute("BEGIN IMMEDIATE")
+                columns = conn.execute("PRAGMA table_info(tenant_subscriptions)").fetchall()
+                if not any(column["name"] == "razorpay_event_created_at" for column in columns):
+                    conn.execute(
+                        "ALTER TABLE tenant_subscriptions "
+                        "ADD COLUMN razorpay_event_created_at INTEGER NOT NULL DEFAULT 0"
+                    )
+
+                def execute(query: str, params: tuple) -> sqlite3.Cursor:
+                    return conn.execute(query.replace("%s", "?").removesuffix(" FOR UPDATE"), params)
+
+                return self._apply_razorpay_db(
+                    execute, subscription_id, event_key, event_name, event_created_at, status, charge
+                )
+        with self._razorpay_lock:
+            sub = self.get_by_razorpay_subscription_id(subscription_id)
+            if sub is None:
+                return "", "unknown_subscription"
+            if f"wh:{event_key}" in self._seen_alert_keys:
+                return sub.client_id, "duplicate"
+            if charge:
+                invoice = self._reconcile_razorpay_charge(charge, sub.client_id, self._invoices)
+                if invoice is not None:
+                    invoice.status = "paid"
+                    invoice.razorpay_payment_id = charge.payment_id
+            previous_time = self._razorpay_event_times.get(subscription_id, 0)
+            if self._advances_subscription(sub.status, status, previous_time, event_created_at):
+                sub.status = status
+                self._razorpay_event_times[subscription_id] = event_created_at
+            self.record_webhook_event_once(provider="razorpay", idempotency_key=event_key, event_name=event_name)
+            return sub.client_id, "applied"
+
+    @staticmethod
+    def _advances_subscription(
+        current_status: str, next_status: str, previous_time: int, event_time: int
+    ) -> bool:
+        return current_status != "cancelled" and (
+            event_time > previous_time or (event_time == previous_time and next_status == "cancelled")
+        )
+
+    @staticmethod
+    def _reconcile_razorpay_charge(
+        charge: RazorpayCharge, client_id: str, invoices: list[InvoiceRecord]
+    ) -> InvoiceRecord | None:
+        for inv in invoices:
+            if inv.razorpay_payment_id == charge.payment_id:
+                if inv.client_id == client_id and inv.status == "paid" and charge.matches(inv):
+                    return None
+                raise PaymentReconciliationRequired("Payment reference is associated with another invoice.")
+        matched = [
+            inv for inv in invoices
+            if inv.client_id == client_id and inv.status == "issued" and charge.matches(inv)
+        ]
+        if len(matched) != 1:
+            raise PaymentReconciliationRequired("The charge needs one issued invoice for the exact period and amount.")
+        return matched[0]
+
+    def _apply_razorpay_db(
+        self,
+        execute: Callable,
+        subscription_id: str,
+        event_key: str,
+        event_name: str,
+        event_created_at: int,
+        status: SubscriptionStatus,
+        charge: RazorpayCharge | None,
+    ) -> tuple[str, str]:
+        sub = execute(
+            "SELECT client_id, status, razorpay_event_created_at FROM tenant_subscriptions "
+            "WHERE razorpay_subscription_id = %s FOR UPDATE",
+            (subscription_id,),
+        ).fetchone()
+        if sub is None:
+            return "", "unknown_subscription"
+        client_id = sub["client_id"]
+        now = datetime.now(UTC).isoformat()
+        received = execute(
+            "INSERT INTO webhook_events (id, provider, idempotency_key, event_name, created_at) "
+            "VALUES (%s, 'razorpay', %s, %s, %s) ON CONFLICT (idempotency_key) DO NOTHING RETURNING id",
+            (str(uuid4()), event_key, event_name, now),
+        ).fetchone()
+        if received is None:
+            return client_id, "duplicate"
+        if charge:
+            rows = execute(
+                "SELECT * FROM invoices WHERE razorpay_payment_id = %s "
+                "OR (client_id = %s AND period_start = %s AND period_end = %s AND status = 'issued') FOR UPDATE",
+                (charge.payment_id, client_id, charge.period_start, charge.period_end),
+            ).fetchall()
+            invoices = [self._row_to_invoice(row, is_sqlite=self.is_sqlite_enabled) for row in rows]
+            invoice = self._reconcile_razorpay_charge(charge, client_id, invoices)
+            if invoice is not None:
+                execute(
+                    "UPDATE invoices SET status = 'paid', razorpay_payment_id = %s WHERE id = %s",
+                    (charge.payment_id, invoice.id),
+                )
+        if self._advances_subscription(sub["status"], status, sub["razorpay_event_created_at"], event_created_at):
+            execute(
+                "UPDATE tenant_subscriptions SET status = %s, razorpay_event_created_at = %s, "
+                "updated_at = %s WHERE client_id = %s",
+                (status, event_created_at, now, client_id),
+            )
+        return client_id, "applied"
 
     @staticmethod
     def _row_to_cost(r: Any) -> ProviderCostEntry:
@@ -1302,7 +1480,7 @@ class BillingStorage:
 
         if self.is_postgres_enabled:
             with (
-                pg_connection(self._database_url, row_factory=dict_row, tenant_id=cid) as conn,
+                pg_connection(self._database_url, row_factory=dict_row, tenant_id=None if cid == "*" else cid, system=cid == "*") as conn,
                 conn.cursor() as cur,
             ):
                 cur.execute(
@@ -1395,7 +1573,7 @@ class BillingStorage:
     ) -> list[ProviderCostEntry]:
         if self.is_postgres_enabled:
             with (
-                pg_connection(self._database_url, row_factory=dict_row, tenant_id=client_id or "*") as conn,
+                pg_connection(self._database_url, row_factory=dict_row, tenant_id=client_id, system=client_id is None) as conn,
                 conn.cursor() as cur,
             ):
                 if client_id:

@@ -1,0 +1,7 @@
+# Tenant isolation
+
+The baseline allowed implicit broad scope through PostgreSQL policies and a shared pool. Migration 011 and `pg_pool.py` now distinguish the scoped app role from the explicit platform role, with fail-closed default tenant context. Migration 012 adds composite foreign keys for selected cross-entity tenant relationships. Unauthorized access through every route or data type remains an open coverage item. [Policies](../../migrations/011_fail_closed_tenant_access.sql), [constraints](../../migrations/012_tenant_relational_integrity.sql)
+
+A PostgreSQL 16 regression created calls and transcripts for two tenants. As `irecep_app`, no context returned no rows, and each valid scope returned only its seeded rows. The explicit system role could read both. Other PostgreSQL tests exercised membership/audit, knowledge, provider costs and pooled storage. A post-restore query confirmed one visible call for the scoped fixture. Scope checks used actual PostgreSQL roles with controlled data. The lab's administration connection provisioned fixtures and set the role in transactions. [Test evidence](evidence/backend-test-results.txt), [restore](DISASTER_RECOVERY_REPORT.md)
+
+The shared system role still creates a trust boundary. Real deployment must split and provision both login credentials, verify inherited privileges, and examine admin, export, bulk, voice and background job paths against a two-tenant staging matrix.

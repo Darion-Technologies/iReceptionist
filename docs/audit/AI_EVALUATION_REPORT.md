@@ -1,0 +1,7 @@
+# AI evaluation
+
+Status **VERIFIED_CONTROLLED** for deterministic helper checks included in the 76-test backend pass. Real inference, speech and business execution remain **UNVERIFIED**. Source baseline `2ed03783d068866303d42b4cc2b074cc6e77e681`.
+
+The synthetic runner exercises compiled prompt checks, qualification rules, isolated reservation conflicts, knowledge filtering, telephone routing helpers, phonetic text transforms and policy guards. It reports named cases and critical failures, an input dataset label, and a digest of the tenant configuration. It does not invoke speech services, inference or external business tools. A synthetic pass is insufficient for release approval. [Runner](../../src/ireceptionist/evals/runner.py#L40), [tests](../../tests/test_phase22_evals_and_gates.py)
+
+**BB-EVAL-01 (P1, open).** A caller-supplied dataset version label does not resolve immutable fixtures. The tenant configuration digest does not independently identify prompt code, provider/model version, audio fixture version or scoring protocol. There is no external benchmark or longitudinal monitoring evidence. Production evaluation should store case-level expectations and deviations, signed consent or synthetic provenance, model identifiers, prompt and fixture hashes, tool results and actual audio/timing, and should fail the run on critical cases independently of the aggregate score. [Version and result metadata](../../src/ireceptionist/evals/runner.py#L34)

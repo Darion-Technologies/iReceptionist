@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from time import monotonic
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from ireceptionist.observability import redact_sensitive_text
@@ -34,7 +35,7 @@ REQUIRED_TABLES = (
 def _pg_env_and_args(dsn: str) -> tuple[dict[str, str], list[str]]:
     parsed = urlsplit(dsn)
     env = os.environ.copy()
-    if parsed.password:
+    if parsed.password is not None:
         env["PGPASSWORD"] = unquote(parsed.password)
     query = parse_qs(parsed.query)
     if query.get("sslmode"):
@@ -47,8 +48,11 @@ def _pg_env_and_args(dsn: str) -> tuple[dict[str, str], list[str]]:
         args.extend(["--port", str(parsed.port)])
     if parsed.username:
         args.extend(["--username", unquote(parsed.username)])
-    dbname = parsed.path.lstrip("/")
+    dbname = unquote(parsed.path.lstrip("/"))
     if dbname:
+        # pg tools accept conninfo in --dbname, so disallow ambiguous names.
+        if "=" in dbname or "://" in dbname:
+            raise ValueError("Database name must be a plain name.")
         args.extend(["--dbname", dbname])
     return env, args
 
@@ -58,7 +62,7 @@ def verify_backup_and_restore(
     *,
     restore_dsn: str = "",
 ) -> dict[str, object]:
-    """Run pg_dump (custom format) + pg_restore --list and optional scratch DB restore."""
+    """Create and inspect a custom archive, optionally restoring into a fresh scratch database."""
     if not database_url:
         raise ValueError("DATABASE_URL is required to verify backups.")
 
@@ -69,7 +73,6 @@ def verify_backup_and_restore(
             "pg_dump",
             "--format=custom",
             "--no-owner",
-            "--no-acl",
             f"--file={dump_path}",
             *conn_args,
         ]
@@ -112,18 +115,20 @@ def verify_backup_and_restore(
         if missing_tables:
             raise RuntimeError(f"Backup archive is missing required tables: {missing_tables}")
 
-        restored_to_scratch = False
+        restore_seconds = None
         if restore_dsn:
+            if urlsplit(database_url).path == urlsplit(restore_dsn).path:
+                raise ValueError("The scratch database must have a distinct name.")
             r_env, r_args = _pg_env_and_args(restore_dsn)
             r_cmd = [
                 "pg_restore",
-                "--clean",
-                "--if-exists",
+                "--single-transaction",
+                "--exit-on-error",
                 "--no-owner",
-                "--no-acl",
                 *r_args,
                 str(dump_path),
             ]
+            restore_started = monotonic()
             r_res = subprocess.run(
                 r_cmd,
                 env=r_env,
@@ -137,14 +142,15 @@ def verify_backup_and_restore(
                     f"Scratch pg_restore failed ({r_res.returncode}): "
                     f"{redact_sensitive_text(r_res.stderr)}"
                 )
-            restored_to_scratch = True
+            restore_seconds = round(monotonic() - restore_started, 3)
 
         return {
             "status": "ok",
             "archive_bytes": size_bytes,
             "tables_in_toc": len(toc_lines),
             "verified_required_tables": len(REQUIRED_TABLES),
-            "restored_to_scratch": restored_to_scratch,
+            "restored_to_scratch": restore_seconds is not None,
+            "restore_seconds": restore_seconds,
         }
 
 
@@ -160,7 +166,7 @@ def main(argv: list[str] | None = None) -> int:
     dsn = args.dsn.strip() or get_settings().database_url
     try:
         report = verify_backup_and_restore(dsn, restore_dsn=args.restore_dsn.strip())
-    except Exception as exc:
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
         print(json.dumps({"status": "error", "error": redact_sensitive_text(str(exc))}))
         return 1
     print(json.dumps(report, indent=2))

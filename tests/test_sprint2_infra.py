@@ -300,7 +300,7 @@ def test_live_postgres_rls_pooling_tenant_registry_and_rate_limits(tmp_path: Pat
         assert blocked is False
         assert retry_after >= 1
     finally:
-        with pg_connection(dsn, tenant_id="*") as conn, conn.cursor() as cur:
+        with pg_connection(dsn, system=True) as conn, conn.cursor() as cur:
             for tbl in (
                 "support_tickets",
                 "invoices",

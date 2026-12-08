@@ -317,33 +317,26 @@ def require_visit_manage_access(
     *,
     booking_id: str,
     client_id: str,
-    prospect_phone: str,
     manage_token: str,
-    phone_last4: str,
     settings: AppSettings,
     ctx: SessionContext,
+    write: bool = False,
+    staff_only: bool = False,
 ) -> None:
-    """Enforce possession token, phone last-4 match, or workspace session when AUTH_MODE=enforced."""
+    """Require a booking-specific possession token or authorized workspace session."""
     if settings.auth_mode.lower() != "enforced":
         return
-    if ctx.user is not None and (
-        ctx.user.global_role == "superadmin"
-        or any(m.client_id == client_id for m in ctx.memberships)
-    ):
+    if ctx.user is not None and ctx.user.global_role == "superadmin":
         return
-    if manage_token and verify_visit_manage_token(booking_id, manage_token, settings):
-        return
-    expected_digits = re.sub(r"\D+", "", prospect_phone)
-    provided_digits = re.sub(r"\D+", "", phone_last4)
-    if (
-        len(expected_digits) >= 4
-        and len(provided_digits) == 4
-        and hmac.compare_digest(expected_digits[-4:], provided_digits)
-    ):
+    if ctx.user is not None and ctx.user.phone_verified_at is not None:
+        role = next((m.role for m in ctx.memberships if m.client_id == client_id), None)
+        if role is not None and (not write or role != "viewer"):
+            return
+    if not staff_only and manage_token and verify_visit_manage_token(booking_id, manage_token, settings):
         return
     raise HTTPException(
         status_code=401,
-        detail="Enter the last 4 digits of your registered phone number or use your WhatsApp manage link.",
+        detail="Use your secure booking link or sign in to the workspace that manages this visit.",
     )
 
 
@@ -547,9 +540,12 @@ async def _issue_mobile_otp(
     settings: AppSettings,
 ) -> dict[str, Any]:
     norm_phone = normalize_and_validate_phone(phone)
+    provider = settings.messaging_provider.strip().lower() or "dry_run"
+    if settings.app_env.lower() == "production" and provider == "dry_run":
+        return {"sent": False, "phone": norm_phone, "provider": provider}
     otp = auth_store.create_mobile_otp(user_id, norm_phone)
     dispatcher = MessagingDispatcher(
-        provider=settings.messaging_provider,
+        provider=provider,
         twilio_account_sid=settings.twilio_account_sid,
         twilio_auth_token=settings.twilio_auth_token,
         twilio_whatsapp_from=settings.twilio_whatsapp_from,
@@ -562,9 +558,9 @@ async def _issue_mobile_otp(
     payload: dict[str, Any] = {
         "sent": dispatched,
         "phone": norm_phone,
-        "provider": settings.messaging_provider,
+        "provider": provider,
     }
-    if settings.app_env.lower() != "production" and settings.messaging_provider == "dry_run":
+    if settings.app_env.lower() != "production" and provider == "dry_run":
         payload["dev_otp_preview"] = otp
     return payload
 
@@ -836,10 +832,10 @@ async def send_mobile_otp(
         settings=settings,
     )
     auth_store.log_security_event(
-        event_type="auth.mobile_otp_sent",
+        event_type="auth.mobile_otp_sent" if otp_info["sent"] else "auth.mobile_otp_delivery_failed",
         actor_user_id=ctx.user.id,
         ip_address=client_ip,
-        detail={"phone": norm_phone},
+        detail={"provider": otp_info["provider"]},
     )
     return otp_info
 

@@ -68,6 +68,12 @@ async def create_razorpay_subscription(
             ),
         }
 
+    if settings.app_env.lower() == "production" and (
+        not settings.razorpay_key_id.strip().startswith("rzp_live_")
+        or not settings.razorpay_account_id.strip()
+    ):
+        raise RuntimeError("Production Razorpay requires live API credentials and the merchant account ID.")
+
     total_count = 12 if billing_cycle == "monthly" else 5
     async with httpx.AsyncClient(timeout=15.0) as client:
         resp = await client.post(

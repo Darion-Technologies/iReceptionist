@@ -1,0 +1,99 @@
+============================= test session starts ==============================
+platform linux -- Python 3.12.14, pytest-9.2.0, pluggy-1.7.0 -- /tmp/ireceptionist-blackbox-resume.eeKHEZ/.venv/bin/python
+cachedir: .pytest_cache
+rootdir: /tmp/ireceptionist-blackbox-resume.eeKHEZ
+configfile: pyproject.toml
+testpaths: tests
+plugins: asyncio-1.5.0, anyio-4.16.0
+asyncio: mode=Mode.AUTO, debug=False, asyncio_default_fixture_loop_scope=function, asyncio_default_test_loop_scope=function
+collecting ... collected 76 items
+
+tests/test_agent_tools.py::test_voice_booking_pending_calendar_reconciliation_does_not_notify PASSED [  1%]
+tests/test_agent_tools.py::test_evaluate_qualification_boundaries PASSED [  2%]
+tests/test_agent_tools.py::test_receptionist_toolset_end_to_end PASSED   [  3%]
+tests/test_agent_tools.py::test_pipeline_factory_instantiates_plugins PASSED [  5%]
+tests/test_agent_tools.py::test_normalize_spoken_text_indian_units PASSED [  6%]
+tests/test_agent_tools.py::test_spoken_text_transform_handles_chunk_boundaries PASSED [  7%]
+tests/test_agent_tools.py::test_end_call_hangup_behavior PASSED          [  9%]
+tests/test_agent_tools.py::test_farewell_detection_from_real_call_patterns PASSED [ 10%]
+tests/test_agent_tools.py::test_placeholder_guard_and_returning_caller_memory PASSED [ 11%]
+tests/test_agent_tools.py::test_switch_language_telugu_prosody_and_multilingual_farewells PASSED [ 13%]
+tests/test_agent_tools.py::test_production_voice_does_not_use_unverified_clone_id PASSED [ 14%]
+tests/test_api.py::test_health_and_config_endpoints PASSED               [ 15%]
+tests/test_api.py::test_plivo_and_exotel_inbound_webhooks PASSED         [ 17%]
+tests/test_api.py::test_superadmin_and_client_ui_and_booking_flow PASSED [ 18%]
+tests/test_api.py::test_demo_token_endpoint PASSED                       [ 19%]
+tests/test_api.py::test_calendar_slots_reschedule_and_client_sync PASSED [ 21%]
+tests/test_api.py::test_google_oauth_sign_in_and_disconnect PASSED       [ 22%]
+tests/test_auth_and_onboarding.py::test_signup_onboarding_and_rbac_isolation PASSED [ 23%]
+tests/test_auth_and_onboarding.py::test_team_invite_google_sso_and_session_revocation PASSED [ 25%]
+tests/test_billing_razorpay_invoices.py::test_razorpay_checkout_webhook_and_gst_invoice PASSED [ 26%]
+tests/test_billing_razorpay_invoices.py::test_annual_billing_cycle_and_production_sandbox_block PASSED [ 27%]
+tests/test_config_loader.py::test_load_demo_realty_config PASSED         [ 28%]
+tests/test_config_loader.py::test_load_missing_client_raises PASSED      [ 30%]
+tests/test_config_loader.py::test_format_inr_lakhs_and_crores PASSED     [ 31%]
+tests/test_config_loader.py::test_build_agent_instructions_includes_inventory_and_guardrails PASSED [ 32%]
+tests/test_config_loader.py::test_resolve_client_by_did_and_vertical_prompt PASSED [ 34%]
+tests/test_config_loader.py::test_build_agent_instructions_caller_id_and_returning_memory PASSED [ 35%]
+tests/test_integrations.py::test_calendar_dry_run_availability_and_conflict_guard PASSED [ 36%]
+tests/test_integrations.py::test_messaging_dry_run_dispatches_to_both_parties PASSED [ 38%]
+tests/test_integrations.py::test_storage_memory_lifecycle PASSED         [ 39%]
+tests/test_integrations.py::test_storage_sqlite_cross_process_persistence PASSED [ 40%]
+tests/test_mobile_verification_and_crud.py::test_mandatory_mobile_verification_and_full_crud_delete PASSED [ 42%]
+tests/test_mobile_verification_and_crud.py::test_live_postgres_010_mobile_otp_roundtrip PASSED [ 43%]
+tests/test_p0_security_and_reliability.py::test_did_fail_closed_and_duplicate_rejection PASSED [ 44%]
+tests/test_p0_security_and_reliability.py::test_api_rejects_duplicate_did_and_unknown_did_in_production PASSED [ 46%]
+tests/test_p0_security_and_reliability.py::test_atomic_booking_conflict_and_incomplete_lead_qualification PASSED [ 47%]
+tests/test_p0_security_and_reliability.py::test_rbac_authoritative_call_duration_and_webhook_dedup PASSED [ 48%]
+tests/test_p0_security_and_reliability.py::test_visit_manage_token_expiry_and_production_secret_length PASSED [ 50%]
+tests/test_phase10_knowledge.py::test_approved_knowledge_matches_hindi_and_telugu[\u0c30\u0c41\u0c38\u0c41\u0c2e\u0c41 \u0c0e\u0c02\u0c24-\u0c1a\u0c46\u0c32\u0c4d\u0c32\u0c3f\u0c02\u0c2a\u0c41-\u0c38\u0c47\u0c35 \u0c30\u0c41\u0c38\u0c41\u0c2e\u0c41 \u0c10\u0c26\u0c41 \u0c35\u0c02\u0c26\u0c32\u0c41] PASSED [ 51%]
+tests/test_phase10_knowledge.py::test_approved_knowledge_matches_hindi_and_telugu[\u091c\u092e\u093e \u0915\u093f\u0924\u0928\u0940-\u092c\u0941\u0915\u093f\u0902\u0917-\u0928\u094d\u092f\u0942\u0928\u0924\u092e \u091c\u092e\u093e \u092a\u093e\u0901\u091a \u0938\u094c \u0930\u0941\u092a\u092f\u0947] PASSED [ 52%]
+tests/test_phase10_knowledge.py::test_knowledge_injection_guard_versioning_contradictions_and_expiry PASSED [ 53%]
+tests/test_phase10_knowledge.py::test_live_postgres_008_knowledge_rls PASSED [ 55%]
+tests/test_phase18_phase21_economics_bi.py::test_unit_economics_cost_reconciliation_alerts_and_bi_briefing PASSED [ 56%]
+tests/test_phase18_phase21_economics_bi.py::test_live_postgres_007_provider_costs_rls PASSED [ 57%]
+tests/test_phase22_evals_and_gates.py::test_digital_twin_eval_runner_and_api_and_release_gates PASSED [ 59%]
+tests/test_phase22_evals_and_gates.py::test_agent_toolset_lookup_business_knowledge_grounding PASSED [ 60%]
+tests/test_phase22_evals_and_gates.py::test_live_postgres_009_evaluations_rls PASSED [ 61%]
+tests/test_phase3_phase4_security.py::test_pkce_state_roundtrip_and_oauth_urls PASSED [ 63%]
+tests/test_phase3_phase4_security.py::test_brute_force_lockout_email_verification_invites_org_and_audit PASSED [ 64%]
+tests/test_phase3_phase4_security.py::test_live_postgres_005_rls_audit_branches_lockout PASSED [ 65%]
+tests/test_phases14_16_operations.py::test_opportunity_detection_policy_guards_workflow_lifecycle_and_outcome_funnel PASSED [ 67%]
+tests/test_phases14_16_operations.py::test_workflow_retries_dead_letter_and_compensation PASSED [ 68%]
+tests/test_phases14_16_operations.py::test_production_pauses_customer_workflow_without_verified_consent[dry_run] PASSED [ 69%]
+tests/test_phases14_16_operations.py::test_production_pauses_customer_workflow_without_verified_consent[twilio] PASSED [ 71%]
+tests/test_phases14_16_operations.py::test_live_postgres_006_operations_rls PASSED [ 72%]
+tests/test_postgres_tenant_integrity.py::test_postgres_tenant_scope_for_call_transcripts PASSED [ 73%]
+tests/test_postgres_tenant_integrity.py::test_postgres_serializes_competing_booking_reservations PASSED [ 75%]
+tests/test_postgres_tenant_integrity.py::test_postgres_atomic_payment_reconciliation_and_duplicate_delivery PASSED [ 76%]
+tests/test_production_hardening.py::test_webhook_signatures_and_demo_rate_limit PASSED [ 77%]
+tests/test_production_hardening.py::test_visit_manage_token_and_password_reset PASSED [ 78%]
+tests/test_production_hardening.py::test_pdf_invoice_dunning_sweep_and_dpdp_erasure PASSED [ 80%]
+tests/test_production_hardening.py::test_fail_closed_webhooks_production_guard_and_rate_limits PASSED [ 81%]
+tests/test_release_evidence.py::test_release_requires_exact_commit_and_every_required_evidence_record PASSED [ 82%]
+tests/test_sarvam_clone_tts.py::test_cloned_voice_stream_emits_audio_and_ends_segment PASSED [ 84%]
+tests/test_sarvam_clone_tts.py::test_cloned_voice_stream_clean_close_before_final_reports_failure PASSED [ 85%]
+tests/test_sarvam_clone_tts.py::test_cloned_voice_stream_error_evicts_dirty_websocket_from_pool PASSED [ 86%]
+tests/test_sarvam_clone_tts.py::test_cloned_voice_stream_timeout_raises_api_timeout_error PASSED [ 88%]
+tests/test_sarvam_clone_tts.py::test_cloned_voice_chunked_stream_wraps_client_error PASSED [ 89%]
+tests/test_sarvam_clone_tts.py::test_cloned_voice_tts_requires_key_and_voice PASSED [ 90%]
+tests/test_sprint2_infra.py::test_livez_readyz_request_id_and_csrf_guard PASSED [ 92%]
+tests/test_sprint2_infra.py::test_observability_secret_redaction_and_json_logs PASSED [ 93%]
+tests/test_sprint2_infra.py::test_memory_rate_limiter_enforces_limit PASSED [ 94%]
+tests/test_sprint2_infra.py::test_live_postgres_rls_pooling_tenant_registry_and_rate_limits PASSED [ 96%]
+tests/test_sprint2_infra.py::test_postgresql_required_outside_test_env_and_db_source_of_truth PASSED [ 97%]
+tests/test_support_tickets.py::test_support_tickets_sla_call_linking_and_triage PASSED [ 98%]
+tests/test_usage_metering.py::test_usage_metering_overage_and_failover_cap PASSED [100%]
+
+============================= slowest 10 durations =============================
+19.22s call     tests/test_phase10_knowledge.py::test_live_postgres_008_knowledge_rls
+10.72s call     tests/test_phase18_phase21_economics_bi.py::test_live_postgres_007_provider_costs_rls
+10.41s call     tests/test_mobile_verification_and_crud.py::test_mandatory_mobile_verification_and_full_crud_delete
+9.50s call     tests/test_sprint2_infra.py::test_live_postgres_rls_pooling_tenant_registry_and_rate_limits
+0.73s call     tests/test_phase3_phase4_security.py::test_live_postgres_005_rls_audit_branches_lockout
+0.65s call     tests/test_phase3_phase4_security.py::test_brute_force_lockout_email_verification_invites_org_and_audit
+0.62s call     tests/test_api.py::test_google_oauth_sign_in_and_disconnect
+0.47s call     tests/test_p0_security_and_reliability.py::test_rbac_authoritative_call_duration_and_webhook_dedup
+0.45s call     tests/test_usage_metering.py::test_usage_metering_overage_and_failover_cap
+0.43s call     tests/test_auth_and_onboarding.py::test_signup_onboarding_and_rbac_isolation
+======================== 76 passed in 65.23s (0:01:05) =========================

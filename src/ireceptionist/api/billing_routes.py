@@ -33,7 +33,9 @@ from ireceptionist.integrations.billing_storage import (
     CostSource,
     InvoiceRecord,
     OveragePolicy,
+    PaymentReconciliationRequired,
     PlanCode,
+    RazorpayCharge,
     SubscriptionStatus,
 )
 from ireceptionist.integrations.messaging import MessagingDispatcher
@@ -572,78 +574,87 @@ async def razorpay_webhook(
 ) -> dict[str, Any]:
     body_bytes = await request.body()
     secret = settings.razorpay_webhook_secret.strip()
-    strict_mode = (
-        settings.app_env.lower() == "production"
-        or settings.auth_mode.lower() == "enforced"
-    )
-    if strict_mode and not secret:
-        raise HTTPException(
-            status_code=503,
-            detail="RAZORPAY_WEBHOOK_SECRET is not configured.",
-        )
-    if secret:
-        sig = request.headers.get("X-Razorpay-Signature", "")
-        if not verify_razorpay_signature(body_bytes, sig, secret):
-            raise HTTPException(status_code=401, detail="Invalid Razorpay webhook signature.")
+    if not secret:
+        raise HTTPException(status_code=503, detail="RAZORPAY_WEBHOOK_SECRET is not configured.")
+    if not verify_razorpay_signature(body_bytes, request.headers.get("X-Razorpay-Signature", ""), secret):
+        raise HTTPException(status_code=401, detail="Invalid Razorpay webhook signature.")
+
+    def object_fields(value: Any) -> dict[str, Any]:
+        return value if isinstance(value, dict) else {}
 
     try:
-        event_data = json.loads(body_bytes.decode("utf-8") or "{}")
-    except json.JSONDecodeError as exc:
+        event_data = object_fields(json.loads(body_bytes))
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
         raise HTTPException(status_code=400, detail="Invalid webhook JSON payload.") from exc
 
     event_name = str(event_data.get("event", ""))
-    payload = event_data.get("payload", {})
-    sub_entity = (payload.get("subscription") or {}).get("entity") or {}
-    pay_entity = (payload.get("payment") or {}).get("entity") or {}
+    statuses: dict[str, SubscriptionStatus] = {
+        "subscription.activated": "active",
+        "subscription.charged": "active",
+        "subscription.pending": "past_due",
+        "subscription.halted": "paused",
+        "subscription.paused": "paused",
+        "subscription.resumed": "active",
+        "subscription.cancelled": "cancelled",
+        "subscription.completed": "cancelled",
+    }
+    if event_name not in statuses:
+        return {"received": True, "ignored": True, "reason": "unhandled_event"}
 
-    rzp_sub_id = str(sub_entity.get("id") or pay_entity.get("subscription_id") or "")
-    notes = sub_entity.get("notes") or pay_entity.get("notes") or {}
-    client_id = str(notes.get("client_id") or "")
+    payload = object_fields(event_data.get("payload"))
+    sub_entity = object_fields(object_fields(payload.get("subscription")).get("entity"))
+    pay_entity = object_fields(object_fields(payload.get("payment")).get("entity"))
+    subscription_id = sub_entity.get("id")
+    event_time = event_data.get("created_at")
+    if not isinstance(subscription_id, str) or not subscription_id or type(event_time) is not int or event_time <= 0:
+        raise HTTPException(status_code=400, detail="Razorpay event is missing its subscription or timestamp.")
+    if settings.app_env.lower() == "production":
+        merchant = settings.razorpay_account_id.strip()
+        if not merchant or not settings.razorpay_key_id.strip().startswith("rzp_live_"):
+            raise HTTPException(status_code=503, detail="Live Razorpay merchant configuration is required.")
+        if event_data.get("account_id") != merchant or subscription_id.startswith("sub_sandbox_"):
+            raise HTTPException(status_code=401, detail="Razorpay event is outside the live merchant account.")
 
-    sub = billing.get_by_razorpay_subscription_id(rzp_sub_id) if rzp_sub_id else None
-    target_client = sub.client_id if sub else client_id
-    if not target_client:
-        return {"received": True, "ignored": True, "reason": "unknown_tenant"}
-
-    event_header_id = request.headers.get("X-Razorpay-Event-Id", "").strip()
-    payment_id = str(pay_entity.get("id") or "")
-    body_digest = hashlib.sha256(body_bytes).hexdigest()[:24]
-    wh_key = (
-        f"rzp:{event_header_id}"
-        if event_header_id
-        else f"rzp:{event_name}:{rzp_sub_id}:{payment_id or body_digest}"
-    )
-    if not billing.record_webhook_event_once(
-        provider="razorpay", idempotency_key=wh_key, event_name=event_name
-    ):
-        return {"received": True, "duplicate": True, "event": event_name, "client_id": target_client}
-
-    if event_name in ("subscription.activated", "subscription.charged"):
-        billing.update_subscription(target_client, status="active")
-        # Mark most recent issued invoice paid, or issue + mark paid cleanly
-        existing_invs = billing.list_invoices(client_id=target_client, limit=5)
-        open_inv = next((i for i in existing_invs if i.status == "issued"), None)
-        if open_inv:
-            billing.mark_invoice_paid(open_inv.id, razorpay_payment_id=payment_id)
-        else:
-            summary = billing.get_client_usage_summary(target_client)
-            subtotal = float(summary["subscription"]["cycle_price_inr"]) + float(
-                summary["usage"]["overage_inr"]
+    charge = None
+    event_id = request.headers.get("X-Razorpay-Event-Id", "").strip()
+    event_key = f"rzp:{event_id or hashlib.sha256(body_bytes).hexdigest()}"
+    if event_name == "subscription.charged":
+        payment_id = pay_entity.get("id")
+        amount = pay_entity.get("amount")
+        current_start = sub_entity.get("current_start")
+        current_end = sub_entity.get("current_end")
+        if (
+            not isinstance(payment_id, str) or not payment_id
+            or pay_entity.get("status") != "captured" or pay_entity.get("currency") != "INR"
+            or pay_entity.get("subscription_id", subscription_id) != subscription_id
+            or type(amount) is not int or amount <= 0
+            or type(current_start) is not int or type(current_end) is not int
+            or current_start <= 0 or current_end <= current_start
+        ):
+            raise HTTPException(status_code=400, detail="Valid INR capture, amount and billing period are required.")
+        try:
+            charge = RazorpayCharge(
+                payment_id=payment_id, amount_minor=amount,
+                period_start=datetime.fromtimestamp(current_start, UTC).date().isoformat(),
+                period_end=datetime.fromtimestamp(current_end, UTC).date().isoformat(),
             )
-            billing.create_invoice(
-                client_id=target_client,
-                subtotal_inr=subtotal,
-                status="paid",
-                razorpay_payment_id=payment_id,
-            )
-    elif event_name in ("subscription.pending", "invoice.payment_failed"):
-        billing.update_subscription(target_client, status="past_due")
-    elif event_name == "subscription.halted":
-        billing.update_subscription(target_client, status="paused")
-    elif event_name == "subscription.cancelled":
-        billing.update_subscription(target_client, status="cancelled")
+        except (OverflowError, OSError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="Invalid Razorpay billing period.") from exc
+        event_key = f"rzp:payment:{payment_id}"
 
-    return {"received": True, "event": event_name, "client_id": target_client}
+    try:
+        client_id, outcome = billing.apply_razorpay_event(
+            subscription_id=subscription_id, event_key=event_key, event_name=event_name,
+            event_created_at=event_time, status=statuses[event_name], charge=charge,
+        )
+    except PaymentReconciliationRequired as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    if outcome == "unknown_subscription":
+        raise HTTPException(status_code=409, detail="Razorpay subscription needs a local mapping.")
+    result = {"received": True, "event": event_name, "client_id": client_id}
+    if outcome == "duplicate":
+        result["duplicate"] = True
+    return result
 
 
 class RecordCostRequest(BaseModel):

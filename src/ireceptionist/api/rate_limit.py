@@ -57,7 +57,7 @@ class SlidingWindowRateLimiter:
         database_url: str,
     ) -> tuple[bool, int]:
         with (
-            pg_connection(database_url, row_factory=dict_row, tenant_id="*") as conn,
+            pg_connection(database_url, row_factory=dict_row, system=True) as conn,
             conn.cursor() as cur,
         ):
             cur.execute(

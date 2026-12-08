@@ -22,6 +22,8 @@ class AppSettings(BaseSettings):
     public_base_url: str = ""
     active_client_id: str = "darion_demo_realty"
     client_configs_dir: Path = Path("configs/clients")
+    release_commit: str = ""
+    release_evidence_file: Path | None = None
 
     # Authentication & Multi-Tenant RBAC ("open" for dev preview, "enforced" for production)
     auth_mode: str = "open"
@@ -78,6 +80,7 @@ class AppSettings(BaseSettings):
 
     # Storage (PostgreSQL / Supabase / SQLite dev fallback)
     database_url: str = ""
+    system_database_url: str = ""
     sqlite_db_path: Path = Path("data/ireceptionist.db")
     supabase_url: str = ""
     supabase_service_role_key: str = ""
@@ -94,6 +97,7 @@ class AppSettings(BaseSettings):
     # Billing, Razorpay Subscriptions & GST Invoicing
     razorpay_key_id: str = ""
     razorpay_key_secret: str = ""
+    razorpay_account_id: str = ""
     razorpay_webhook_secret: str = ""
     razorpay_plan_ids_json: str = ""
     supplier_legal_name: str = "Darion Group Technologies Pvt Ltd"

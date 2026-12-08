@@ -1,0 +1,7 @@
+# Financial integrity
+
+Baseline payment lifecycle processing could change subscription state and invoice state across separate operations without a valid issued invoice matched to the exact period and amount. The candidate handles the PostgreSQL provider event, lifecycle transition and invoice payment in one transaction. It correlates captured INR against the provider identity and issued invoice and preserves event ordering. Migration 013 protects nonempty payment and subscription IDs with unique indexes. [Billing route](../../src/ireceptionist/api/billing_routes.py), [storage](../../src/ireceptionist/integrations/billing_storage.py), [constraints](../../migrations/013_billing_reconciliation.sql)
+
+Controlled tests exercised duplicate delivery and an amount mismatch against real PostgreSQL. The mismatch kept the subscription trialing and invoice issued. The restore drill preserved a ₹2,360.00 aggregate for two fixture invoices. [Financial tests](../../tests/test_postgres_tenant_integrity.py#L90), [suite](evidence/backend-test-results.txt), [restore](evidence/restore-report.json)
+
+A local paid state remains distinct from provider settlement and recognized revenue. No actual payment, refund, chargeback, bank settlement, GST determination or revenue recognition policy was verified. Historical collections must reconcile to provider and bank evidence. A pilot also requires verified duration, billable events and provider cost against actual call detail and invoices.

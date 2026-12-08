@@ -83,10 +83,18 @@ def test_build_agent_instructions_caller_id_and_returning_memory() -> None:
         preferred_locations=["Tellapur"],
         asset_category="gated_villas",
     )
+    unverified_prompt = build_agent_instructions(
+        cfg,
+        caller_phone="+917702856454",
+        returning_caller=profile,
+    )
+    assert "Pawan Darivemula" not in unverified_prompt
+    assert "Prior interest on file" not in unverified_prompt
     prompt = build_agent_instructions(
         cfg,
         caller_phone="+917702856454",
         returning_caller=profile,
+        caller_identity_verified=True,
     )
     assert "+917702856454" in prompt
     assert "preferred number" in prompt

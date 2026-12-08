@@ -315,7 +315,7 @@ class CallStorage:
                 pg_connection(
                     self._database_url,
                     row_factory=dict_row,
-                    tenant_id="*",
+                    system=True,
                 ) as conn,
                 conn.cursor() as cur,
             ):
@@ -366,7 +366,7 @@ class CallStorage:
         now = datetime.now(UTC)
         duration_seconds = 0
         if self.is_postgres_enabled:
-            with pg_connection(self._database_url, tenant_id="*") as conn:
+            with pg_connection(self._database_url, system=True) as conn:
                 with conn.cursor() as cur:
                     cur.execute(
                         """
@@ -419,7 +419,7 @@ class CallStorage:
         now = datetime.now(UTC)
         meta = metadata or {}
         if self.is_postgres_enabled:
-            with pg_connection(self._database_url, tenant_id="*") as conn:
+            with pg_connection(self._database_url, system=True) as conn:
                 with conn.cursor() as cur:
                     cur.execute(
                         """
@@ -730,7 +730,7 @@ class CallStorage:
                 pg_connection(
                     self._database_url,
                     row_factory=dict_row,
-                    tenant_id="*",
+                    system=True,
                 ) as conn,
                 conn.cursor() as cur,
             ):
@@ -892,7 +892,7 @@ class CallStorage:
                 pg_connection(
                     self._database_url,
                     row_factory=dict_row,
-                    tenant_id=client_id or "*",
+                    tenant_id=client_id, system=client_id is None,
                 ) as conn,
                 conn.cursor() as cur,
             ):
@@ -958,7 +958,7 @@ class CallStorage:
                 pg_connection(
                     self._database_url,
                     row_factory=dict_row,
-                    tenant_id=client_id or "*",
+                    tenant_id=client_id, system=client_id is None,
                 ) as conn,
                 conn.cursor() as cur,
             ):
@@ -1034,7 +1034,7 @@ class CallStorage:
                 pg_connection(
                     self._database_url,
                     row_factory=dict_row,
-                    tenant_id=client_id or "*",
+                    tenant_id=client_id, system=client_id is None,
                 ) as conn,
                 conn.cursor() as cur,
             ):
@@ -1108,7 +1108,7 @@ class CallStorage:
                 pg_connection(
                     self._database_url,
                     row_factory=dict_row,
-                    tenant_id="*",
+                    system=True,
                 ) as conn,
                 conn.cursor() as cur,
             ):
@@ -1181,7 +1181,7 @@ class CallStorage:
                 pg_connection(
                     self._database_url,
                     row_factory=dict_row,
-                    tenant_id="*",
+                    system=True,
                 ) as conn,
                 conn.cursor() as cur,
             ):
@@ -1204,7 +1204,7 @@ class CallStorage:
                 pg_connection(
                     self._database_url,
                     row_factory=dict_row,
-                    tenant_id="*",
+                    system=True,
                 ) as conn,
                 conn.cursor() as cur,
             ):
@@ -1245,7 +1245,7 @@ class CallStorage:
                 pg_connection(
                     self._database_url,
                     row_factory=dict_row,
-                    tenant_id="*",
+                    system=True,
                 ) as conn,
                 conn.cursor() as cur,
             ):
@@ -1353,7 +1353,7 @@ class CallStorage:
                 pg_connection(
                     self._database_url,
                     row_factory=dict_row,
-                    tenant_id="*",
+                    system=True,
                 ) as conn,
                 conn.cursor() as cur,
             ):

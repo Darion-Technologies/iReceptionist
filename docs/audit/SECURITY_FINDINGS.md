@@ -1,0 +1,9 @@
+# Security findings
+
+- **BB-SEC-01, P0 — Tenant policies.** Migration 011 removed implicit unrestricted context and distinguishes tenant and platform policies. Migration 012 adds tenant-aligned relationship constraints. The PostgreSQL control tests exercise real roles. Coverage beyond the selected tables and routes remains open. [Tenant report](TENANT_ISOLATION_REPORT.md)
+- **BB-SEC-02, P0 — Booking and demo credentials.** Enforced booking management now uses a token or verified workspace access. Staff-only state updates require staff access. Enforced demo token issuance checks workspace access before minting a LiveKit token. [Booking policy](../../src/ireceptionist/api/auth_routes.py#L315)
+- **BB-SEC-03, P0 — OTP state and delivery.** Issuing a challenge preserves the verified phone. Verification locks the identity in PostgreSQL and consumes the newest challenge. Production dry-run messaging cannot issue or return a usable OTP or claim delivery. [OTP storage](../../src/ireceptionist/integrations/auth_storage.py#L1196)
+- **BB-TEL-02, P0 — Local remediation.** The Plivo webhook verifies V3 signatures over the canonical callback URL and full form. Carrier delivery through the staging proxy remains unverified. [Telephony findings](TELEPHONY_AUDIT.md)
+- **Scan scope.** pip-audit reported zero known vulnerabilities across 106 exported runtime dependencies. The frontend lockfile advisory result is indexed under [evidence](evidence/). Those scopes exclude OS/image vulnerabilities, a complete tracked-secret scan and runtime controls.
+
+The follow-up ran Gitleaks 8.30.0 with full redaction against the isolated candidate source snapshot. Its three findings were generic API-key matches in controlled LiveKit, Razorpay signing and Plivo test fixtures. No matched values were copied to the audit evidence. The scan excluded local ignored files and did not inspect Git history or the container filesystem.

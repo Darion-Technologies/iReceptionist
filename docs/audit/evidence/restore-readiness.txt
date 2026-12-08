@@ -1,0 +1,1 @@
+200 {'status': 'ready', 'database': 'ok', 'tenants': 2}

@@ -11,7 +11,7 @@ from collections.abc import AsyncGenerator, AsyncIterable
 from typing import Any
 
 from dotenv import load_dotenv
-from livekit import agents
+from livekit import agents, rtc
 from livekit.agents import (
     Agent,
     AgentSession,
@@ -32,6 +32,10 @@ from ireceptionist.config import (
 )
 from ireceptionist.integrations import CalendarService, CallStorage, MessagingDispatcher
 from ireceptionist.integrations.billing_storage import BillingStorage
+from ireceptionist.integrations.pg_pool import (
+    close_all_pg_pools,
+    validate_pg_runtime_roles,
+)
 from ireceptionist.knowledge import KnowledgeStorage
 from ireceptionist.settings import get_settings, resolve_runtime_storage_args
 
@@ -60,15 +64,8 @@ _SPOKEN_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bhrs\b", re.IGNORECASE), "hours"),
 ]
 
-_OPENING_GREETINGS = (
-    "Hi, thanks for calling {agency}, Kavya here! How can I help you today?",
-    "Hello, warm welcome to {agency} — this is Kavya speaking. What can I help you explore today?",
-    "Hi there, thanks for calling {agency}, Kavya here. How can I look after you today?",
-)
-
-_RETURNING_GREETINGS = (
-    "Hi {name}, lovely to hear from you again! Welcome back to {agency}, Kavya here — how can I help today?",
-    "Hello {name}, welcome back to {agency}! Kavya speaking — what can I take care of for you today?",
+_OPENING_GREETING = (
+    "Hi, thanks for calling {agency}. I'm Kavya, the AI receptionist. How can I help you today?"
 )
 
 _AWAY_CHECKINS = (
@@ -160,24 +157,13 @@ def prewarm(proc: agents.JobProcess) -> None:
     proc.userdata["vad"] = build_vad()
 
 
-def _extract_caller_phone(ctx: agents.JobContext) -> str:
-    for participant in ctx.room.remote_participants.values():
-        attrs = getattr(participant, "attributes", {}) or {}
-        phone = attrs.get("sip.phoneNumber") or attrs.get("sip.from")
-        if phone:
-            return str(phone)
-        if participant.identity.startswith("+"):
-            return participant.identity
-    return ""
-
-
-def _extract_called_did(ctx: agents.JobContext) -> str:
-    for participant in ctx.room.remote_participants.values():
-        attrs = getattr(participant, "attributes", {}) or {}
-        did = attrs.get("sip.trunkPhoneNumber") or attrs.get("sip.to")
-        if did:
-            return str(did)
-    return ""
+def _sip_call_numbers(participant: rtc.RemoteParticipant) -> tuple[str, str]:
+    if participant.kind != rtc.ParticipantKind.PARTICIPANT_KIND_SIP:
+        return "", ""
+    attrs = participant.attributes
+    caller = attrs.get("sip.phoneNumber") or attrs.get("sip.from") or ""
+    called = attrs.get("sip.trunkPhoneNumber") or attrs.get("sip.to") or ""
+    return caller, called
 
 
 def _build_stt_keyterms(config) -> list[str]:
@@ -238,19 +224,26 @@ async def entrypoint(ctx: agents.JobContext) -> None:
     )
 
     await ctx.connect()
-    await ctx.wait_for_participant()
+    participant = await ctx.wait_for_participant()
 
-    is_prod = settings.app_env.lower() == "production"
-    extracted_did = _extract_called_did(ctx)
+    is_prod = settings.app_env.strip().lower() == "production"
+    caller_phone, extracted_did = _sip_call_numbers(participant)
+    demo_client = job_meta.get("client_id")
+    is_web_demo = (
+        participant.kind != rtc.ParticipantKind.PARTICIPANT_KIND_SIP
+        and job_meta.get("source") == "web_demo"
+        and isinstance(demo_client, str)
+        and ctx.room.name.startswith(f"demo-{demo_client}-")
+    )
     called_did = (
         extracted_did
         if is_prod
         else (extracted_did or settings.plivo_did_number or settings.exotel_did_number)
     )
     try:
-        if job_meta.get("client_id"):
+        if is_web_demo:
             config = load_client_config(
-                str(job_meta["client_id"]),
+                demo_client,
                 settings.client_configs_dir,
                 database_url=settings.database_url,
             )
@@ -263,9 +256,9 @@ async def entrypoint(ctx: agents.JobContext) -> None:
                 database_url=settings.database_url,
             )
     except (UnknownDIDError, DuplicateDIDError, ClientConfigNotFoundError) as exc:
-        logger.error("Rejecting call in room %s due to tenant routing failure: %s", ctx.room.name, exc)
+        logger.error("Rejecting call in room %s due to %s", ctx.room.name, type(exc).__name__)
         try:
-            ctx.delete_room()
+            await ctx.delete_room()
         except Exception:
             logger.debug("Skipping room cleanup after routing rejection", exc_info=True)
         return
@@ -282,12 +275,6 @@ async def entrypoint(ctx: agents.JobContext) -> None:
         timezone=config.agency.timezone,
     )
 
-    caller_phone = _extract_caller_phone(ctx)
-    returning_caller = (
-        storage.find_returning_caller(config.client_id, caller_phone)
-        if caller_phone
-        else None
-    )
     call_record = storage.create_call_session(
         client_id=config.client_id,
         room_name=ctx.room.name,
@@ -302,8 +289,6 @@ async def entrypoint(ctx: agents.JobContext) -> None:
     state = CallContextState(
         call_session_id=call_record.id,
         caller_phone=caller_phone,
-        caller_name=returning_caller.caller_name if returning_caller else "",
-        last_lead_id=returning_caller.last_lead_id if returning_caller else None,
     )
     toolset = ReceptionistToolset(
         config=config,
@@ -415,14 +400,15 @@ async def entrypoint(ctx: agents.JobContext) -> None:
             speaker=speaker,
             content=text,
         )
-        _publish_room_event(
-            ctx,
-            {
-                "type": "transcript",
-                "speaker": "user" if speaker == "caller" else speaker,
-                "text": text,
-            },
-        )
+        if is_web_demo:
+            _publish_room_event(
+                ctx,
+                {
+                    "type": "transcript",
+                    "speaker": "user" if speaker == "caller" else speaker,
+                    "text": text,
+                },
+            )
         if role == "user":
             _cancel_farewell_hangup()
             caller_farewell_pending = is_caller_farewell(text)
@@ -449,12 +435,14 @@ async def entrypoint(ctx: agents.JobContext) -> None:
 
     @session.on("function_tools_executed")
     def _on_tools_executed(event) -> None:
+        if not is_web_demo:
+            return
         zipped = getattr(event, "zipped", None)
         if not callable(zipped):
             return
         for fn_call, _fn_out in zipped():
             name = getattr(fn_call, "name", "tool")
-            args = getattr(fn_call, "arguments", "")
+            args = "" if is_prod else getattr(fn_call, "arguments", "")
             _publish_room_event(
                 ctx,
                 {
@@ -512,7 +500,7 @@ async def entrypoint(ctx: agents.JobContext) -> None:
             async def _delayed_delete_room() -> None:
                 await asyncio.sleep(0.45)
                 try:
-                    ctx.delete_room()
+                    await ctx.delete_room()
                 except Exception:
                     logger.debug("Skipping room deletion after hangup", exc_info=True)
 
@@ -523,7 +511,6 @@ async def entrypoint(ctx: agents.JobContext) -> None:
         instructions=build_agent_instructions(
             config,
             caller_phone=caller_phone,
-            returning_caller=returning_caller,
         ),
         tools=toolset.as_tools(),
     )
@@ -554,18 +541,15 @@ async def entrypoint(ctx: agents.JobContext) -> None:
         )
         session.shutdown(drain=True)
         return
-    if returning_caller is not None and returning_caller.caller_name:
-        first_name = returning_caller.caller_name.split()[0]
-        greeting = random.choice(_RETURNING_GREETINGS).format(
-            name=first_name,
-            agency=config.agency.name,
-        )
-    else:
-        greeting = random.choice(_OPENING_GREETINGS).format(agency=config.agency.name)
+    greeting = _OPENING_GREETING.format(agency=config.agency.name)
     await session.say(greeting, allow_interruptions=True)
 
 
 if __name__ == "__main__":
+    settings = get_settings()
+    if settings.app_env.strip().lower() == "production":
+        validate_pg_runtime_roles(settings)
+        close_all_pg_pools()
     agents.cli.run_app(
         agents.WorkerOptions(
             entrypoint_fnc=entrypoint,

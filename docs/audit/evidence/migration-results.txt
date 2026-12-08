@@ -1,0 +1,14 @@
+Applied 001_init_supabase.sql
+Applied 002_auth_and_billing.sql
+Applied 003_production_hardening.sql
+Applied 004_tenants_rls_and_rate_limits.sql
+Applied 005_auth_security_and_audit.sql
+Applied 006_recovery_workflows_outcomes.sql
+Applied 007_unit_economics_costs.sql
+Applied 008_knowledge_base.sql
+Applied 009_digital_twin_evals.sql
+Applied 010_mobile_verification.sql
+Applied 011_fail_closed_tenant_access.sql
+Applied 012_tenant_relational_integrity.sql
+Applied 013_billing_reconciliation.sql
+Committed 13 migrations.

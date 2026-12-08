@@ -35,6 +35,27 @@ def _kb_settings(tmp_path: Path) -> AppSettings:
     )
 
 
+@pytest.mark.parametrize(
+    ("question", "title", "content"),
+    [
+        ("రుసుము ఎంత", "చెల్లింపు", "సేవ రుసుము ఐదు వందలు"),
+        ("जमा कितनी", "बुकिंग", "न्यूनतम जमा पाँच सौ रुपये"),
+    ],
+)
+def test_approved_knowledge_matches_hindi_and_telugu(
+    question: str, title: str, content: str
+) -> None:
+    kb = KnowledgeStorage()
+    doc, _ = kb.ingest_document(
+        client_id="realty", title=title, content_text=content, source_type="faq"
+    )
+    kb.approve_document(client_id="realty", document_id=doc.id)
+    matches = kb.retrieve_approved("realty", question)
+    assert [match["excerpt"] for match in matches] == [content]
+    assert kb.retrieve_approved("realty", "???") == []
+    assert kb.retrieve_approved("realty", "unrelated English words") == []
+
+
 def test_knowledge_injection_guard_versioning_contradictions_and_expiry(tmp_path: Path) -> None:
     cfg = _kb_settings(tmp_path)
     kb = KnowledgeStorage(sqlite_path=str(tmp_path / "kb.db"))
@@ -172,7 +193,7 @@ def test_live_postgres_008_knowledge_rls() -> None:
                     )
                 conn.rollback()
     finally:
-        with pg_connection(dsn, tenant_id="*") as conn, conn.cursor() as cur:
+        with pg_connection(dsn, system=True) as conn, conn.cursor() as cur:
             for tbl in (
                 "knowledge_usage_audit",
                 "knowledge_contradictions",

@@ -203,15 +203,27 @@ export interface EvaluationRunItem {
   created_at: string;
 }
 
+export type ReleaseVerificationStatus = 'PASS' | 'FAIL' | 'BLOCKED' | 'UNVERIFIED';
+
 export interface ReleaseGatesResponse {
   app_env: string;
   auth_mode: string;
+  release_commit: string;
   gates: Record<
-    'A' | 'B' | 'C',
+    'A' | 'B' | 'C' | 'D',
     {
       name: string;
       ready: boolean;
-      checks: Record<string, unknown>;
+      status: ReleaseVerificationStatus;
+      checks: Record<string, boolean | number>;
+      evidence: Record<string, {
+        status: ReleaseVerificationStatus;
+        commit?: string;
+        timestamp?: string;
+        environment?: string;
+        reference?: string;
+      }>;
+      blocking_reasons: string[];
     }
   >;
 }

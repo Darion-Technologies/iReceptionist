@@ -1,16 +1,11 @@
-import React, { useEffect, useRef, useState } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { useEffect, useRef, useState } from 'react';
+import { useParams } from 'react-router-dom';
 import { RemoteTrack, Room, RoomEvent, Track } from 'livekit-client';
 import { PortalShell } from '../components/PortalShell';
-import { GlowButton } from '../components/SarvamPrimitives';
 import { apiFetch, ClientConfig, createEmptyClientConfig } from '../lib/api';
 
-const TEST_PROMPTS = [
-  'Ask about Mokila HMDA open plots under ₹75 Lakhs',
-  'Switch language to Telugu (తెలుగులో మాట్లాడండి)',
-  'Check Saturday 11:00 AM availability & book site visit',
-  'Request warm callback from Senior Relationship Manager',
-];
+const DEMO_CLIENT_ID = 'darion_demo_realty';
+const languages = { 'en-IN': 'English', 'te-IN': 'Telugu', 'hi-IN': 'Hindi' } as const;
 
 interface DemoTokenResponse {
   token: string;
@@ -22,48 +17,53 @@ interface DemoTokenResponse {
 }
 
 export function VoiceDemoPage() {
-  const { clientId = '' } = useParams();
+  const { clientId = DEMO_CLIENT_ID } = useParams();
   const [config, setConfig] = useState<ClientConfig>(() => createEmptyClientConfig(clientId));
-  const [isFallback, setIsFallback] = useState(false);
+  const [configReady, setConfigReady] = useState(false);
 
-  const [callState, setCallState] = useState<'idle' | 'connecting' | 'live' | 'sandbox'>('idle');
+  const [callState, setCallState] = useState<'idle' | 'connecting' | 'live'>('idle');
   const [agentState, setAgentState] = useState<string>('ready');
   const [statusNote, setStatusNote] = useState<string | null>(null);
-  const [roomName, setRoomName] = useState<string>('');
   const [muted, setMuted] = useState(false);
   const [lang, setLang] = useState<'en-IN' | 'te-IN' | 'hi-IN'>('en-IN');
   const [transcript, setTranscript] = useState<{ speaker: 'agent' | 'user'; text: string }[]>([]);
   const [toolsInvoked, setToolsInvoked] = useState<string[]>([]);
 
   const roomRef = useRef<Room | null>(null);
+  const sessionRequest = useRef<AbortController | null>(null);
   const audioContainerRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    (async () => {
-      try {
-        const cfg = await apiFetch<ClientConfig>(`/api/v1/public/clients/${encodeURIComponent(clientId)}`);
-        setConfig(cfg);
-        setIsFallback(false);
-      } catch (err) {
-        setConfig(createEmptyClientConfig(clientId));
-        setIsFallback(true);
-        setStatusNote(err instanceof Error ? err.message : 'Unable to load tenant config from database.');
-      }
-    })();
+    const controller = new AbortController();
+    setConfigReady(false);
+    setCallState('idle');
+    setAgentState('ready');
+    setStatusNote(null);
+    setMuted(false);
+    setTranscript([]);
+    setToolsInvoked([]);
+    apiFetch<ClientConfig>(`/api/v1/public/clients/${encodeURIComponent(clientId)}`, {
+      signal: controller.signal,
+    }).then((cfg) => {
+      if (controller.signal.aborted) return;
+      setConfig(cfg);
+      setConfigReady(true);
+    }).catch(() => {
+      if (!controller.signal.aborted) setStatusNote('This voice demo is unavailable.');
+    });
 
     return () => {
-      if (roomRef.current) {
-        roomRef.current.disconnect();
-        roomRef.current = null;
-      }
+      controller.abort();
+      sessionRequest.current?.abort();
+      void roomRef.current?.disconnect();
+      roomRef.current = null;
     };
   }, [clientId]);
 
   const disconnectRoom = () => {
-    if (roomRef.current) {
-      roomRef.current.disconnect();
-      roomRef.current = null;
-    }
+    const room = roomRef.current;
+    roomRef.current = null;
+    void room?.disconnect();
     if (audioContainerRef.current) {
       audioContainerRef.current.innerHTML = '';
     }
@@ -73,17 +73,24 @@ export function VoiceDemoPage() {
   };
 
   const startVoiceSession = async () => {
-    if (callState === 'live' || callState === 'sandbox') {
+    if (callState === 'live') {
       disconnectRoom();
+      setStatusNote('The voice call ended.');
       return;
     }
 
+    if (!configReady || config.client_id !== clientId || sessionRequest.current) return;
+    const controller = new AbortController();
+    sessionRequest.current = controller;
     setCallState('connecting');
     setStatusNote(null);
+    setTranscript([]);
+    setToolsInvoked([]);
 
     try {
       const res = await apiFetch<DemoTokenResponse>('/api/v1/demo/token', {
         method: 'POST',
+        signal: controller.signal,
         body: JSON.stringify({
           client_id: config.client_id,
           language: lang,
@@ -91,9 +98,9 @@ export function VoiceDemoPage() {
         }),
       });
 
+      if (controller.signal.aborted) return;
       const room = new Room({ adaptiveStream: true, dynacast: true });
       roomRef.current = room;
-      setRoomName(res.room_name);
 
       room.on(RoomEvent.TrackSubscribed, (track: RemoteTrack) => {
         if (track.kind === Track.Kind.Audio && audioContainerRef.current) {
@@ -103,6 +110,7 @@ export function VoiceDemoPage() {
       });
 
       room.on(RoomEvent.DataReceived, (payload: Uint8Array) => {
+        if (roomRef.current !== room || controller.signal.aborted) return;
         try {
           const msg = JSON.parse(new TextDecoder().decode(payload));
           if (msg.type === 'transcript' && msg.text) {
@@ -113,7 +121,7 @@ export function VoiceDemoPage() {
           } else if (msg.type === 'tool_call' && msg.name) {
             setToolsInvoked((prev) => [
               ...prev,
-              `${msg.name}(${msg.arguments ? String(msg.arguments) : ''})`,
+              String(msg.name),
             ]);
           } else if (msg.type === 'agent_state' && msg.state) {
             setAgentState(String(msg.state));
@@ -124,124 +132,57 @@ export function VoiceDemoPage() {
       });
 
       room.on(RoomEvent.Disconnected, () => {
-        setCallState('idle');
-        setAgentState('disconnected');
+        if (roomRef.current === room && !controller.signal.aborted) {
+          roomRef.current = null;
+          setCallState('idle');
+          setAgentState('disconnected');
+          setMuted(false);
+          setStatusNote('The voice call ended.');
+        }
       });
 
       await room.connect(res.livekit_url, res.token);
+      if (controller.signal.aborted) {
+        await room.disconnect();
+        return;
+      }
       await room.localParticipant.setMicrophoneEnabled(true);
-
+      if (controller.signal.aborted || roomRef.current !== room) return;
       setCallState('live');
       setAgentState('listening');
-      setToolsInvoked((prev) => [
-        ...prev,
-        `webrtc_connected(room="${res.room_name}", lang="${lang}")`,
-      ]);
-      setStatusNote(`Live WebRTC room ${res.room_name} connected. Start speaking into your mic.`);
-    } catch (err) {
-      if (roomRef.current) {
-        roomRef.current.disconnect();
-        roomRef.current = null;
-      }
-      const detail = err instanceof Error ? err.message : 'Unable to initialize WebRTC.';
-      setCallState('sandbox');
-      setAgentState('sandbox');
-      setToolsInvoked((prev) => [
-        ...prev,
-        `sandbox_fallback(client="${config.client_id}", lang="${lang}")`,
-      ]);
-      setStatusNote(
-        `WebRTC unavailable (${detail}). Switched to interactive caller simulation mode.`
-      );
+      setStatusNote('Connected. You can start speaking.');
+    } catch {
+      if (controller.signal.aborted) return;
+      disconnectRoom();
+      setStatusNote('The voice call could not start. Check microphone access and try again.');
+    } finally {
+      if (sessionRequest.current === controller) sessionRequest.current = null;
     }
   };
 
   const toggleMute = async () => {
-    const nextMuted = !muted;
-    setMuted(nextMuted);
-    if (roomRef.current) {
-      await roomRef.current.localParticipant.setMicrophoneEnabled(!nextMuted);
+    const room = roomRef.current;
+    if (!room) return;
+    try {
+      await room.localParticipant.setMicrophoneEnabled(muted);
+      setMuted(!muted);
+    } catch {
+      setStatusNote('The microphone setting could not be changed.');
     }
   };
 
-  const handleInjectPrompt = (prompt: string) => {
-    if (callState === 'idle') setCallState('sandbox');
-    setTranscript((prev) => [...prev, { speaker: 'user', text: prompt }]);
-    if (prompt.toLowerCase().includes('telugu')) {
-      setLang('te-IN');
-      setToolsInvoked((t) => [...t, 'switch_language(target="te-IN")']);
-      globalThis.setTimeout(() => {
-        setTranscript((prev) => [
-          ...prev,
-          {
-            speaker: 'agent',
-            text: 'తప్పకుండా అండి! మీరు మోకిలా ఓపెన్ ప్లాట్స్ లేదా తెల్లాపూర్ విల్లాల గురించి తెలుసుకోవచ్చు.',
-          },
-        ]);
-      }, 300);
-    } else if (prompt.toLowerCase().includes('book')) {
-      setToolsInvoked((t) => [
-        ...t,
-        'check_calendar_availability("Saturday 11:00")',
-        'book_site_visit("Darion Meadows")',
-      ]);
-      globalThis.setTimeout(() => {
-        setTranscript((prev) => [
-          ...prev,
-          {
-            speaker: 'agent',
-            text: 'Saturday 11:00 AM IST is open for Darion Meadows. Should I lock this 45-minute slot and send WhatsApp confirmation?',
-          },
-        ]);
-      }, 300);
-    } else if (prompt.toLowerCase().includes('callback')) {
-      setToolsInvoked((t) => [
-        ...t,
-        `request_human_callback(rm="${config.agency.failover_agent_name}")`,
-      ]);
-      globalThis.setTimeout(() => {
-        setTranscript((prev) => [
-          ...prev,
-          {
-            speaker: 'agent',
-            text: `I have logged a priority callback for ${config.agency.failover_agent_name} with our conversation notes.`,
-          },
-        ]);
-      }, 300);
-    } else {
-      setToolsInvoked((t) => [...t, 'record_qualified_lead(locality="Mokila", asset="open_plots")']);
-      globalThis.setTimeout(() => {
-        setTranscript((prev) => [
-          ...prev,
-          {
-            speaker: 'agent',
-            text: 'Darion Meadows in Mokila has 200–400 sq yd HMDA plots starting at ₹48 Lakhs. Let me know your preferred visit day.',
-          },
-        ]);
-      }, 300);
-    }
-  };
-
-  const isActive = callState === 'live' || callState === 'sandbox';
+  const isActive = callState === 'live';
 
   return (
     <PortalShell
-      badge={`WebRTC Voice Sandbox · ${config.voice_pipeline.stt_model} + ${config.voice_pipeline.tts_model}`}
-      title={`Talk to ${config.agency.name}`}
-      subtitle={`Mints LiveKit room tokens via POST /api/v1/demo/token and streams real-time DataChannel transcripts for "${config.client_id}".`}
-      isFallback={isFallback}
-      rightSlot={
-        <Link to={`/book/${config.client_id}`}>
-          <GlowButton variant="secondary" className="!text-xs !min-h-[36px] !px-4">
-            Open /book/{config.client_id}
-          </GlowButton>
-        </Link>
-      }
+      title="Voice demo"
+      subtitle="Use your microphone to try a browser call. Avoid sharing personal information."
     >
       <div ref={audioContainerRef} className="hidden" aria-hidden="true" />
 
       {statusNote && (
         <div
+          role="status"
           className={`mb-4 rounded-xl border px-4 py-2.5 text-xs flex items-center justify-between ${
             callState === 'live'
               ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
@@ -249,7 +190,6 @@ export function VoiceDemoPage() {
           }`}
         >
           <span>{statusNote}</span>
-          {roomName && <span className="font-mono text-[11px]">{roomName}</span>}
         </div>
       )}
 
@@ -268,13 +208,15 @@ export function VoiceDemoPage() {
                 key={code}
                 type="button"
                 onClick={() => setLang(code)}
+                aria-pressed={lang === code}
+                disabled={callState !== 'idle'}
                 className={`px-3 py-1 rounded-full text-xs font-matter-semi-mono border cursor-pointer transition-colors ${
                   lang === code
                     ? 'bg-sr-indigo-600 text-white border-sr-indigo-600'
                     : 'bg-white border-st text-tx-secondary hover:text-tx'
                 }`}
               >
-                {code}
+                {languages[code]}
               </button>
             ))}
           </div>
@@ -288,13 +230,11 @@ export function VoiceDemoPage() {
                 boxShadow:
                   callState === 'live'
                     ? '0 0 64px 16px rgba(16,185,129,0.28), inset 0 0 28px rgba(255,255,255,0.85)'
-                    : isActive
-                    ? '0 0 64px 16px rgba(85,106,220,0.3), inset 0 0 28px rgba(255,255,255,0.85)'
                     : '0 18px 40px -12px rgba(0,0,0,0.12), inset 0 0 36px rgba(255,255,255,0.9)',
               }}
             >
               <div className="w-40 h-40 rounded-full bg-white/95 flex flex-col items-center justify-center gap-1 shadow-inner">
-                <span className="font-season-mix text-xl text-tx">Kavya</span>
+                <span className="font-season-mix text-xl text-tx">Receptionist</span>
                 <span className="text-[11px] font-matter-semi-mono uppercase text-sr-indigo-700">
                   {callState === 'connecting'
                     ? 'Connecting...'
@@ -302,25 +242,20 @@ export function VoiceDemoPage() {
                     ? muted
                       ? 'Mic Muted'
                       : `Live · ${agentState}`
-                    : callState === 'sandbox'
-                    ? 'Sandbox Ready'
-                    : 'Ready'}
+                    : configReady ? 'Ready' : 'Unavailable'}
                 </span>
               </div>
             </div>
 
             <div className="flex items-center gap-2.5">
-              <GlowButton
-                variant={isActive ? 'secondary' : 'primary'}
+              <button
+                type="button"
+                disabled={!configReady || callState === 'connecting'}
                 onClick={startVoiceSession}
-                className="!text-sm !min-h-[40px]"
+                className="landing-action disabled:opacity-50"
               >
-                {callState === 'connecting'
-                  ? 'Connecting...'
-                  : isActive
-                  ? 'End Voice Call'
-                  : 'Start Live Voice Call'}
-              </GlowButton>
+                {callState === 'connecting' ? 'Connecting…' : isActive ? 'End voice call' : 'Start voice call'}
+              </button>
               {isActive && (
                 <button
                   type="button"
@@ -333,35 +268,18 @@ export function VoiceDemoPage() {
             </div>
           </div>
 
-          <div className="w-full space-y-2">
-            <p className="font-matter-semi-mono text-[10px] uppercase tracking-wider text-tx-tertiary">
-              Quick simulate caller turn
-            </p>
-            <div className="flex flex-wrap gap-1.5">
-              {TEST_PROMPTS.map((p) => (
-                <button
-                  key={p}
-                  type="button"
-                  onClick={() => handleInjectPrompt(p)}
-                  className="text-left text-[11.5px] px-2.5 py-1.5 rounded-lg bg-white border border-st-secondary hover:border-sr-indigo-400 text-tx-secondary hover:text-tx cursor-pointer transition-colors"
-                >
-                  {p}
-                </button>
-              ))}
-            </div>
-          </div>
         </div>
 
         {/* Right Transcript & Tool Execution */}
         <div className="lg:col-span-7 flex flex-col gap-4">
           <div className="rounded-2xl border border-[#e4e6ef] bg-white p-5 flex-1 flex flex-col justify-between gap-4">
             <div className="flex items-center justify-between pb-3 border-b border-st-secondary">
-              <span className="font-semibold text-sm text-tx">Live Transcript Stream</span>
+              <span className="font-semibold text-sm text-tx">Call transcript</span>
               <span className="text-xs text-tx-tertiary font-matter-semi-mono">
-                {config.voice_pipeline.llm_model}
+                {configReady && config.voice_pipeline.llm_model}
               </span>
             </div>
-            <div className="space-y-2.5 max-h-[300px] overflow-y-auto pr-1">
+            <div role="log" aria-label="Call transcript" className="space-y-2.5 max-h-[300px] overflow-y-auto pr-1">
               {transcript.map((item, idx) => (
                 <div
                   key={idx}
@@ -382,12 +300,12 @@ export function VoiceDemoPage() {
 
           <div className="rounded-2xl border border-[#e4e6ef] bg-[#0d1117] text-gray-100 p-4 space-y-2">
             <p className="font-matter-semi-mono text-[10.5px] uppercase tracking-wider text-indigo-300">
-              @function_tool DataChannel Inspector
+              Reported tool activity
             </p>
             <div className="space-y-1 font-mono text-xs max-h-36 overflow-y-auto">
               {toolsInvoked.map((fn, i) => (
                 <div key={i} className="text-emerald-300">
-                  → {fn}
+                  {fn}
                 </div>
               ))}
             </div>

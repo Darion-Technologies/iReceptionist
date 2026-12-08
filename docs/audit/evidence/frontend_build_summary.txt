@@ -1,0 +1,18 @@
+Baseline commit 2ed03783d068866303d42b4cc2b074cc6e77e681
+Source git archive HEAD into an empty directory
+Node 22.23.5, npm locked install
+Baseline npm ci added 165 packages in 8s
+Baseline npx tsc --noEmit reported eight unresolved sarvamData imports plus implicit-any diagnostics
+Baseline npm run build exit 1
+  Could not resolve "../data/sarvamData" from "src/components/HeroSection.tsx"
+
+Candidate revised frontend files copied to a fresh directory without .env, node_modules, or dist
+Node 22.23.5
+npm ci --no-audit --no-fund     PASS, 165 packages
+npx tsc --noEmit               PASS
+npm test                       PASS, one file, six tests
+npm run build                  PASS, 61 modules transformed in 2.44s
+main JS                        285.13 kB, 90.45 kB gzip
+main CSS                       43.26 kB, 8.73 kB gzip
+voice-demo JS                  619.38 kB, 165.23 kB gzip
+Vite emitted the >500 kB minified chunk warning for the lazy voice route.

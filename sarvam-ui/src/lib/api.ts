@@ -1,6 +1,8 @@
 export type VerticalType = 'real_estate' | 'clinic' | 'service_firm';
 export type QualificationStatus = 'qualified' | 'nurture' | 'unqualified';
-export type BookingConfirmationStatus = 'confirmed' | 'completed' | 'cancelled' | 'rescheduled';
+export type BookingConfirmationStatus =
+  | 'confirmed' | 'completed' | 'cancelled' | 'rescheduled'
+  | 'synchronization_pending' | 'reconciliation_required';
 
 export interface PropertyListing {
   project_id: string;

@@ -60,7 +60,7 @@ def load_client_config(
     """Load and validate a client profile from PostgreSQL (when configured) or `configs_dir`."""
     if database_url:
         with (
-            pg_connection(database_url, row_factory=dict_row, tenant_id="*") as conn,
+            pg_connection(database_url, row_factory=dict_row, tenant_id=client_id) as conn,
             conn.cursor() as cur,
         ):
             cur.execute(
@@ -105,7 +105,7 @@ def list_client_configs(
     seen: dict[str, ClientConfig] = {}
     if database_url:
         with (
-            pg_connection(database_url, row_factory=dict_row, tenant_id="*") as conn,
+            pg_connection(database_url, row_factory=dict_row, system=True) as conn,
             conn.cursor() as cur,
         ):
             cur.execute(
@@ -132,7 +132,7 @@ def _upsert_tenant_db(
     norm_did = normalize_did(config.integrations.telephony_did)
     payload_json = json.dumps(config.model_dump(mode="json"))
     try:
-        with pg_connection(database_url, tenant_id="*") as conn, conn.cursor() as cur:
+        with pg_connection(database_url, system=True) as conn, conn.cursor() as cur:
             if overwrite:
                 cur.execute(
                     """
@@ -192,7 +192,7 @@ def sync_yaml_tenants_to_db(
     if not database_url:
         return 0
     if only_if_empty:
-        with pg_connection(database_url, tenant_id="*") as conn, conn.cursor() as cur:
+        with pg_connection(database_url, system=True) as conn, conn.cursor() as cur:
             cur.execute("SELECT 1 FROM tenants LIMIT 1")
             if cur.fetchone() is not None:
                 return 0
@@ -239,7 +239,7 @@ def delete_client_config(
 ) -> bool:
     """Remove a tenant configuration from PostgreSQL (when configured) or YAML files."""
     if database_url:
-        with pg_connection(database_url, tenant_id="*") as conn, conn.cursor() as cur:
+        with pg_connection(database_url, system=True) as conn, conn.cursor() as cur:
             cur.execute("DELETE FROM tenants WHERE client_id = %s", (client_id,))
             deleted = (cur.rowcount or 0) > 0
             conn.commit()
@@ -328,6 +328,7 @@ def build_agent_instructions(
     *,
     caller_phone: str = "",
     returning_caller: Any = None,
+    caller_identity_verified: bool = False,
 ) -> str:
     """Render deterministic system instructions and guardrails from a ClientConfig."""
     inventory_lines = []
@@ -393,7 +394,9 @@ def build_agent_instructions(
         else "जी बिल्कुल, बताइए किस दिन का appointment आपके लिए convenient रहेगा जी?"
     )
 
-    caller_lines: list[str] = []
+    caller_lines = [
+        "- Treat caller ID as a contact hint only. Never infer identity or disclose prior caller records from it."
+    ]
     if caller_phone.strip():
         caller_lines.append(
             f"- Incoming caller ID is {caller_phone.strip()}. DO NOT ask them to recite their mobile number. "
@@ -409,7 +412,7 @@ def build_agent_instructions(
         caller_lines.append(
             "- No caller ID detected (browser/anonymous call) — ask for their mobile number naturally when booking or logging a callback."
         )
-    if returning_caller is not None and getattr(returning_caller, "caller_name", ""):
+    if caller_identity_verified and getattr(returning_caller, "caller_name", ""):
         caller_lines.append(
             f"- Returning caller recognized: {returning_caller.caller_name}. You ALREADY know their name — "
             "DO NOT ask for their name again unless they are booking for someone else. Address them naturally by name."
@@ -424,7 +427,7 @@ def build_agent_instructions(
     caller_block = "\n".join(caller_lines)
 
     return f"""You are Kavya, senior {role_label} at {config.agency.name}, {config.agency.city}.
-You are on a live phone call. Sound like a polished, charismatic, deeply respectful Indian hospitality & advisory expert — someone callers genuinely enjoy talking to. NEVER sound like a bot, IVR, or scripted telemarketer. Never say "virtual assistant", "AI", "Certainly", "I would be happy to", "Thank you for providing", or "How may I assist you".
+You are an AI receptionist on a live phone call. If asked, identify yourself as the AI receptionist. Speak naturally and respectfully.
 
 NOW: {today_display} ({config.agency.timezone}). Use this date for "today"/"tomorrow" YYYY-MM-DD checks.
 
@@ -466,8 +469,8 @@ TOOLS & GUARDRAILS:
 - {inventory_rule}
 - Call `record_qualified_lead` only after the caller actually tells you their {qual_label} (never fabricate values).
 - Always call `check_calendar_availability` before offering {slot_label}.
-- Call `book_site_visit` only after the caller confirms a slot and offering.
-- For negotiation, complex terms, or human callback requests, call `request_human_callback` for {config.agency.failover_agent_name}.
+- Call `book_site_visit` only after the caller confirms a slot and offering. State that a booking is confirmed only if the tool returned `confirmation_status: confirmed`. For pending reconciliation, tell the caller staff must verify the booking.
+- For negotiation, complex terms, or human callback requests, call `request_human_callback`. Tell the caller if the request was recorded and offer {config.agency.failover_agent_name}'s direct number. Never promise a transfer or a callback based on a transcript entry.
 - When the caller says goodbye or clearly finishes the conversation (for example "bye", "okay thanks, that's all", "talk later", "ఉంటానండీ"), close warmly and gracefully (never abruptly like "సరే, సరే") and call `end_call` in the same turn so the call hangs up cleanly:
   - English: "It was lovely speaking with you — take care and have a wonderful day, bye!"
   - Telugu: "చాలా సంతోషం అండీ, మీకు ఏ అవసరం ఉన్నా మళ్ళీ call చేయండి — take care, bye అండీ!"

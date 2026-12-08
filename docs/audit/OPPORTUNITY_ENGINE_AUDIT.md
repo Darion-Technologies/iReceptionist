@@ -1,0 +1,7 @@
+# Opportunity detection and recovery
+
+Status **PARTIAL**. Source baseline `2ed03783d068866303d42b4cc2b074cc6e77e681`. Enabled rules scan failed and abandoned calls, qualified nurture leads, calendar reconciliation, cancelled appointments and unresolved high-priority support tickets. Candidates carry source identifiers, priority, deadlines and allowed actions. Stable source keys are intended to deduplicate repeated scans. [Detector](../../src/ireceptionist/operations/detectors.py#L19), [storage](../../src/ireceptionist/operations/storage.py)
+
+**BB-OPP-01 (P1, open).** The `missed_call_callback` workflow sends a message inviting a response. It does not place a callback. Production customer dispatch pauses without trusted consent. Carrier and room call records are not reliably correlated, so stale webhook-created records can be classified as abandoned. No independent precision/recall sample accompanies the threshold of 20 minutes. [Call rule](../../src/ireceptionist/operations/detectors.py#L38), [messaging action](../../src/ireceptionist/operations/engine.py#L220), [telephony findings](TELEPHONY_AUDIT.md)
+
+Controlled fixtures cover missed calls, a qualified lead, a calendar reconciliation record and a high-priority support ticket. No verified no-show, delayed quotation, cross-channel abandoned enquiry or real callback was established. Approval, an attempted message and receipt of that message are distinct from a recovered customer. [Controlled suite](../../tests/test_phases14_16_operations.py), [outcome audit](OUTCOME_VERIFICATION_AUDIT.md)

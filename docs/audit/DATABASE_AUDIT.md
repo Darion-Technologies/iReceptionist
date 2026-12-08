@@ -1,0 +1,7 @@
+# Database audit
+
+Migrations 001–010 establish calls, billing, tenants, RLS, credentials and permissions, operations, provider costs, knowledge, evaluations and OTP. Migrations 011–013 add strict tenant and system policies, composite tenant relationships and unique provider identities. The candidate migration runner serializes transactions and records immutable file checksums. [Migrations](../../migrations/), [runner](../../scripts/migrate_supabase.py)
+
+Fresh PostgreSQL 16 applied all 13 migrations. A separate 001–010 installation with two tenants, invoices and calls upgraded through 013, and its second application applied zero migrations. The archive restored into an empty database. PostgreSQL serialized two competing reservations to one success and one conflict, and billing reconciliation maintained state on amount mismatch and duplicate delivery. [Migration results](evidence/migration-results.txt), [test results](evidence/backend-test-results.txt), [recovery results](DISASTER_RECOVERY_REPORT.md)
+
+Production deployment still requires duplicate-data preflight before adding unique indexes or validating relationship constraints, authority-controlled role provisioning, representative query/load profiling and an off-host restore drill. Calendar acceptance before the local status write remains a reconciliation boundary. Unbounded history, deletion/retention, driver reconnection and realistic migration lock time were not comprehensively verified.

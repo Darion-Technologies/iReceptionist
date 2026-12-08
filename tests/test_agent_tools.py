@@ -1,5 +1,7 @@
 import json
+from datetime import datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -20,6 +22,42 @@ from ireceptionist.agent.voice_agent import (
 from ireceptionist.config import build_agent_instructions, load_client_config
 from ireceptionist.integrations import CalendarService, CallStorage, MessagingDispatcher
 from ireceptionist.settings import AppSettings
+
+
+@pytest.mark.asyncio
+async def test_voice_booking_pending_calendar_reconciliation_does_not_notify() -> None:
+    config = load_client_config("darion_demo_realty", Path("configs/clients"))
+    store = CallStorage()
+    messaging = MessagingDispatcher(provider="dry_run")
+    calendar = CalendarService(timezone=config.agency.timezone)
+    start = (datetime.now(ZoneInfo(config.agency.timezone)) + timedelta(days=3)).replace(
+        hour=11, minute=0, second=0, microsecond=0
+    )
+    tools = {
+        tool.info.name: tool
+        for tool in ReceptionistToolset(
+            config=config,
+            storage=store,
+            calendar=calendar,
+            messaging=messaging,
+            state=CallContextState(),
+            app_env="production",
+        ).as_tools()
+    }
+    response = json.loads(
+        await tools["book_site_visit"](
+            None,
+            project_name="Darion Meadows",
+            visit_start_iso=start.isoformat(),
+            prospect_name="Test Caller",
+            prospect_phone="+919900112233",
+        )
+    )
+
+    assert response["confirmation_status"] == "reconciliation_required"
+    assert response["whatsapp_dispatched"] is response["sms_dispatched"] is False
+    assert messaging.sent_messages == []
+    assert store.list_bookings(config.client_id)[0].confirmation_status == "reconciliation_required"
 
 
 def test_evaluate_qualification_boundaries() -> None:
@@ -143,8 +181,9 @@ async def test_receptionist_toolset_end_to_end() -> None:
             reason="Caller requested corner-plot price negotiation.",
         )
     )
-    assert esc_res["status"] == "escalated"
-    assert esc_res["assigned_agent"] == "Pavan Darivemula"
+    assert esc_res["status"] == "logged"
+    assert esc_res["staff_notified"] is False
+    assert esc_res["agent_name"] == "Pavan Darivemula"
     assert len(storage.get_transcript(session.id)) == 1
 
     agent = RealEstateReceptionistAgent(
@@ -407,3 +446,28 @@ async def test_switch_language_telugu_prosody_and_multilingual_farewells() -> No
     assert is_caller_closing("సరే అండీ థాంక్యూ") is True
     assert is_caller_closing("ठीक है जी धन्यवाद") is True
     assert is_agent_farewell("చాలా సంతోషం అండీ, take care, bye అండీ!") is True
+
+
+@pytest.mark.asyncio
+async def test_production_voice_does_not_use_unverified_clone_id() -> None:
+    from ireceptionist.agent.sarvam_clone_tts import SarvamClonedVoiceTTS
+
+    config = load_client_config("darion_demo_realty", Path("configs/clients"))
+    config.voice_pipeline.tts_voice = "svc-test-unverified"
+    settings = AppSettings(_env_file=None, app_env="production", sarvam_api_key="test-sarvam")
+    tts = build_tts(config.voice_pipeline, settings)
+    assert not isinstance(tts, SarvamClonedVoiceTTS)
+    tools = {
+        tool.info.name: tool
+        for tool in ReceptionistToolset(
+            config=config,
+            storage=CallStorage(),
+            calendar=CalendarService(timezone=config.agency.timezone),
+            messaging=MessagingDispatcher(provider="dry_run"),
+            state=CallContextState(),
+            tts=tts,
+            app_env="production",
+        ).as_tools()
+    }
+    switched = json.loads(await tools["switch_language"](None, language_code="en-IN"))
+    assert switched["speaker"] == "simran_en_sales"

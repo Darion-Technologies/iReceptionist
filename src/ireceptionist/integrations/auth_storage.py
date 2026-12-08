@@ -367,7 +367,7 @@ class AuthStorage:
                 pg_connection(
                     self._database_url,
                     row_factory=dict_row,
-                    tenant_id="*",
+                    system=True,
                 ) as conn,
                 conn.cursor() as cur,
             ):
@@ -440,7 +440,7 @@ class AuthStorage:
                 pg_connection(
                     self._database_url,
                     row_factory=dict_row,
-                    tenant_id="*",
+                    system=True,
                 ) as conn,
                 conn.cursor() as cur,
             ):
@@ -459,7 +459,7 @@ class AuthStorage:
                 pg_connection(
                     self._database_url,
                     row_factory=dict_row,
-                    tenant_id="*",
+                    system=True,
                 ) as conn,
                 conn.cursor() as cur,
             ):
@@ -476,7 +476,7 @@ class AuthStorage:
         if not google_sub:
             return
         if self.is_postgres_enabled:
-            with pg_connection(self._database_url, tenant_id="*") as conn, conn.cursor() as cur:
+            with pg_connection(self._database_url, system=True) as conn, conn.cursor() as cur:
                 cur.execute("UPDATE users SET google_sub = %s WHERE id = %s::uuid", (google_sub, user_id))
                 conn.commit()
             return
@@ -501,7 +501,7 @@ class AuthStorage:
                 pg_connection(
                     self._database_url,
                     row_factory=dict_row,
-                    tenant_id="*",
+                    system=True,
                 ) as conn,
                 conn.cursor() as cur,
             ):
@@ -527,7 +527,7 @@ class AuthStorage:
     def update_password(self, user_id: str, new_password: str) -> bool:
         pw_hash = hash_password(new_password)
         if self.is_postgres_enabled:
-            with pg_connection(self._database_url, tenant_id="*") as conn, conn.cursor() as cur:
+            with pg_connection(self._database_url, system=True) as conn, conn.cursor() as cur:
                 cur.execute("UPDATE users SET password_hash = %s WHERE id = %s::uuid", (pw_hash, user_id))
                 conn.commit()
                 return cur.rowcount > 0
@@ -597,7 +597,7 @@ class AuthStorage:
                 pg_connection(
                     self._database_url,
                     row_factory=dict_row,
-                    tenant_id="*",
+                    system=True,
                 ) as conn,
                 conn.cursor() as cur,
             ):
@@ -692,7 +692,7 @@ class AuthStorage:
                 pg_connection(
                     self._database_url,
                     row_factory=dict_row,
-                    tenant_id="*",
+                    system=True,
                 ) as conn,
                 conn.cursor() as cur,
             ):
@@ -741,7 +741,7 @@ class AuthStorage:
                 pg_connection(
                     self._database_url,
                     row_factory=dict_row,
-                    tenant_id="*",
+                    system=True,
                 ) as conn,
                 conn.cursor() as cur,
             ):
@@ -772,7 +772,7 @@ class AuthStorage:
         token_hash = _hash_session_token(raw_token)
         now = datetime.now(UTC)
         if self.is_postgres_enabled:
-            with pg_connection(self._database_url, tenant_id="*") as conn, conn.cursor() as cur:
+            with pg_connection(self._database_url, system=True) as conn, conn.cursor() as cur:
                 cur.execute("UPDATE user_sessions SET revoked_at = %s WHERE id = %s", (now, token_hash))
                 conn.commit()
             return
@@ -790,7 +790,7 @@ class AuthStorage:
     def revoke_all_user_sessions(self, user_id: str) -> None:
         now = datetime.now(UTC)
         if self.is_postgres_enabled:
-            with pg_connection(self._database_url, tenant_id="*") as conn, conn.cursor() as cur:
+            with pg_connection(self._database_url, system=True) as conn, conn.cursor() as cur:
                 cur.execute(
                     "UPDATE user_sessions SET revoked_at = %s WHERE user_id = %s::uuid AND revoked_at IS NULL",
                     (now, user_id),
@@ -870,7 +870,7 @@ class AuthStorage:
                 pg_connection(
                     self._database_url,
                     row_factory=dict_row,
-                    tenant_id="*",
+                    system=True,
                 ) as conn,
                 conn.cursor() as cur,
             ):
@@ -886,7 +886,7 @@ class AuthStorage:
     def mark_invite_accepted(self, token: str) -> None:
         now = datetime.now(UTC)
         if self.is_postgres_enabled:
-            with pg_connection(self._database_url, tenant_id="*") as conn, conn.cursor() as cur:
+            with pg_connection(self._database_url, system=True) as conn, conn.cursor() as cur:
                 cur.execute("UPDATE team_invites SET accepted_at = %s WHERE token = %s", (now, token))
                 conn.commit()
             return
@@ -923,7 +923,7 @@ class AuthStorage:
         now = datetime.now(UTC)
         expires_at = now + timedelta(minutes=ttl_minutes)
         if self.is_postgres_enabled:
-            with pg_connection(self._database_url, tenant_id="*") as conn, conn.cursor() as cur:
+            with pg_connection(self._database_url, system=True) as conn, conn.cursor() as cur:
                 cur.execute(
                     """
                     INSERT INTO password_reset_tokens (token_hash, user_id, expires_at, created_at)
@@ -965,7 +965,7 @@ class AuthStorage:
                 pg_connection(
                     self._database_url,
                     row_factory=dict_row,
-                    tenant_id="*",
+                    system=True,
                 ) as conn,
                 conn.cursor() as cur,
             ):
@@ -1020,7 +1020,7 @@ class AuthStorage:
         lock_target = now + timedelta(minutes=lockout_minutes)
         if self.is_postgres_enabled:
             with (
-                pg_connection(self._database_url, row_factory=dict_row, tenant_id="*") as conn,
+                pg_connection(self._database_url, row_factory=dict_row, system=True) as conn,
                 conn.cursor() as cur,
             ):
                 cur.execute(
@@ -1072,7 +1072,7 @@ class AuthStorage:
     def reset_failed_logins(self, user_id: str) -> None:
         """Clear failed login counter and temporary lockout after a valid sign-in."""
         if self.is_postgres_enabled:
-            with pg_connection(self._database_url, tenant_id="*") as conn, conn.cursor() as cur:
+            with pg_connection(self._database_url, system=True) as conn, conn.cursor() as cur:
                 cur.execute(
                     "UPDATE users SET failed_login_attempts = 0, locked_until = NULL WHERE id = %s::uuid",
                     (user_id,),
@@ -1094,7 +1094,7 @@ class AuthStorage:
     def mark_email_verified(self, user_id: str) -> None:
         now = datetime.now(UTC)
         if self.is_postgres_enabled:
-            with pg_connection(self._database_url, tenant_id="*") as conn, conn.cursor() as cur:
+            with pg_connection(self._database_url, system=True) as conn, conn.cursor() as cur:
                 cur.execute(
                     "UPDATE users SET email_verified_at = COALESCE(email_verified_at, %s) WHERE id = %s::uuid",
                     (now, user_id),
@@ -1118,7 +1118,7 @@ class AuthStorage:
         now = datetime.now(UTC)
         expires_at = now + timedelta(hours=ttl_hours)
         if self.is_postgres_enabled:
-            with pg_connection(self._database_url, tenant_id="*") as conn, conn.cursor() as cur:
+            with pg_connection(self._database_url, system=True) as conn, conn.cursor() as cur:
                 cur.execute(
                     """
                     INSERT INTO email_verification_tokens (token_hash, user_id, expires_at, created_at)
@@ -1153,7 +1153,7 @@ class AuthStorage:
         user_id: str | None = None
         if self.is_postgres_enabled:
             with (
-                pg_connection(self._database_url, row_factory=dict_row, tenant_id="*") as conn,
+                pg_connection(self._database_url, row_factory=dict_row, system=True) as conn,
                 conn.cursor() as cur,
             ):
                 cur.execute(
@@ -1204,27 +1204,29 @@ class AuthStorage:
         raw_otp = f"{secrets.randbelow(900000) + 100000}"
         otp_hash = _hash_session_token(f"{user_id}:{phone.strip()}:{raw_otp}")
         otp_id = str(uuid4())
-        now = datetime.now(UTC)
-        expires_at = now + timedelta(minutes=ttl_minutes)
         clean_phone = phone.strip()
 
         if self.is_postgres_enabled:
-            with pg_connection(self._database_url, tenant_id="*") as conn, conn.cursor() as cur:
+            with pg_connection(self._database_url, system=True) as conn, conn.cursor() as cur:
+                # Serialize issuance and verification for the same identity.
                 cur.execute(
-                    "UPDATE users SET phone = %s WHERE id = %s::uuid",
-                    (clean_phone, user_id),
+                    "SELECT id FROM users WHERE id = %s::uuid FOR UPDATE",
+                    (user_id,),
                 )
+                now = datetime.now(UTC)
                 cur.execute(
                     """
                     INSERT INTO mobile_verification_otps (id, user_id, phone, otp_hash, attempts, expires_at, created_at)
                     VALUES (%s::uuid, %s::uuid, %s, %s, 0, %s, %s)
                     """,
-                    (otp_id, user_id, clean_phone, otp_hash, expires_at, now),
+                    (otp_id, user_id, clean_phone, otp_hash, now + timedelta(minutes=ttl_minutes), now),
                 )
                 conn.commit()
         elif self.is_sqlite_enabled:
             with self._sqlite_conn() as conn:
-                conn.execute("UPDATE users SET phone = ? WHERE id = ?", (clean_phone, user_id))
+                conn.execute("BEGIN IMMEDIATE")
+                now = datetime.now(UTC)
+                expires_at = now + timedelta(minutes=ttl_minutes)
                 conn.execute(
                     """
                     INSERT INTO mobile_verification_otps (id, user_id, phone, otp_hash, attempts, expires_at, created_at)
@@ -1234,15 +1236,13 @@ class AuthStorage:
                 )
                 conn.commit()
         else:
-            if user_id in self._users:
-                self._users[user_id].phone = clean_phone
             self._mobile_otps.setdefault(user_id, []).append(
                 {
                     "id": otp_id,
                     "phone": clean_phone,
                     "otp_hash": otp_hash,
                     "attempts": 0,
-                    "expires_at": expires_at,
+                    "expires_at": datetime.now(UTC) + timedelta(minutes=ttl_minutes),
                     "verified_at": None,
                 }
             )
@@ -1266,19 +1266,24 @@ class AuthStorage:
 
         if self.is_postgres_enabled:
             with (
-                pg_connection(self._database_url, row_factory=dict_row, tenant_id="*") as conn,
+                pg_connection(self._database_url, row_factory=dict_row, system=True) as conn,
                 conn.cursor() as cur,
             ):
+                cur.execute("SELECT id FROM users WHERE id = %s::uuid FOR UPDATE", (user_id,))
+                now = datetime.now(UTC)
                 cur.execute(
                     """
                     SELECT * FROM mobile_verification_otps
-                    WHERE user_id = %s::uuid AND verified_at IS NULL
-                    ORDER BY created_at DESC LIMIT 1
+                    WHERE user_id = %s::uuid
+                    ORDER BY created_at DESC, id DESC LIMIT 1
                     """,
                     (user_id,),
                 )
                 row = cur.fetchone()
-                if not row or _parse_dt(row["expires_at"]) <= now or int(row["attempts"]) >= max_attempts:
+                if (
+                    not row or row["verified_at"] is not None
+                    or _parse_dt(row["expires_at"]) <= now or int(row["attempts"]) >= max_attempts
+                ):
                     return None
                 expected_hash = _hash_session_token(f"{user_id}:{row['phone']}:{cleaned_otp}")
                 if not hmac.compare_digest(expected_hash, str(row["otp_hash"])):
@@ -1302,15 +1307,20 @@ class AuthStorage:
 
         if self.is_sqlite_enabled:
             with self._sqlite_conn() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                now = datetime.now(UTC)
                 row = conn.execute(
                     """
                     SELECT * FROM mobile_verification_otps
-                    WHERE user_id = ? AND verified_at IS NULL
-                    ORDER BY created_at DESC LIMIT 1
+                    WHERE user_id = ?
+                    ORDER BY created_at DESC, id DESC LIMIT 1
                     """,
                     (user_id,),
                 ).fetchone()
-                if not row or _parse_dt(row["expires_at"]) <= now or int(row["attempts"]) >= max_attempts:
+                if (
+                    not row or row["verified_at"] is not None
+                    or _parse_dt(row["expires_at"]) <= now or int(row["attempts"]) >= max_attempts
+                ):
                     return None
                 expected_hash = _hash_session_token(f"{user_id}:{row['phone']}:{cleaned_otp}")
                 if not hmac.compare_digest(expected_hash, str(row["otp_hash"])):
@@ -1331,11 +1341,11 @@ class AuthStorage:
                 conn.commit()
             return self.get_user_by_id(user_id)
 
-        challenges = [c for c in self._mobile_otps.get(user_id, []) if c["verified_at"] is None]
+        challenges = self._mobile_otps.get(user_id, [])
         if not challenges:
             return None
         latest = challenges[-1]
-        if latest["expires_at"] <= now or latest["attempts"] >= max_attempts:
+        if latest["verified_at"] is not None or latest["expires_at"] <= now or latest["attempts"] >= max_attempts:
             return None
         expected_hash = _hash_session_token(f"{user_id}:{latest['phone']}:{cleaned_otp}")
         if not hmac.compare_digest(expected_hash, str(latest["otp_hash"])):
@@ -1720,7 +1730,7 @@ class AuthStorage:
         payload = detail or {}
         if self.is_postgres_enabled:
             with (
-                pg_connection(self._database_url, row_factory=dict_row, tenant_id=client_id or "*") as conn,
+                pg_connection(self._database_url, row_factory=dict_row, tenant_id=client_id, system=client_id is None) as conn,
                 conn.cursor() as cur,
             ):
                 cur.execute(
@@ -1775,7 +1785,7 @@ class AuthStorage:
     ) -> list[SecurityAuditRecord]:
         if self.is_postgres_enabled:
             with (
-                pg_connection(self._database_url, row_factory=dict_row, tenant_id=client_id or "*") as conn,
+                pg_connection(self._database_url, row_factory=dict_row, tenant_id=client_id, system=client_id is None) as conn,
                 conn.cursor() as cur,
             ):
                 if client_id:

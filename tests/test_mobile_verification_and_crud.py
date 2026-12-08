@@ -115,6 +115,7 @@ def test_mandatory_mobile_verification_and_full_crud_delete(tmp_path: Path) -> N
     app.dependency_overrides[get_auth_storage] = lambda: existing_auth_store
     prod_otp = client.post("/api/v1/auth/mobile/send-otp", json={"phone": "+919848099999"})
     assert prod_otp.status_code == 200
+    assert prod_otp.json()["sent"] is False
     assert "dev_otp_preview" not in prod_otp.json()
     app.dependency_overrides.pop(get_auth_storage, None)
     app.dependency_overrides[get_settings] = lambda: settings

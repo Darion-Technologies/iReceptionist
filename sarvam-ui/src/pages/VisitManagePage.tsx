@@ -37,14 +37,11 @@ function downloadIcsInvite(detail: SingleBookingDetailResponse) {
 }
 
 export function VisitManagePage() {
-  const { bookingId = 'bk-demo-101' } = useParams();
+  const { bookingId = '' } = useParams();
   const [searchParams] = useSearchParams();
   const manageToken = searchParams.get('token') || '';
-  const [phoneLast4, setPhoneLast4] = useState('');
-  const [needsPhoneVerify, setNeedsPhoneVerify] = useState(false);
 
   const [detail, setDetail] = useState<SingleBookingDetailResponse | null>(null);
-  const [isFallback, setIsFallback] = useState(false);
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
@@ -55,71 +52,69 @@ export function VisitManagePage() {
     new Date(Date.now() + 86400000).toISOString().slice(0, 10)
   );
   const [slots, setSlots] = useState<CalendarSlotItem[]>([]);
-  const [selectedSlot, setSelectedSlot] = useState('11:30');
+  const [selectedSlot, setSelectedSlot] = useState('');
+  const [slotsMessage, setSlotsMessage] = useState('');
+  const [saving, setSaving] = useState(false);
+  const authQuerySuffix = manageToken ? `?token=${encodeURIComponent(manageToken)}` : '';
 
-  const authQuerySuffix = (overrideLast4?: string) => {
-    const p = new URLSearchParams();
-    if (manageToken) p.set('token', manageToken);
-    const l4 = (overrideLast4 ?? phoneLast4).trim();
-    if (l4) p.set('phone_last4', l4);
-    const qs = p.toString();
-    return qs ? `?${qs}` : '';
-  };
-
-  const loadDetail = async (overrideLast4?: string) => {
+  const loadDetail = async (signal?: AbortSignal) => {
     setLoading(true);
     setErrorMsg(null);
     try {
       const res = await apiFetch<SingleBookingDetailResponse>(
-        `/api/v1/bookings/${encodeURIComponent(bookingId)}${authQuerySuffix(overrideLast4)}`
+        `/api/v1/bookings/${encodeURIComponent(bookingId)}${authQuerySuffix}`,
+        { signal }
       );
+      if (signal?.aborted) return;
       setDetail(res);
-      setIsFallback(false);
-      setNeedsPhoneVerify(false);
       setReschedDate(res.booking.scheduled_start.slice(0, 10));
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : '';
-      if (msg.includes('401') || msg.toLowerCase().includes('last 4 digits')) {
-        setNeedsPhoneVerify(true);
-        setDetail(null);
-        setIsFallback(false);
-        return;
-      }
+    } catch {
+      if (signal?.aborted) return;
       setDetail(null);
-      setIsFallback(false);
-      setErrorMsg(msg || 'Booking not found or server unavailable.');
+      setErrorMsg('Unable to open this visit. Use the secure link provided with your booking or sign in to your workspace.');
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) setLoading(false);
     }
   };
 
   useEffect(() => {
-    loadDetail();
+    const controller = new AbortController();
+    setDetail(null);
+    setToast(null);
+    setReschedOpen(false);
+    void loadDetail(controller.signal);
+    return () => controller.abort();
   }, [bookingId, manageToken]);
 
+  const clientId = detail?.booking.client_id;
   useEffect(() => {
-    if (!reschedOpen || !detail) return;
-    (async () => {
-      try {
-        const res = await apiFetch<ClientSlotsResponse>(
-          `/api/v1/clients/${encodeURIComponent(detail.booking.client_id)}/slots?date=${encodeURIComponent(reschedDate)}`
-        );
-        setSlots(res.slots);
-        const firstFree = res.slots.find((s) => s.available);
-        if (firstFree) setSelectedSlot(firstFree.time_hhmm);
-      } catch {
-        setSlots([]);
-      }
-    })();
-  }, [reschedOpen, reschedDate, detail?.booking.client_id]);
+    setSlots([]);
+    setSelectedSlot('');
+    if (!reschedOpen || !clientId || !reschedDate) return;
+    const controller = new AbortController();
+    setSlotsMessage('Checking availability…');
+    apiFetch<ClientSlotsResponse>(
+      `/api/v1/clients/${encodeURIComponent(clientId)}/slots?date=${encodeURIComponent(reschedDate)}`,
+      { signal: controller.signal }
+    ).then((res) => {
+      if (controller.signal.aborted) return;
+      setSlots(res.slots);
+      setSlotsMessage(res.slots.some((slot) => slot.available) ? '' : 'No times are available on this date.');
+    }).catch(() => {
+      if (!controller.signal.aborted) setSlotsMessage('Availability could not be loaded. Select another date or try again later.');
+    });
+    return () => controller.abort();
+  }, [reschedOpen, reschedDate, clientId]);
 
   const handleReschedule = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!detail) return;
+    if (!detail || saving || !slots.some((slot) => slot.available && slot.time_hhmm === selectedSlot)) return;
+    setSaving(true);
+    setToast(null);
     const newIso = `${reschedDate}T${selectedSlot}:00`;
     try {
       await apiFetch(
-        `/api/v1/bookings/${encodeURIComponent(detail.booking.id)}${authQuerySuffix()}`,
+        `/api/v1/bookings/${encodeURIComponent(detail.booking.id)}${authQuerySuffix}`,
         {
           method: 'PATCH',
           body: JSON.stringify({ confirmation_status: 'rescheduled', scheduled_start: newIso }),
@@ -127,26 +122,32 @@ export function VisitManagePage() {
       );
       setReschedOpen(false);
       await loadDetail();
-      setToast(`Rescheduled to ${reschedDate} at ${selectedSlot}. Calendar updated.`);
+      setToast('Visit rescheduled.');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to reschedule slot.');
+    } finally {
+      setSaving(false);
     }
   };
 
   const handleCancel = async () => {
-    if (!detail) return;
+    if (!detail || saving || !window.confirm('Cancel this visit?')) return;
+    setSaving(true);
+    setToast(null);
     try {
       await apiFetch(
-        `/api/v1/bookings/${encodeURIComponent(detail.booking.id)}${authQuerySuffix()}`,
+        `/api/v1/bookings/${encodeURIComponent(detail.booking.id)}${authQuerySuffix}`,
         {
           method: 'PATCH',
           body: JSON.stringify({ confirmation_status: 'cancelled' }),
         }
       );
       await loadDetail();
-      setToast('Visit cancelled and removed from Google Calendar.');
+      setToast('Visit cancelled.');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Cancel failed.');
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -158,7 +159,6 @@ export function VisitManagePage() {
       badge="Prospect Itinerary & Manage Visit"
       title={loading ? 'Loading visit...' : `${b?.project_name || 'Visit'} — ${detail?.agency.name || ''}`}
       subtitle={`Booking Reference #${bookingId.slice(0, 12)} · Timezone: ${detail?.agency.timezone || 'Asia/Kolkata'}`}
-      isFallback={isFallback}
       rightSlot={
         b && (
           <Link to={`/book/${b.client_id}`}>
@@ -169,44 +169,13 @@ export function VisitManagePage() {
         )
       }
     >
-      {needsPhoneVerify && (
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            loadDetail(phoneLast4);
-          }}
-          className="max-w-md mx-auto rounded-2xl border border-[#e4e6ef] bg-white p-6 space-y-4 text-xs mb-6"
-        >
-          <h2 className="font-matter font-semibold text-base text-tx">Verify Your Mobile Number</h2>
-          <p className="text-tx-secondary">
-            To protect your visit itinerary, enter the last 4 digits of the phone number used when booking.
-          </p>
-          <input
-            type="text"
-            inputMode="numeric"
-            maxLength={4}
-            minLength={4}
-            required
-            value={phoneLast4}
-            onChange={(e) => setPhoneLast4(e.target.value.replace(/\D/g, '').slice(0, 4))}
-            placeholder="Last 4 digits (e.g. 6454)"
-            className="w-full h-10 px-3 rounded-lg border border-[#dcdfe9] text-sm tracking-widest"
-          />
-          <button
-            type="submit"
-            className="w-full h-10 rounded-xl bg-sr-indigo-600 hover:bg-sr-indigo-500 text-white font-semibold cursor-pointer"
-          >
-            Unlock Visit Itinerary
-          </button>
-        </form>
-      )}
       {toast && (
-        <div className="mb-4 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs text-emerald-900">
+        <div role="status" className="mb-4 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs text-emerald-900">
           {toast}
         </div>
       )}
       {errorMsg && (
-        <div className="mb-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-900">
+        <div role="alert" className="mb-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-900">
           {errorMsg}
         </div>
       )}
@@ -297,6 +266,7 @@ export function VisitManagePage() {
                 <button
                   type="button"
                   onClick={handleCancel}
+                  disabled={saving}
                   className="h-9 px-4 rounded-full border border-red-200 text-red-700 hover:bg-red-50 text-xs font-medium cursor-pointer"
                 >
                   Cancel Visit
@@ -314,24 +284,29 @@ export function VisitManagePage() {
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <h2 className="font-matter font-semibold text-base text-tx">Select New Visit Time</h2>
-                  <p className="text-xs text-tx-tertiary">Synced directly with agency calendar</p>
                 </div>
                 <input
                   type="date"
                   required
+                  aria-label="New visit date"
                   value={reschedDate}
-                  onChange={(e) => setReschedDate(e.target.value)}
+                  onChange={(e) => {
+                    setSlots([]);
+                    setSelectedSlot('');
+                    setReschedDate(e.target.value);
+                  }}
                   className="h-9 px-3 rounded-lg border border-[#dcdfe9] text-xs bg-white"
                 />
               </div>
 
+              {slotsMessage && <p role="status" className="text-xs text-tx-secondary">{slotsMessage}</p>}
               <div className="grid grid-cols-3 sm:grid-cols-4 gap-2">
-                {slots.length > 0
-                  ? slots.map((s) => (
+                {slots.map((s) => (
                       <button
                         key={s.time_hhmm}
                         type="button"
-                        disabled={!s.available}
+                        disabled={!s.available || saving}
+                        aria-pressed={selectedSlot === s.time_hhmm}
                         onClick={() => setSelectedSlot(s.time_hhmm)}
                         className={`py-2 rounded-lg border text-xs font-medium transition-colors ${
                           !s.available
@@ -343,26 +318,16 @@ export function VisitManagePage() {
                       >
                         {s.time_hhmm}
                       </button>
-                    ))
-                  : ['10:00', '11:30', '14:30', '16:00'].map((hhmm) => (
-                      <button
-                        key={hhmm}
-                        type="button"
-                        onClick={() => setSelectedSlot(hhmm)}
-                        className={`py-2 rounded-lg border text-xs font-medium cursor-pointer ${
-                          selectedSlot === hhmm
-                            ? 'bg-sr-indigo-600 text-white border-sr-indigo-600'
-                            : 'bg-white border-[#dcdfe9] text-tx'
-                        }`}
-                      >
-                        {hhmm}
-                      </button>
                     ))}
               </div>
 
-              <GlowButton type="submit" variant="primary" className="w-full !text-xs !min-h-[40px]">
-                Confirm Reschedule to {reschedDate} at {selectedSlot}
-              </GlowButton>
+              <button
+                type="submit"
+                disabled={!selectedSlot || saving}
+                className="landing-action w-full disabled:opacity-50"
+              >
+                {saving ? 'Saving…' : 'Confirm reschedule'}
+              </button>
             </form>
           )}
         </div>

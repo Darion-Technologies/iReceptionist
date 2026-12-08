@@ -17,7 +17,7 @@ from urllib.parse import urlencode, urlparse
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from fastapi import Depends, FastAPI, Form, HTTPException, Query, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
@@ -94,7 +94,11 @@ from ireceptionist.integrations.google_oauth import (
     save_client_oauth_credentials,
     verify_signed_state_with_pkce,
 )
-from ireceptionist.integrations.pg_pool import check_pg_health, close_all_pg_pools
+from ireceptionist.integrations.pg_pool import (
+    check_pg_health,
+    close_all_pg_pools,
+    validate_pg_runtime_roles,
+)
 from ireceptionist.integrations.razorpay_client import is_razorpay_configured
 from ireceptionist.integrations.storage import QualificationStatus
 from ireceptionist.observability import configure_logging, correlation_id_ctx
@@ -319,6 +323,8 @@ def create_app() -> FastAPI:
         if settings.app_env != "test":
             configure_logging(settings.log_level)
         _validate_production_settings(settings)
+        if settings.app_env.lower() == "production":
+            validate_pg_runtime_roles(settings)
         if settings.database_url:
             try:
                 sync_yaml_tenants_to_db(
@@ -749,27 +755,28 @@ def create_app() -> FastAPI:
         }
 
     def _effective_webhook_url(request: Request, settings: AppSettings) -> str:
-        raw_url = str(request.url).split("?")[0]
+        raw_url = str(request.url)
+        parts = urlparse(raw_url)
+        path_and_query = parts._replace(scheme="", netloc="", fragment="").geturl()
+        if settings.public_base_url.strip():
+            return settings.public_base_url.strip().rstrip("/") + path_and_query
         if settings.trust_proxy_headers:
             proto = request.headers.get("X-Forwarded-Proto", "").split(",")[0].strip()
             host = request.headers.get("X-Forwarded-Host", "").split(",")[0].strip()
             if proto and host:
-                return f"{proto}://{host}{request.url.path}"
+                return f"{proto}://{host}{path_and_query}"
             if proto and raw_url.startswith("http://") and proto == "https":
                 return "https://" + raw_url[len("http://") :]
         return raw_url
 
     @app.post("/telephony/plivo/inbound")
-    def plivo_inbound_webhook(
+    async def plivo_inbound_webhook(
         request: Request,
         settings: SettingsDep,
         storage: StorageDep,
-        From: str = Form(default=""),
-        To: str = Form(default=""),
-        CallUUID: str = Form(default=""),
     ) -> Response:
-        plivo_sig = request.headers.get("X-Plivo-Signature-V2", "")
-        plivo_nonce = request.headers.get("X-Plivo-Signature-V2-Nonce", "")
+        plivo_sig = request.headers.get("X-Plivo-Signature-V3", "")
+        plivo_nonce = request.headers.get("X-Plivo-Signature-V3-Nonce", "")
         is_prod = settings.app_env.lower() == "production"
         strict_webhooks = is_prod or settings.auth_mode.lower() == "enforced"
         if strict_webhooks and not settings.plivo_auth_token.strip():
@@ -777,13 +784,20 @@ def create_app() -> FastAPI:
                 status_code=503,
                 detail="PLIVO_AUTH_TOKEN is not configured for webhook verification.",
             )
-        if strict_webhooks or (settings.plivo_auth_token and plivo_sig):
+        form: dict[str, str] = {}
+        async with request.form(max_files=0, max_fields=100) as incoming:
+            for field, value in incoming.multi_items():
+                if not isinstance(value, str) or field in form:
+                    raise HTTPException(status_code=400, detail="Invalid Plivo callback form.")
+                form[field] = value
+        if strict_webhooks or settings.plivo_auth_token:
             req_url = _effective_webhook_url(request, settings)
             if not verify_plivo_signature(
                 request_url=req_url,
                 nonce=plivo_nonce,
                 signature=plivo_sig,
                 auth_token=settings.plivo_auth_token,
+                form=form,
             ):
                 raise HTTPException(status_code=401, detail="Invalid Plivo webhook signature.")
 
@@ -794,9 +808,16 @@ def create_app() -> FastAPI:
                 detail="LIVEKIT_SIP_TRUNK_URI is not configured.",
             )
 
-        called_did = To.strip() if is_prod else (To.strip() or settings.plivo_did_number)
+        caller_number = form.get("From", "").strip()
+        called_did = form.get("To", "").strip()
+        call_uuid = form.get("CallUUID", "").strip()
+        if is_prod and not call_uuid:
+            raise HTTPException(status_code=422, detail="Plivo callback is missing a call identifier.")
+        if not is_prod:
+            called_did = called_did or settings.plivo_did_number
         try:
-            config = resolve_client_by_did(
+            config = await asyncio.to_thread(
+                resolve_client_by_did,
                 called_did,
                 settings.client_configs_dir,
                 settings.active_client_id,
@@ -808,18 +829,19 @@ def create_app() -> FastAPI:
         except (UnknownDIDError, ClientConfigNotFoundError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-        room_name = f"plivo-{CallUUID or 'inbound'}"
-        storage.create_call_session(
+        room_name = f"plivo-{call_uuid or uuid4().hex}"
+        await asyncio.to_thread(
+            storage.create_call_session,
             client_id=config.client_id,
             room_name=room_name,
-            caller_number=From,
+            caller_number=caller_number,
             called_did=called_did,
             telephony_provider="plivo",
-            metadata={"call_uuid": CallUUID},
+            metadata={"call_uuid": call_uuid},
         )
         xml_body = build_plivo_sip_xml(
             sip_uri=sip_uri,
-            caller_id=From or called_did,
+            caller_id=caller_number or called_did,
         )
         return Response(content=xml_body, media_type="application/xml")
 
@@ -1067,7 +1089,8 @@ def create_app() -> FastAPI:
         final_status = "confirmed"
         cal_start = start_dt
         try:
-            cal_res = calendar.book_site_visit(
+            cal_res = await asyncio.to_thread(
+                calendar.book_site_visit,
                 project_name=payload.project_name,
                 prospect_name=payload.prospect_name,
                 prospect_phone=payload.prospect_phone,
@@ -1089,11 +1112,18 @@ def create_app() -> FastAPI:
             _APP_LOGGER.warning("Calendar sync failed for booking %s", booking.id, exc_info=True)
             final_status = "reconciliation_required"
 
-        storage.update_booking_details(
+        saved_booking = storage.update_booking_details(
             booking.id,
             calendar_event_id=cal_event_id,
             confirmation_status=final_status,
         )
+        if saved_booking is None:
+            raise HTTPException(status_code=503, detail="Booking status could not be saved.")
+        booking = saved_booking
+
+        manage_token = create_visit_manage_token(booking.id, settings)
+        if final_status != "confirmed" or (is_prod and settings.messaging_provider.strip().lower() in {"", "dry_run"}):
+            return {**asdict(booking), "manage_token": manage_token}
 
         messaging = MessagingDispatcher(
             provider=settings.messaging_provider,
@@ -1106,7 +1136,6 @@ def create_app() -> FastAPI:
             gupshup_source_number=settings.gupshup_source_number,
         )
         visit_display = cal_start.strftime("%d %b %Y, %I:%M %p").replace(" 0", " ")
-        manage_token = create_visit_manage_token(booking.id, settings)
         base_url = (
             settings.public_base_url.strip().rstrip("/")
             or str(request.base_url).rstrip("/")
@@ -1461,12 +1490,6 @@ def create_app() -> FastAPI:
             "google_calendar_id": "primary",
         }
 
-    def _booking_prospect_phone(storage: CallStorage, lead_id: str | None) -> str:
-        if not lead_id:
-            return ""
-        lead = next((ld for ld in storage.list_leads() if ld.id == lead_id), None)
-        return lead.caller_phone if lead else ""
-
     @app.get("/api/v1/bookings/{booking_id}")
     def get_single_booking(
         booking_id: str,
@@ -1474,7 +1497,6 @@ def create_app() -> FastAPI:
         storage: StorageDep,
         ctx: SessionCtxDep,
         token: str = Query(default=""),
-        phone_last4: str = Query(default=""),
     ) -> dict[str, Any]:
         booking = storage.get_booking(booking_id)
         if booking is None:
@@ -1482,9 +1504,7 @@ def create_app() -> FastAPI:
         require_visit_manage_access(
             booking_id=booking.id,
             client_id=booking.client_id,
-            prospect_phone=_booking_prospect_phone(storage, booking.lead_id),
             manage_token=token,
-            phone_last4=phone_last4,
             settings=settings,
             ctx=ctx,
         )
@@ -1515,7 +1535,6 @@ def create_app() -> FastAPI:
         storage: StorageDep,
         ctx: SessionCtxDep,
         token: str = Query(default=""),
-        phone_last4: str = Query(default=""),
     ) -> dict[str, Any]:
         existing = storage.get_booking(booking_id)
         if existing is None:
@@ -1523,11 +1542,11 @@ def create_app() -> FastAPI:
         require_visit_manage_access(
             booking_id=existing.id,
             client_id=existing.client_id,
-            prospect_phone=_booking_prospect_phone(storage, existing.lead_id),
             manage_token=token,
-            phone_last4=phone_last4,
             settings=settings,
             ctx=ctx,
+            write=True,
+            staff_only=payload.project_name is not None or payload.confirmation_status in {"confirmed", "completed"},
         )
 
         try:
@@ -1667,7 +1686,9 @@ def create_app() -> FastAPI:
         request: Request,
         payload: DemoTokenRequest,
         settings: SettingsDep,
+        ctx: SessionCtxDep,
     ) -> dict[str, Any]:
+        require_client_access(payload.client_id, settings, ctx)
         allowed, retry_after = demo_rate_limiter.check(
             f"demo:{get_client_ip(request, trust_proxy_headers=settings.trust_proxy_headers)}",
             limit=settings.demo_token_rate_limit_per_min,

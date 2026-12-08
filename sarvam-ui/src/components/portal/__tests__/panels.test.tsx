@@ -152,6 +152,36 @@ describe('Portal Phase 14-21 Panels', () => {
     });
   });
 
+  it('shows every release gate and its explicit evidence state', async () => {
+    const check = { status: 'UNVERIFIED' as const };
+    const gate = {
+      ready: false,
+      status: 'BLOCKED' as const,
+      checks: { frontend_build: false },
+      evidence: { frontend_build: check },
+      blocking_reasons: ['Required CI evidence is missing'],
+    };
+    vi.spyOn(operationsApi, 'listAdminAuditLogs').mockResolvedValue([]);
+    vi.spyOn(operationsApi, 'getReleaseGates').mockResolvedValue({
+      app_env: 'test',
+      auth_mode: 'enforced',
+      release_commit: 'a'.repeat(40),
+      gates: {
+        A: { ...gate, name: 'Gate A', status: 'FAIL' },
+        B: { ...gate, name: 'Gate B' },
+        C: { ...gate, name: 'Gate C' },
+        D: { ...gate, name: 'Gate D' },
+      },
+    });
+    render(<AdminUnitEconomicsPanel mode="audit" onNotify={vi.fn()} />);
+
+    expect(await screen.findByRole('heading', { name: 'Gate D' })).toBeInTheDocument();
+    expect(screen.getByText('FAIL')).toBeInTheDocument();
+    expect(screen.getAllByText('BLOCKED')).toHaveLength(3);
+    expect(screen.getAllByText('UNVERIFIED')).toHaveLength(4);
+    expect(screen.getAllByText('Required CI evidence is missing')).toHaveLength(4);
+  });
+
   it('renders weekly ₹50k pacing and margin alerts in AdminUnitEconomicsPanel', async () => {
     vi.spyOn(operationsApi, 'getAdminUnitEconomics').mockResolvedValue({
       totals: {

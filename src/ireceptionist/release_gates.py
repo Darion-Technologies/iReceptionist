@@ -1,39 +1,87 @@
-"""Phase 35: Non-destructive Release Acceptance Gate evaluator (Gates A-C)."""
+"""Evaluate release gates against operator-supplied verification records."""
 
 from __future__ import annotations
 
+import json
+import re
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from ireceptionist.integrations.pg_pool import (
-    check_pg_health,
-    close_all_pg_pools,
-    pg_connection,
-)
-from ireceptionist.integrations.razorpay_client import is_razorpay_configured
+from ireceptionist.integrations.pg_pool import close_all_pg_pools
 from ireceptionist.settings import AppSettings, get_settings
 
+REQUIREMENTS = {
+    "A": (
+        "Engineering baseline",
+        (
+            "clean_checkout", "locked_dependencies", "tests", "lint", "frontend_typecheck",
+            "frontend_build", "docker_build", "ci_backend", "ci_frontend", "ci_container",
+        ),
+    ),
+    "B": (
+        "Secure demonstration",
+        ("authentication", "tenant_isolation", "original_branding", "secret_scan", "demo_data", "demo_flows"),
+    ),
+    "C": (
+        "Controlled paying pilot",
+        (
+            "live_telephone_call", "calendar_booking", "messaging_scope", "payment_process",
+            "consent", "financial_metering", "measured_provider_costs", "backup_restoration",
+            "monitoring", "human_fallback", "customer_onboarding",
+        ),
+    ),
+    "D": (
+        "General availability",
+        (
+            "pilot_results", "repeatable_deployment", "operational_support", "capacity_benchmarks",
+            "security_remediation", "incident_procedures", "customer_feedback", "commercial_viability",
+        ),
+    ),
+}
+COMMIT_RE = re.compile(r"[a-f0-9]{40}")
+CI_RUN_RE = re.compile(r"https://github\.com/Darion-Technologies/iReceptionist/actions/runs/[1-9][0-9]*")
+MAX_EVIDENCE_BYTES = 256 * 1024
 
-def _check_pg_role_is_least_privilege(dsn: str) -> tuple[bool, str]:
-    if not dsn.strip():
-        return False, "DATABASE_URL not configured"
+
+def _load_evidence(path: Path | None) -> tuple[dict[str, Any], str]:
+    if path is None:
+        return {}, "Release evidence file is not configured"
     try:
-        with pg_connection(dsn) as conn, conn.cursor() as cur:
-            cur.execute(
-                "SELECT current_user, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user"
-            )
-            row = cur.fetchone()
-            if not row:
-                return False, "Could not inspect current database role"
-            username, is_super, bypass_rls = row[0], bool(row[1]), bool(row[2])
-            if is_super or bypass_rls:
-                return (
-                    False,
-                    f"Connected role {username!r} has SUPERUSER/BYPASSRLS; use a role inheriting irecep_app in production",
-                )
-            return True, f"Least-privilege role {username!r} obeys FORCE ROW LEVEL SECURITY"
-    except Exception as exc:  # noqa: BLE001 - diagnostic report
-        return False, f"PostgreSQL connection failed: {type(exc).__name__}"
+        with path.open("rb") as handle:
+            raw = handle.read(MAX_EVIDENCE_BYTES + 1)
+        if len(raw) > MAX_EVIDENCE_BYTES:
+            return {}, "Release evidence file exceeds the size limit"
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            return {}, "Release evidence must be a JSON object keyed by check ID"
+        return parsed, ""
+    except (OSError, ValueError, RecursionError):
+        return {}, "Release evidence could not be read"
+
+
+def _check_record(check: str, record: object, commit: str, now: datetime) -> tuple[dict[str, str], str]:
+    if not isinstance(record, dict):
+        return {"status": "UNVERIFIED"}, "evidence missing"
+    fields = ("status", "commit", "timestamp", "environment", "reference")
+    if any(not isinstance(record.get(key), str) or not record[key].strip() for key in fields):
+        return {"status": "UNVERIFIED"}, "incomplete evidence"
+    if record["commit"] != commit:
+        return {"status": "UNVERIFIED"}, "evidence belongs to a different commit"
+    try:
+        timestamp = datetime.fromisoformat(record["timestamp"])
+    except ValueError:
+        return {"status": "UNVERIFIED"}, "invalid evidence timestamp"
+    if timestamp.utcoffset() is None or timestamp > now:
+        return {"status": "UNVERIFIED"}, "evidence requires a past, timezone-aware timestamp"
+    if check.startswith("ci_") and not (
+        record["environment"] == "github-actions" and CI_RUN_RE.fullmatch(record["reference"])
+    ):
+        return {"status": "UNVERIFIED"}, "GitHub Actions run evidence required"
+    status = record["status"]
+    if status not in {"PASS", "FAIL", "BLOCKED", "UNVERIFIED"}:
+        return {"status": "UNVERIFIED"}, "invalid evidence status"
+    return {key: record[key] for key in fields}, "" if status == "PASS" else status.lower()
 
 
 def evaluate_release_gates(
@@ -41,90 +89,48 @@ def evaluate_release_gates(
     *,
     close_pools: bool = False,
 ) -> dict[str, Any]:
-    """Inspect real runtime configuration and workspace state across Release Gates A, B, and C."""
+    """Fail Gate A without complete evidence and block dependent gates."""
     s = settings or get_settings()
-    root = Path(__file__).resolve().parents[2]
+    commit = s.release_commit.strip().lower()
+    records, file_error = _load_evidence(s.release_evidence_file)
+    commit_ok = bool(COMMIT_RE.fullmatch(commit))
+    now = datetime.now(UTC)
+    gates: dict[str, Any] = {}
+    for gate, (name, required) in REQUIREMENTS.items():
+        reasons = [file_error] if file_error else []
+        if not commit_ok:
+            reasons.append("A full release commit SHA is required")
+        evidence = {}
+        for check in required:
+            report, reason = _check_record(check, records.get(check), commit, now)
+            evidence[check] = report
+            if reason:
+                reasons.append(f"{check}: {reason}")
+        checks = {check: report["status"] == "PASS" for check, report in evidence.items()}
+        if gate == "A":
+            # Local inventory is retained for diagnostics and has no bearing on readiness.
+            root = Path.cwd()
+            checks["migrations_count"] = len(list((root / "migrations").glob("0*.sql")))
+        if gates and not all(previous["ready"] for previous in gates.values()):
+            status = "BLOCKED"
+            reasons.insert(0, "A prerequisite release gate has not passed")
+        elif not reasons:
+            status = "PASS"
+        elif gate == "A" or any(report["status"] == "FAIL" for report in evidence.values()):
+            status = "FAIL"
+        elif any(report["status"] == "BLOCKED" for report in evidence.values()):
+            status = "BLOCKED"
+        else:
+            status = "UNVERIFIED"
+        gates[gate] = {
+            "name": f"Gate {gate} — {name}",
+            "ready": status == "PASS",
+            "status": status,
+            "checks": checks,
+            "evidence": evidence,
+            "blocking_reasons": reasons,
+        }
 
-    migration_files = sorted((root / "migrations").glob("0*.sql"))
-    frontend_dist_ok = (root / "sarvam-ui" / "dist" / "index.html").is_file()
-    ci_exists = (root / ".github" / "workflows" / "ci.yml").is_file()
-    backup_script_exists = (root / "scripts" / "backup_restore_verify.py").is_file()
-
-    secret_ok = len(s.auth_session_secret.strip()) >= 24
-    pg_ok = bool(s.database_url.strip()) and check_pg_health(s.database_url)
-    rls_role_ok, rls_detail = (
-        _check_pg_role_is_least_privilege(s.database_url)
-        if pg_ok
-        else (False, "PostgreSQL unavailable")
-    )
-
-    has_telephony = bool(s.plivo_auth_token.strip() or s.exotel_api_token.strip())
-    has_livekit = bool(
-        s.livekit_url.strip()
-        and s.livekit_api_key.strip()
-        and s.livekit_api_secret.strip()
-        and s.livekit_sip_trunk_uri.strip()
-    )
-    has_speech = bool(
-        (s.sarvam_api_key.strip() or s.deepgram_api_key.strip())
-        and (s.groq_api_key.strip() or s.openai_api_key.strip())
-    )
-    has_messaging = s.messaging_provider.lower() != "dry_run" and bool(
-        s.twilio_account_sid.strip() or s.gupshup_api_key.strip()
-    )
-    has_razorpay = is_razorpay_configured(s) and bool(s.razorpay_webhook_secret.strip())
-    has_google_oauth = bool(
-        s.google_oauth_client_id.strip() and s.google_oauth_client_secret.strip()
-    )
-    prod_flags_ok = s.app_env.lower() == "production" and s.auth_mode.lower() == "enforced"
-
-    gate_a = {
-        "name": "Gate A — Engineering Baseline",
-        "ready": bool(
-            len(migration_files) >= 9 and frontend_dist_ok and ci_exists and backup_script_exists
-        ),
-        "checks": {
-            "migrations_count": len(migration_files),
-            "frontend_dist_built": frontend_dist_ok,
-            "ci_workflow_present": ci_exists,
-            "backup_script_present": backup_script_exists,
-        },
-    }
-
-    gate_b = {
-        "name": "Gate B — Secure Demonstration",
-        "ready": bool(gate_a["ready"] and frontend_dist_ok),
-        "checks": {
-            "session_secret_configured": secret_ok,
-            "postgres_connected": pg_ok,
-            "least_privilege_rls_role": rls_role_ok,
-            "rls_role_detail": rls_detail,
-        },
-    }
-
-    pilot_checks = {
-        "app_env_production_and_auth_enforced": prod_flags_ok,
-        "session_secret_strong": secret_ok,
-        "postgres_healthy": pg_ok,
-        "least_privilege_rls_role": rls_role_ok,
-        "telephony_webhook_secret_configured": has_telephony,
-        "livekit_sip_configured": has_livekit,
-        "speech_and_llm_configured": has_speech,
-        "google_oauth_configured": has_google_oauth,
-        "live_messaging_configured": has_messaging,
-        "razorpay_webhook_ready": has_razorpay,
-        "public_base_url_configured": bool(s.public_base_url.strip().startswith("https://")),
-    }
-    gate_c = {
-        "name": "Gate C — Controlled Paying Pilot",
-        "ready": all(pilot_checks.values()),
-        "checks": pilot_checks,
-        "rls_role_detail": rls_detail,
-    }
     if close_pools:
         close_all_pg_pools()
-    return {
-        "app_env": s.app_env,
-        "auth_mode": s.auth_mode,
-        "gates": {"A": gate_a, "B": gate_b, "C": gate_c},
-    }
+    return {"app_env": s.app_env, "auth_mode": s.auth_mode, "release_commit": commit, "gates": gates}

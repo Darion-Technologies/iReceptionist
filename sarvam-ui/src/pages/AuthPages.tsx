@@ -14,10 +14,20 @@ function GoogleGIcon() {
   );
 }
 
+function localNextPath(value: string | null): string | null {
+  if (!value?.startsWith('/')) return null;
+  try {
+    const url = new URL(value, window.location.origin);
+    return url.origin === window.location.origin ? url.pathname + url.search + url.hash : null;
+  } catch {
+    return null;
+  }
+}
+
 export function LoginPage() {
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
-  const nextPath = searchParams.get('next') || '';
+  const nextPath = localNextPath(searchParams.get('next'));
   const urlError = searchParams.get('auth_error');
 
   const [email, setEmail] = useState('');
@@ -34,7 +44,7 @@ export function LoginPage() {
         method: 'POST',
         body: JSON.stringify({ email, password }),
       });
-      navigate(nextPath && nextPath.startsWith('/') ? nextPath : res.redirect_to);
+      navigate(nextPath ?? res.redirect_to);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to sign in.');
     } finally {
@@ -45,7 +55,7 @@ export function LoginPage() {
   const handleGoogleLogin = async () => {
     setErrorMsg(null);
     try {
-      const target = nextPath && nextPath.startsWith('/') ? nextPath : '/client';
+      const target = nextPath ?? '/client';
       const res = await apiFetch<{ auth_url: string | null; detail?: string }>(
         `/api/v1/auth/google/start?mode=json&next_path=${encodeURIComponent(target)}`
       );
@@ -182,7 +192,7 @@ export function SignupPage() {
           city,
         }),
       });
-      navigate(res.redirect_to, { state: { devOtpPreview: res.dev_otp_preview || '' } });
+      navigate(res.redirect_to, { state: { devOtpPreview: import.meta.env.DEV ? (res.dev_otp_preview || '') : '' } });
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Signup failed.');
     } finally {
@@ -373,7 +383,7 @@ export function InviteAcceptPage() {
           body: JSON.stringify({ full_name: fullName, phone, password }),
         }
       );
-      navigate(res.redirect_to, { state: { devOtpPreview: res.dev_otp_preview || '' } });
+      navigate(res.redirect_to, { state: { devOtpPreview: import.meta.env.DEV ? (res.dev_otp_preview || '') : '' } });
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not accept invite.');
     }
@@ -485,13 +495,21 @@ export function AccountPage() {
   };
 
   const handleRevokeOthers = async () => {
-    await apiFetch('/api/v1/auth/sessions/revoke-others', { method: 'POST' });
-    setNotice('Signed out all other active devices.');
+    try {
+      await apiFetch('/api/v1/auth/sessions/revoke-others', { method: 'POST' });
+      setNotice('Signed out all other active devices.');
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : 'Unable to sign out other devices.');
+    }
   };
 
   const handleLogout = async () => {
-    await apiFetch('/api/v1/auth/logout', { method: 'POST' });
-    navigate('/login');
+    try {
+      await apiFetch('/api/v1/auth/logout', { method: 'POST' });
+      navigate('/login', { replace: true });
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : 'Unable to sign out.');
+    }
   };
 
   return (
@@ -746,9 +764,10 @@ export function VerifyMobilePage() {
   const navigate = useNavigate();
   const location = useLocation();
   const [searchParams] = useSearchParams();
-  const nextPath = searchParams.get('next') || '';
-  const initialPreview =
-    ((location.state as { devOtpPreview?: string } | null)?.devOtpPreview ?? '').trim();
+  const nextPath = localNextPath(searchParams.get('next'));
+  const initialPreview = import.meta.env.DEV
+    ? ((location.state as { devOtpPreview?: string } | null)?.devOtpPreview ?? '').trim()
+    : '';
 
   const [phone, setPhone] = useState('');
   const [otp, setOtp] = useState('');
@@ -794,10 +813,10 @@ export function VerifyMobilePage() {
         { method: 'POST', body: JSON.stringify({ phone }) }
       );
       setPhone(res.phone);
-      if (res.dev_otp_preview) {
+      if (import.meta.env.DEV && res.dev_otp_preview) {
         setDevPreview(res.dev_otp_preview);
       }
-      setNotice(`Verification code dispatched to ${res.phone}.`);
+      setNotice(res.sent ? `Verification code sent to ${res.phone}.` : 'Verification code was not sent.');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to send OTP.');
     } finally {
@@ -814,7 +833,7 @@ export function VerifyMobilePage() {
         '/api/v1/auth/mobile/verify-otp',
         { method: 'POST', body: JSON.stringify({ otp }) }
       );
-      navigate(nextPath && nextPath.startsWith('/') ? nextPath : res.redirect_to);
+      navigate(nextPath ?? res.redirect_to);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Invalid verification code.');
     } finally {

@@ -66,7 +66,7 @@ def _setup_app(
 
 
 def test_webhook_signatures_and_demo_rate_limit(tmp_path: Path) -> None:
-    app, *_ = _setup_app(
+    app, _, auth, _ = _setup_app(
         tmp_path,
         auth_mode="enforced",
         plivo_auth_token="plivo-secret-123",
@@ -84,14 +84,15 @@ def test_webhook_signatures_and_demo_rate_limit(tmp_path: Path) -> None:
     assert bad_plivo.status_code == 401
 
     nonce = "nonce-999"
-    req_url = "http://testserver/telephony/plivo/inbound"
+    req_url = "http://testserver/telephony/plivo/inbound?source=controlled"
+    signed_callback = f"{req_url}.CallUUIDu1DirectioninboundFrom+919900112233To+914012345678.{nonce}"
     sig = base64.b64encode(
-        hmac.new(b"plivo-secret-123", f"{req_url}{nonce}".encode(), hashlib.sha256).digest()
+        hmac.new(b"plivo-secret-123", signed_callback.encode(), hashlib.sha256).digest()
     ).decode("ascii")
     ok_plivo = client.post(
-        "/telephony/plivo/inbound",
-        headers={"X-Plivo-Signature-V2": sig, "X-Plivo-Signature-V2-Nonce": nonce},
-        data={"From": "+919900112233", "To": "+914012345678", "CallUUID": "u1"},
+        "/telephony/plivo/inbound?source=controlled",
+        headers={"X-Plivo-Signature-V3": sig, "X-Plivo-Signature-V3-Nonce": nonce},
+        data={"From": "+919900112233", "To": "+914012345678", "CallUUID": "u1", "Direction": "inbound"},
     )
     assert ok_plivo.status_code == 200
     assert "<User>sip:darion@sip.livekit.cloud</User>" in ok_plivo.text
@@ -114,6 +115,13 @@ def test_webhook_signatures_and_demo_rate_limit(tmp_path: Path) -> None:
     assert ok_exo.status_code == 200
 
     # /api/v1/demo/token rate limit: 2 allowed, 3rd returns 429
+    assert client.post("/api/v1/demo/token", json={"client_id": "darion_demo_realty"}).status_code == 401
+    operator = auth.create_user(
+        email="operator@example.test", password="ControlledFixture42!", full_name="Operator",
+        global_role="superadmin",
+    )
+    session, _ = auth.create_session(user_id=operator.id)
+    client.headers["Authorization"] = f"Bearer {session}"
     r1 = client.post("/api/v1/demo/token", json={"client_id": "darion_demo_realty"})
     r2 = client.post("/api/v1/demo/token", json={"client_id": "darion_demo_realty"})
     r3 = client.post("/api/v1/demo/token", json={"client_id": "darion_demo_realty"})
@@ -123,7 +131,7 @@ def test_webhook_signatures_and_demo_rate_limit(tmp_path: Path) -> None:
     assert "Retry-After" in r3.headers
 
 
-def test_visit_manage_token_phone_last4_and_password_reset(tmp_path: Path) -> None:
+def test_visit_manage_token_and_password_reset(tmp_path: Path) -> None:
     app, _, auth_store, _ = _setup_app(tmp_path, auth_mode="enforced")
     client = TestClient(app)
 
@@ -144,16 +152,15 @@ def test_visit_manage_token_phone_last4_and_password_reset(tmp_path: Path) -> No
     assert manage_token.startswith("v2.")
     assert client.get(f"/api/v1/bookings/{bk_id}?token={manage_token}tamper").status_code == 401
 
-    # Unauthenticated without token or phone_last4 blocked
+    # Anonymous management requires the issued credential.
     assert client.get(f"/api/v1/bookings/{bk_id}").status_code == 401
     assert client.get(f"/api/v1/bookings/{bk_id}?phone_last4=0000").status_code == 401
 
-    # Valid manage_token OR valid phone_last4 unlocks read & patch
     assert client.get(f"/api/v1/bookings/{bk_id}?token={manage_token}").status_code == 200
     assert (
         client.patch(
-            f"/api/v1/bookings/{bk_id}?phone_last4=6454",
-            json={"confirmation_status": "confirmed"},
+            f"/api/v1/bookings/{bk_id}?token={manage_token}",
+            json={"confirmation_status": "cancelled"},
         ).status_code
         == 200
     )
@@ -286,7 +293,7 @@ def test_fail_closed_webhooks_production_guard_and_rate_limits(tmp_path: Path) -
             AppSettings(app_env="production", auth_mode="open", database_url="")
         )
 
-    app, _, _, _ = _setup_app(
+    app, _, auth, _ = _setup_app(
         tmp_path,
         auth_mode="enforced",
         plivo_auth_token="",
@@ -302,6 +309,12 @@ def test_fail_closed_webhooks_production_guard_and_rate_limits(tmp_path: Path) -
     assert client.post("/api/v1/billing/webhooks/razorpay", content=b"{}").status_code == 503
 
     # Spoofing X-Forwarded-For does NOT bypass rate limit when trust_proxy_headers=False
+    operator = auth.create_user(
+        email="operator@example.test", password="ControlledFixture42!", full_name="Operator",
+        global_role="superadmin",
+    )
+    session, _ = auth.create_session(user_id=operator.id)
+    client.headers["Authorization"] = f"Bearer {session}"
     r1 = client.post(
         "/api/v1/demo/token",
         headers={"X-Forwarded-For": "1.1.1.1"},

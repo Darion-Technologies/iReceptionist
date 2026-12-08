@@ -294,12 +294,29 @@ def test_rbac_authoritative_call_duration_and_webhook_dedup(tmp_path: Path) -> N
     ).status_code == 403
 
     # Razorpay webhook replay deduplication
+    from datetime import datetime
+    from decimal import Decimal
+
+    billing_store.attach_razorpay_subscription(
+        client_id="darion_demo_realty", customer_id="cust_1", subscription_id="sub_1",
+    )
+    issued = billing_store.create_invoice(client_id="darion_demo_realty", subtotal_inr=4999)
     wh_body = json.dumps(
         {
             "event": "subscription.charged",
+            "created_at": 1770000000,
             "payload": {
-                "subscription": {"entity": {"id": "sub_1", "notes": {"client_id": "darion_demo_realty"}}},
-                "payment": {"entity": {"id": "pay_unique_1"}},
+                "subscription": {"entity": {
+                    "id": "sub_1",
+                    "current_start": int(datetime.fromisoformat(issued.period_start + "T00:00:00+00:00").timestamp()),
+                    "current_end": int(datetime.fromisoformat(issued.period_end + "T00:00:00+00:00").timestamp()),
+                }},
+                "payment": {"entity": {
+                    "id": "pay_unique_1",
+                    "amount": int(Decimal(str(issued.total_inr)) * 100),
+                    "status": "captured",
+                    "currency": "INR",
+                }},
             },
         }
     ).encode("utf-8")
@@ -317,6 +334,7 @@ def test_rbac_authoritative_call_duration_and_webhook_dedup(tmp_path: Path) -> N
     assert first.status_code == 200 and first.json().get("duplicate") is not True
     assert second.status_code == 200 and second.json().get("duplicate") is True
     assert len(billing_store.list_invoices("darion_demo_realty")) == 1
+    assert billing_store.get_invoice(issued.id).status == "paid"
 
 
 def test_visit_manage_token_expiry_and_production_secret_length() -> None:

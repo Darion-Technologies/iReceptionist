@@ -1,0 +1,2 @@
+sha256:90b21e7fd1a0552bf197468117582b68cf4019cbadf4aa5b2393a26ef5def5b9 appuser
+Non-root runtime, packaged frontend and installed application verified

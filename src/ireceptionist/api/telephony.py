@@ -5,6 +5,8 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+from collections.abc import Mapping
+from urllib.parse import parse_qs, unquote, urlsplit
 from xml.sax.saxutils import escape
 
 
@@ -14,17 +16,26 @@ def verify_plivo_signature(
     nonce: str,
     signature: str,
     auth_token: str,
+    form: Mapping[str, str],
 ) -> bool:
-    """Verify Plivo Signature V2 header (`HMAC-SHA256(auth_token, url + nonce)`)."""
+    """Verify a Plivo V3 POST with the canonical URL and complete form."""
     if not (auth_token and nonce and signature and request_url):
         return False
+    url = urlsplit(request_url)
+    query = parse_qs(url.query, keep_blank_values=True)
+    canonical = f"{url.scheme}://{url.netloc}{unquote(url.path)}"
+    if query or form:
+        canonical += "?" + "&".join(f"{name}={query[name][0]}" for name in sorted(query))
+    if query and form:
+        canonical += "."
+    canonical += "".join(f"{name}{form[name]}" for name in sorted(form))
     digest = hmac.new(
         auth_token.encode("utf-8"),
-        f"{request_url}{nonce}".encode(),
+        f"{canonical}.{nonce}".encode(),
         hashlib.sha256,
     ).digest()
-    expected = base64.b64encode(digest).decode("ascii")
-    return hmac.compare_digest(expected, signature.strip())
+    expected = base64.b64encode(digest)
+    return any(hmac.compare_digest(expected, token.strip().encode()) for token in signature.split(","))
 
 
 def verify_exotel_signature(

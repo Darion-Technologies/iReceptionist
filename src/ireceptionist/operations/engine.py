@@ -23,6 +23,18 @@ from ireceptionist.operations.storage import (
 from ireceptionist.settings import AppSettings
 
 _LOGGER = logging.getLogger(__name__)
+_STAFF_NOTIFICATION_WORKFLOWS = frozenset(
+    {"human_escalation", "complaint_routing", "booking_reconciliation"}
+)
+_MESSAGING_WORKFLOWS = _STAFF_NOTIFICATION_WORKFLOWS | {
+    "missed_call_callback",
+    "nurture_followup",
+    "reschedule_recovery",
+    "customer_onboarding",
+    "feedback_collection",
+    "quotation_request",
+    "payment_reminder",
+}
 
 
 def _dispatcher_for_settings(settings: AppSettings) -> MessagingDispatcher:
@@ -219,12 +231,35 @@ async def execute_due_workflows(
     ref_now = reference_now or datetime.now(UTC)
     claimed = ops_storage.claim_due_workflows(client_id=client_id, limit=limit, reference_now=ref_now)
     msg_client = dispatcher or _dispatcher_for_settings(settings)
+    production = settings.app_env.strip().lower() == "production"
+    configured_provider = settings.messaging_provider.strip().lower()
 
     completed = 0
     retried = 0
     dead_lettered = 0
+    blocked = 0
 
     for wf in claimed:
+        cfg = (config_by_client or {}).get(wf.client_id)
+        staff_recipient = cfg.agency.failover_agent_phone.strip() if cfg is not None else ""
+        if production and wf.workflow_type in _MESSAGING_WORKFLOWS:
+            if configured_provider == "dry_run":
+                block_reason = "production_messaging_provider_required"
+            elif wf.workflow_type not in _STAFF_NOTIFICATION_WORKFLOWS or not staff_recipient:
+                block_reason = "verified_recipient_consent_required"
+            else:
+                block_reason = ""
+            if block_reason:
+                ops_storage.transition_workflow(
+                    client_id=wf.client_id,
+                    workflow_id=wf.id,
+                    new_state="paused",
+                    reason=block_reason,
+                    last_error=block_reason,
+                )
+                blocked += 1
+                continue
+
         if wf.opportunity_id:
             ops_storage.update_opportunity(
                 client_id=wf.client_id,
@@ -252,65 +287,19 @@ async def execute_due_workflows(
                 payload.get("recipient_phone") or payload.get("customer_phone") or ""
             ).strip()
             summary = str(payload.get("message_summary") or f"Action {wf.workflow_type}").strip()
-
-            cfg = (config_by_client or {}).get(wf.client_id)
-            if not recipient and cfg is not None:
-                recipient = cfg.agency.failover_agent_phone
-
-            # Production guardrail: never silently fake messaging completion if provider fails or is dry_run in prod
-            accepted = False
-            provider_used = settings.messaging_provider
-            if wf.workflow_type in {
-                "missed_call_callback",
-                "nurture_followup",
-                "reschedule_recovery",
-                "customer_onboarding",
-                "feedback_collection",
-                "quotation_request",
-                "payment_reminder",
-                "human_escalation",
-                "complaint_routing",
-                "booking_reconciliation",
-            }:
-                if not recipient:
-                    raise RuntimeError("No target recipient phone available for outbound action.")
-                accepted = await msg_client.send_system_alert(
-                    recipient_phone=recipient,
-                    message=summary,
-                )
-                if not accepted:
-                    raise RuntimeError(f"Messaging provider {provider_used!r} rejected dispatch.")
-            else:
-                accepted = True
-                provider_used = "internal_engine"
-
-            ops_storage.transition_workflow(
-                client_id=wf.client_id,
-                workflow_id=wf.id,
-                new_state="completed",
-                reason="execution_dispatched",
-                increment_attempt=True,
-                last_error="",
+            if wf.workflow_type not in _MESSAGING_WORKFLOWS:
+                raise RuntimeError("Workflow has no execution handler.")
+            if production or not recipient:
+                recipient = staff_recipient
+            if not recipient:
+                raise RuntimeError("No target recipient phone available for outbound action.")
+            dispatch_result = await msg_client.send_system_alert(
+                recipient_phone=recipient,
+                message=summary,
             )
-            if accepted:
-                # Explicitly record only provider_accepted (or dry_run low-confidence) -> NEVER 'recovered'!
-                is_dry_run = provider_used == "dry_run"
-                ops_storage.record_outcome_evidence(
-                    client_id=wf.client_id,
-                    opportunity_id=wf.opportunity_id,
-                    workflow_run_id=wf.id,
-                    stage="provider_accepted",
-                    evidence_source="provider_webhook" if not is_dry_run else "policy_engine",
-                    confidence="low" if is_dry_run else "medium",
-                    attribution_key=f"accepted:{wf.id}",
-                    provenance={
-                        "provider": provider_used,
-                        "dry_run": is_dry_run,
-                        "recipient": recipient,
-                    },
-                )
-            completed += 1
-        except Exception as exc:  # noqa: BLE001 - durable workflow retry & dead-letter boundary
+            if not dispatch_result or not dispatch_result.delivered:
+                raise RuntimeError(f"Messaging provider {configured_provider!r} rejected dispatch.")
+        except Exception as exc:  # noqa: BLE001 - retry only when execution did not report acceptance
             _LOGGER.warning("Workflow %s attempt failed: %s", wf.id, exc)
             next_attempt = wf.attempt_count + 1
             if next_attempt >= wf.max_attempts:
@@ -343,12 +332,42 @@ async def execute_due_workflows(
                     scheduled_for=ref_now + timedelta(minutes=backoff_minutes),
                 )
                 retried += 1
+            continue
+
+        is_dry_run = dispatch_result.provider == "dry_run"
+        try:
+            ops_storage.transition_workflow(
+                client_id=wf.client_id,
+                workflow_id=wf.id,
+                new_state="completed",
+                reason="execution_simulated" if is_dry_run else "execution_dispatched",
+                increment_attempt=True,
+                last_error="",
+            )
+            if not is_dry_run:
+                ops_storage.record_outcome_evidence(
+                    client_id=wf.client_id,
+                    opportunity_id=wf.opportunity_id,
+                    workflow_run_id=wf.id,
+                    stage="provider_accepted",
+                    evidence_source="provider_response",
+                    confidence="medium",
+                    attribution_key=f"accepted:{wf.id}",
+                    provenance={
+                        "provider": dispatch_result.provider,
+                        "channel": dispatch_result.channel,
+                    },
+                )
+            completed += 1
+        except Exception:
+            _LOGGER.exception("Could not persist workflow %s after dispatch. Reconciliation is required.", wf.id)
 
     return {
         "claimed": len(claimed),
         "completed": completed,
         "retried": retried,
         "dead_lettered": dead_lettered,
+        "blocked": blocked,
     }
 
 
@@ -368,8 +387,12 @@ def record_verified_outcome(
     """Persist independent outcome evidence; validates tenant ownership when IDs are supplied."""
     if opportunity_id and ops_storage.get_opportunity(client_id, opportunity_id) is None:
         raise ValueError("Opportunity does not belong to this tenant.")
-    if workflow_run_id and ops_storage.get_workflow_run(client_id, workflow_run_id) is None:
-        raise ValueError("Workflow run does not belong to this tenant.")
+    if workflow_run_id:
+        workflow = ops_storage.get_workflow_run(client_id, workflow_run_id)
+        if workflow is None:
+            raise ValueError("Workflow run does not belong to this tenant.")
+        if opportunity_id and workflow.opportunity_id != opportunity_id:
+            raise ValueError("Workflow run is linked to a different opportunity.")
     return ops_storage.record_outcome_evidence(
         client_id=client_id,
         opportunity_id=opportunity_id,

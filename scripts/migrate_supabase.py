@@ -1,78 +1,88 @@
-"""Apply all schema migrations (`001`..`010`) cleanly to Supabase PostgreSQL."""
+"""Apply immutable schema migrations atomically using a PostgreSQL migration role."""
 
 from __future__ import annotations
 
 import argparse
+import hashlib
+import os
 import sys
 from pathlib import Path
 from urllib.parse import urlparse
 
 import psycopg
 
-from ireceptionist.config.loader import sync_yaml_tenants_to_db
-from ireceptionist.integrations.auth_storage import AuthStorage
-from ireceptionist.settings import get_settings
+MIGRATION_LOCK_ID = 438860911
+MIGRATIONS_DIR = Path(__file__).resolve().parents[1] / "migrations"
+
+
+def apply_migrations(dsn: str, files: list[Path], *, require_tls: bool) -> list[str]:
+    """Lock and apply all pending migrations, recording each checksum in the same transaction."""
+    applied: list[str] = []
+    options = {"sslmode": "require"} if require_tls and "sslmode=" not in dsn.lower() else {}
+    with psycopg.connect(dsn, connect_timeout=15, **options) as conn:
+        conn.execute("SELECT pg_advisory_xact_lock(%s)", (MIGRATION_LOCK_ID,))
+        conn.execute("CREATE SCHEMA IF NOT EXISTS irecep_migrations")
+        conn.execute("REVOKE ALL ON SCHEMA irecep_migrations FROM PUBLIC")
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS irecep_migrations.applied (
+                filename text PRIMARY KEY,
+                sha256 text NOT NULL,
+                applied_at timestamptz NOT NULL DEFAULT now()
+            )
+            """
+        )
+        previous = dict(conn.execute("SELECT filename, sha256 FROM irecep_migrations.applied"))
+        for migration in files:
+            content = migration.read_bytes()
+            digest = hashlib.sha256(content).hexdigest()
+            if migration.name in previous:
+                if previous[migration.name] != digest:
+                    raise RuntimeError(f"Previously applied migration changed: {migration.name}")
+                continue
+            conn.execute(content.decode("utf-8"), prepare=False)
+            conn.execute(
+                "INSERT INTO irecep_migrations.applied (filename, sha256) VALUES (%s, %s)",
+                (migration.name, digest),
+            )
+            applied.append(migration.name)
+    return applied
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Migrate iReceptionist schema to Supabase PostgreSQL")
-    parser.add_argument(
-        "--allow-local",
-        action="store_true",
-        help="Allow migrating a non-Supabase host in DATABASE_URL",
-    )
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--allow-local", action="store_true", help="Allow an explicitly named non-Supabase host")
     args = parser.parse_args()
 
-    settings = get_settings()
-    dsn = settings.database_url.strip()
+    dsn = os.environ.get("MIGRATION_DATABASE_URL", "").strip()
     if not dsn.startswith(("postgresql://", "postgres://")):
-        print("ERROR: DATABASE_URL must be a valid PostgreSQL/Supabase connection string.", file=sys.stderr)
+        print("MIGRATION_DATABASE_URL must name the PostgreSQL migration role.", file=sys.stderr)
         return 1
 
     host = (urlparse(dsn).hostname or "").lower()
     is_supabase = host.endswith((".supabase.co", ".supabase.com"))
-    if not is_supabase and not args.allow_local:
-        print(
-            f"ERROR: DATABASE_URL host '{host}' is not Supabase (*.supabase.co / *.supabase.com). "
-            "Update DATABASE_URL in .env to your Supabase Postgres URI and retry.",
-            file=sys.stderr,
-        )
+    if not host or (not is_supabase and not args.allow_local):
+        print("A Supabase hostname or explicit --allow-local is required.", file=sys.stderr)
         return 1
 
-    mig_files = sorted(Path("migrations").glob("0*.sql"))
-    if not mig_files:
-        print("ERROR: No migration files found in migrations/.", file=sys.stderr)
+    files = sorted(MIGRATIONS_DIR.glob("0*.sql"))
+    if not files:
+        print("No numbered migration files found.", file=sys.stderr)
         return 1
 
-    conn_kwargs: dict[str, str] = {"connect_timeout": "15"}
-    if is_supabase and "sslmode=" not in dsn.lower():
-        conn_kwargs["sslmode"] = "require"
+    try:
+        applied = apply_migrations(dsn, files, require_tls=is_supabase)
+    except (psycopg.Error, OSError, RuntimeError) as error:
+        print(f"Migration rolled back ({type(error).__name__}).", file=sys.stderr)
+        if isinstance(error, RuntimeError):
+            print(str(error), file=sys.stderr)
+        return 1
 
-    with psycopg.connect(dsn, **conn_kwargs) as conn:
-        for mig in mig_files:
-            sql = mig.read_text(encoding="utf-8")
-            conn.execute(sql)
-            conn.commit()
-            print(f"Applied {mig.name}")
-
-    synced = sync_yaml_tenants_to_db(settings.client_configs_dir, dsn, only_if_empty=True)
-    if settings.bootstrap_superadmin_email and settings.bootstrap_superadmin_password:
-        AuthStorage(database_url=dsn).ensure_bootstrap_superadmin(
-            settings.bootstrap_superadmin_email,
-            settings.bootstrap_superadmin_password,
-        )
-
-    with psycopg.connect(dsn, **conn_kwargs) as conn, conn.cursor() as cur:
-        cur.execute("SELECT tablename FROM pg_tables WHERE schemaname = 'public' ORDER BY tablename")
-        tables = [r[0] for r in cur.fetchall()]
-        cur.execute("SELECT count(*) FROM tenants")
-        tenants_count = cur.fetchone()[0]
-        cur.execute("SELECT count(*) FROM users")
-        users_count = cur.fetchone()[0]
-
-    print(f"Supabase ready: host={host} tables={len(tables)} tenants={tenants_count} users={users_count} newly_synced={synced}")
+    for migration in applied:
+        print(f"Applied {migration}")
+    print(f"Committed {len(applied)} migrations.")
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.exit(main())

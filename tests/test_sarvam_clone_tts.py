@@ -111,7 +111,7 @@ async def test_cloned_voice_stream_emits_audio_and_ends_segment() -> None:
 
 
 @pytest.mark.asyncio
-async def test_cloned_voice_stream_clean_close_without_final_still_ends_segment() -> None:
+async def test_cloned_voice_stream_clean_close_before_final_reports_failure() -> None:
     fake_ws = _FakeWS(
         [aiohttp.WSMessage(aiohttp.WSMsgType.CLOSE, 1000, "")],
         close_code=1000,
@@ -126,9 +126,13 @@ async def test_cloned_voice_stream_clean_close_without_final_still_ends_segment(
     stream._input_ch.close()
 
     emitter = _FakeEmitter()
-    await stream._run(emitter)  # type: ignore[arg-type]
+    with pytest.raises(APIConnectionError, match="before synthesis completed"):
+        await stream._run(emitter)  # type: ignore[arg-type]
 
-    assert emitter.segments_ended == 1
+    assert emitter.segments_ended == 0
+    assert emitter.input_ended is True
+    assert fake_ws.closed is True
+    assert not tts._open_ws_ids
     await tts.aclose()
 
 

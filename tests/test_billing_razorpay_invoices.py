@@ -6,6 +6,8 @@ import hashlib
 import hmac
 import json
 import shutil
+from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -95,9 +97,19 @@ def test_razorpay_checkout_webhook_and_gst_invoice(tmp_path: Path) -> None:
     charged_payload = json.dumps(
         {
             "event": "subscription.charged",
+            "created_at": 1770000000,
             "payload": {
-                "subscription": {"entity": {"id": sub_id, "notes": {"client_id": cid}}},
-                "payment": {"entity": {"id": "pay_RzpTest12345"}},
+                "subscription": {"entity": {
+                    "id": sub_id,
+                    "current_start": int(datetime.fromisoformat(inv["period_start"] + "T00:00:00+00:00").timestamp()),
+                    "current_end": int(datetime.fromisoformat(inv["period_end"] + "T00:00:00+00:00").timestamp()),
+                }},
+                "payment": {"entity": {
+                    "id": "pay_RzpTest12345",
+                    "amount": int(Decimal(str(inv["total_inr"])) * 100),
+                    "status": "captured",
+                    "currency": "INR",
+                }},
             },
         }
     ).encode("utf-8")
@@ -127,6 +139,7 @@ def test_razorpay_checkout_webhook_and_gst_invoice(tmp_path: Path) -> None:
     halted_payload = json.dumps(
         {
             "event": "subscription.halted",
+            "created_at": 1770000001,
             "payload": {"subscription": {"entity": {"id": sub_id}}},
         }
     ).encode("utf-8")

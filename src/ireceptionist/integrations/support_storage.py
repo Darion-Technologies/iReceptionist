@@ -232,7 +232,7 @@ class SupportStorage:
                 pg_connection(
                     self._database_url,
                     row_factory=dict_row,
-                    tenant_id=client_id or "*",
+                    tenant_id=client_id, system=client_id is None,
                 ) as conn,
                 conn.cursor() as cur,
             ):
@@ -268,7 +268,7 @@ class SupportStorage:
                 pg_connection(
                     self._database_url,
                     row_factory=dict_row,
-                    tenant_id="*",
+                    system=True,
                 ) as conn,
                 conn.cursor() as cur,
             ):

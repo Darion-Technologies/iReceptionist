@@ -2,14 +2,14 @@ name: CI
 
 on:
   push:
-    branches: [main, master]
+    branches: [main, master, codex/project-blackbox]
   pull_request:
     branches: [main, master]
 
 jobs:
   backend:
     name: Backend Lint, Unit & PostgreSQL Integration
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     services:
       postgres:
         image: postgres:16
@@ -26,6 +26,7 @@ jobs:
           --health-retries=10
 
     env:
+      APP_ENV: test
       DATABASE_URL: postgresql://ireceptionist:ci_test_password@127.0.0.1:5432/ireceptionist_ci
       PGPASSWORD: ci_test_password
 
@@ -36,28 +37,30 @@ jobs:
         uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
+          version: "0.12.10"
 
       - name: Set up Python & install locked dependencies
-        run: uv sync --frozen --extra dev
+        run: uv sync --locked --python 3.12 --group dev
 
       - name: Install PostgreSQL client tools
-        run: sudo apt-get update && sudo apt-get install -y postgresql-client
-
-      - name: Apply SQL migrations 001-005
         run: |
-          for f in migrations/0*.sql; do
-            echo "Applying $f"
-            psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f "$f"
-          done
+          sudo apt-get update && sudo apt-get install -y postgresql-client-16
+          echo "/usr/lib/postgresql/16/bin" >> "$GITHUB_PATH"
+
+      - name: Apply all numbered SQL migrations
+        run: MIGRATION_DATABASE_URL="$DATABASE_URL" uv run --locked python scripts/migrate_supabase.py --allow-local
 
       - name: Run Ruff lint checks
-        run: uv run ruff check src tests
+        run: uv run --locked ruff check src tests
 
       - name: Run Pytest suite (with live PostgreSQL RLS & pooled storage)
-        run: uv run pytest -v
+        run: uv run --locked pytest -v
 
-      - name: Verify pg_dump and pg_restore integrity
-        run: uv run python scripts/backup_restore_verify.py
+      - name: Restore a backup into an isolated CI database
+        run: |
+          createdb --maintenance-db="$DATABASE_URL" ireceptionist_ci_restore
+          uv run --locked python scripts/backup_restore_verify.py \
+            --restore-dsn postgresql://ireceptionist@127.0.0.1:5432/ireceptionist_ci_restore
 
   frontend:
     name: Frontend Typecheck & Vite Build

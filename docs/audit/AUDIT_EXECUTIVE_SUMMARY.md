@@ -1,0 +1,7 @@
+# Project Blackbox executive summary
+
+**REJECTED — Critical defects prevent deployment.** The audit began at `2ed03783d068866303d42b4cc2b074cc6e77e681`. Candidate code is prepared on `codex/project-blackbox`. The initial local audit is identified by its [source manifest](evidence/source-manifest.sha256). Required CI has no successful result for a final release commit.
+
+The 76-test backend suite passed against disposable PostgreSQL 16, as did locked installation and Ruff. Strict frontend typecheck, all 6 frontend tests, the Vite build, 11 Chromium checks and the local Docker build and non-root image smoke check passed. The populated PostgreSQL upgrade and actual restore passed and preserved tenant scoping and invoice totals. The [regression report](REGRESSION_REPORT.md), [restore report](DISASTER_RECOVERY_REPORT.md) and [infrastructure audit](INFRASTRUCTURE_AUDIT.md) record those results.
+
+The primary release blockers are provider-side validation of Plivo V3 and an authoritative call lifecycle, a real human fallback, durable provider dispatch reconciliation, revocable consent before customer outreach, verified provider billing and Calendar journeys, and complete staged security/operations evidence. Customer outreach remains paused by a production guard. Controlled laboratory results do not provide a provider certification or a commercial revenue claim. [Release gates](RELEASE_GATE_EVIDENCE.md), [defect register](DEFECT_REGISTER.md)

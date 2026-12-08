@@ -8,12 +8,13 @@ import {
   ClientSlotsResponse,
   createEmptyClientConfig,
   EnrichedBooking,
+  formatSlotTime,
 } from '../lib/api';
 
 export function PublicBookingPage() {
   const { clientId = '' } = useParams();
   const [config, setConfig] = useState<ClientConfig>(() => createEmptyClientConfig(clientId));
-  const [isFallback, setIsFallback] = useState(false);
+  const [configState, setConfigState] = useState<'loading' | 'ready' | 'unavailable'>('loading');
 
   const [selectedProject, setSelectedProject] = useState('');
   const [dateStr, setDateStr] = useState(() => new Date(Date.now() + 86400000).toISOString().slice(0, 10));
@@ -23,51 +24,56 @@ export function PublicBookingPage() {
   const [prospectName, setProspectName] = useState('');
   const [prospectPhone, setProspectPhone] = useState('+91');
   const [notes, setNotes] = useState('');
-  const [bookedResult, setBookedResult] = useState<Partial<EnrichedBooking> | null>(null);
+  const [bookedResult, setBookedResult] = useState<EnrichedBooking | null>(null);
+  const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   useEffect(() => {
-    (async () => {
-      try {
-        const cfg = await apiFetch<ClientConfig>(`/api/v1/public/clients/${encodeURIComponent(clientId)}`);
-        setConfig(cfg);
-        setSelectedProject(cfg.inventory[0]?.name ?? '');
-        setIsFallback(false);
-      } catch (err) {
-        setConfig(createEmptyClientConfig(clientId));
-        setSelectedProject('');
-        setIsFallback(true);
-        setErrorMsg(err instanceof Error ? err.message : 'Unable to load tenant configuration.');
-      }
-    })();
+    const controller = new AbortController();
+    setConfigState('loading');
+    setBookedResult(null);
+    setErrorMsg(null);
+    apiFetch<ClientConfig>(`/api/v1/public/clients/${encodeURIComponent(clientId)}`, {
+      signal: controller.signal,
+    }).then((cfg) => {
+      if (controller.signal.aborted) return;
+      setConfig(cfg);
+      setSelectedProject(cfg.inventory[0]?.name ?? '');
+      setConfigState('ready');
+    }).catch(() => {
+      if (!controller.signal.aborted) setConfigState('unavailable');
+    });
+    return () => controller.abort();
   }, [clientId]);
 
-  const loadSlots = async (targetDate: string) => {
-    setSlotsError(null);
-    try {
-      const res = await apiFetch<ClientSlotsResponse>(
-        `/api/v1/clients/${encodeURIComponent(clientId)}/slots?date=${encodeURIComponent(targetDate)}`
-      );
-      setSlotsData(res);
-      const firstOpen = res.slots.find((s) => s.available);
-      setSelectedSlot(firstOpen ? firstOpen.time_hhmm : '');
-    } catch (err) {
-      setSlotsData(null);
-      setSelectedSlot('');
-      setSlotsError(
-        err instanceof Error ? err.message : 'Unable to fetch live slot availability.'
-      );
-    }
-  };
-
+  const [slotsRevision, setSlotsRevision] = useState(0);
   useEffect(() => {
-    loadSlots(dateStr);
-  }, [clientId, dateStr]);
+    setSlotsData(null);
+    setSlotsError(null);
+    setSelectedSlot('');
+    if (configState !== 'ready' || config.client_id !== clientId || !dateStr) return;
+    const controller = new AbortController();
+    apiFetch<ClientSlotsResponse>(
+      `/api/v1/clients/${encodeURIComponent(clientId)}/slots?date=${encodeURIComponent(dateStr)}`,
+      { signal: controller.signal }
+    ).then((res) => {
+      if (controller.signal.aborted) return;
+      setSlotsData(res);
+    }).catch(() => {
+      if (!controller.signal.aborted) {
+        setSlotsError('Availability could not be loaded. Select another date or try again later.');
+      }
+    });
+    return () => controller.abort();
+  }, [clientId, config.client_id, configState, dateStr, slotsRevision]);
 
   const displayedSlots = slotsData?.slots ?? [];
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting || !selectedProject ||
+        !slotsData?.slots.some((slot) => slot.available && slot.time_hhmm === selectedSlot)) return;
+    setSubmitting(true);
     setErrorMsg(null);
     const scheduledStart = `${dateStr}T${selectedSlot}:00`;
 
@@ -84,53 +90,57 @@ export function PublicBookingPage() {
         }),
       });
       setBookedResult(res);
-      await loadSlots(dateStr);
+      setSlotsRevision((revision) => revision + 1);
     } catch (err) {
       setErrorMsg(
         err instanceof Error
           ? err.message
           : 'Unable to reserve slot. Please check your connection and try again.'
       );
-      await loadSlots(dateStr);
+      setSlotsRevision((revision) => revision + 1);
+    } finally {
+      setSubmitting(false);
     }
   };
+
+  if (configState !== 'ready' || config.client_id !== clientId) {
+    return (
+      <PortalShell title="Schedule a visit">
+        {configState === 'unavailable' ? (
+          <p role="alert">This booking page is unavailable. Check your link or contact the business.</p>
+        ) : (
+          <p role="status">Loading booking page…</p>
+        )}
+      </PortalShell>
+    );
+  }
 
   return (
     <PortalShell
       badge={`Public Self-Serve Booking · ${config.agency.city}`}
       title={`Schedule with ${config.agency.name}`}
       subtitle={`Hours: ${config.agency.operating_hours.weekdays} (Wkdays) · Coordinator: ${config.agency.failover_agent_name}`}
-      isFallback={isFallback}
-      rightSlot={
-        <Link to={`/demo/${config.client_id}`}>
-          <GlowButton variant="secondary" className="!text-xs !min-h-[36px] !px-4">
-            Prefer Voice Call? Talk to Kavya
-          </GlowButton>
-        </Link>
-      }
     >
       {bookedResult ? (
         <div className="max-w-xl mx-auto rounded-2xl border border-[#e4e6ef] bg-white p-8 text-center space-y-5">
-          <div className="w-14 h-14 rounded-full bg-emerald-50 text-emerald-700 flex items-center justify-center mx-auto text-2xl">
-            ✓
-          </div>
-          <h2 className="font-season-mix text-3xl text-tx">Visit Confirmed</h2>
+          <h2 className="font-season-mix text-3xl text-tx">
+            {bookedResult.confirmation_status === 'confirmed' ? 'Visit confirmed' : 'Visit confirmation pending'}
+          </h2>
+          {bookedResult.confirmation_status !== 'confirmed' && (
+            <p role="status">The workspace needs to verify this appointment. Contact the business before visiting.</p>
+          )}
           <p className="text-sm text-tx-secondary">
-            Scheduled <strong>{bookedResult.project_name}</strong> for{' '}
-            <strong>{bookedResult.prospect_name}</strong> on <strong>{dateStr}</strong> at{' '}
-            <strong>{selectedSlot} IST</strong>. Calendar invite and notifications dispatched via{' '}
-            <code>{config.client_id}</code>.
+            <strong>{bookedResult.project_name}</strong> ·{' '}
+            <strong>{bookedResult.prospect_name}</strong> for{' '}
+            <strong>{formatSlotTime(bookedResult.scheduled_start, config.agency.timezone)}</strong>.
           </p>
           <div className="flex flex-wrap justify-center gap-3 pt-2">
-            {bookedResult.id && (
+            {bookedResult.manage_token && (
               <Link
-                to={
-                  bookedResult.manage_token
-                    ? `/visit/${bookedResult.id}?token=${encodeURIComponent(bookedResult.manage_token)}`
-                    : `/visit/${bookedResult.id}`
-                }
+                className="landing-action"
+                to={`/visit/${encodeURIComponent(bookedResult.id)}?token=${encodeURIComponent(bookedResult.manage_token)}`}
               >
-                <GlowButton variant="primary">Manage / Reschedule Visit →</GlowButton>
+                Manage visit
               </Link>
             )}
             <GlowButton variant="secondary" onClick={() => setBookedResult(null)}>
@@ -143,6 +153,7 @@ export function PublicBookingPage() {
           {/* Inventory Cards */}
           <div className="lg:col-span-7 space-y-3">
             <h2 className="font-matter font-semibold text-base text-tx">Select Property or Service</h2>
+            {config.inventory.length === 0 && <p>No properties or services are available for booking.</p>}
             <div className="grid grid-cols-1 gap-3">
               {config.inventory.map((item) => {
                 const selected = item.name === selectedProject;
@@ -151,6 +162,7 @@ export function PublicBookingPage() {
                     key={item.project_id}
                     type="button"
                     onClick={() => setSelectedProject(item.name)}
+                    aria-pressed={selected}
                     className={`text-left p-4 rounded-xl border transition-all cursor-pointer bg-white ${
                       selected
                         ? 'border-sr-indigo-500 ring-2 ring-sr-indigo-100'
@@ -201,38 +213,43 @@ export function PublicBookingPage() {
                   }`}
                 >
                   {slotsData.google_sync.connected
-                    ? `Google Live (${slotsData.google_sync.calendar_id})`
-                    : `Local Sync (${slotsData.google_sync.calendar_id})`}
+                    ? 'Google Calendar connected'
+                    : 'Workspace availability'}
                 </span>
               )}
             </div>
 
             {errorMsg && (
-              <div className="rounded-lg bg-red-50 border border-red-200 p-2.5 text-xs text-red-800">
+              <div role="alert" className="rounded-lg bg-red-50 border border-red-200 p-2.5 text-xs text-red-800">
                 {errorMsg}
               </div>
             )}
 
             <div>
-              <label className="block text-xs text-tx-secondary mb-1">Preferred Date</label>
+              <label htmlFor="booking-date" className="block text-xs text-tx-secondary mb-1">Preferred Date</label>
               <input
+                id="booking-date"
                 type="date"
                 required
                 value={dateStr}
-                onChange={(e) => setDateStr(e.target.value)}
+                onChange={(e) => {
+                  setSlotsData(null);
+                  setSelectedSlot('');
+                  setDateStr(e.target.value);
+                }}
                 className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9] text-xs bg-white"
               />
             </div>
 
             <div>
-              <label className="block text-xs text-tx-secondary mb-1">Available Times</label>
+              <span className="block text-xs text-tx-secondary mb-1">Available times</span>
               {slotsError ? (
-                <div className="rounded-lg bg-amber-50 border border-amber-200 p-2.5 text-xs text-amber-900">
+                <div role="alert" className="rounded-lg bg-amber-50 border border-amber-200 p-2.5 text-xs text-amber-900">
                   {slotsError}
                 </div>
               ) : displayedSlots.length === 0 ? (
                 <div className="rounded-lg bg-[#f4f5f8] border border-[#e4e6ef] p-2.5 text-xs text-tx-secondary">
-                  Loading live slot availability...
+                  {slotsData ? 'No times are available on this date.' : dateStr ? 'Checking availability…' : 'Select a date.'}
                 </div>
               ) : (
                 <div className="grid grid-cols-3 gap-2 max-h-44 overflow-y-auto pr-1">
@@ -240,7 +257,8 @@ export function PublicBookingPage() {
                     <button
                       key={slot.time_hhmm}
                       type="button"
-                      disabled={!slot.available}
+                      disabled={!slot.available || submitting}
+                      aria-pressed={selectedSlot === slot.time_hhmm}
                       title={!slot.available ? `Unavailable (${slot.reason})` : 'Select slot'}
                       onClick={() => setSelectedSlot(slot.time_hhmm)}
                       className={`py-2 rounded-lg border text-xs font-medium transition-colors ${
@@ -259,8 +277,9 @@ export function PublicBookingPage() {
             </div>
 
             <div>
-              <label className="block text-xs text-tx-secondary mb-1">Your Full Name</label>
+              <label htmlFor="booking-name" className="block text-xs text-tx-secondary mb-1">Your Full Name</label>
               <input
+                id="booking-name"
                 type="text"
                 required
                 value={prospectName}
@@ -271,8 +290,9 @@ export function PublicBookingPage() {
             </div>
 
             <div>
-              <label className="block text-xs text-tx-secondary mb-1">Mobile Number (WhatsApp / SMS)</label>
+              <label htmlFor="booking-phone" className="block text-xs text-tx-secondary mb-1">Mobile Number (WhatsApp / SMS)</label>
               <input
+                id="booking-phone"
                 type="tel"
                 required
                 value={prospectPhone}
@@ -283,8 +303,9 @@ export function PublicBookingPage() {
             </div>
 
             <div>
-              <label className="block text-xs text-tx-secondary mb-1">Budget / Notes (Optional)</label>
+              <label htmlFor="booking-notes" className="block text-xs text-tx-secondary mb-1">Budget / Notes (Optional)</label>
               <input
+                id="booking-notes"
                 type="text"
                 value={notes}
                 onChange={(e) => setNotes(e.target.value)}
@@ -295,10 +316,10 @@ export function PublicBookingPage() {
 
             <button
               type="submit"
-              disabled={!selectedSlot || Boolean(slotsError)}
+              disabled={submitting || !selectedProject || !selectedSlot || Boolean(slotsError)}
               className="w-full h-10 rounded-lg bg-sr-indigo-600 hover:bg-sr-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-medium cursor-pointer transition-colors"
             >
-              {selectedSlot ? `Confirm ${selectedSlot} IST Visit` : 'Select an available slot'}
+              {submitting ? 'Reserving…' : selectedSlot ? `Reserve ${selectedSlot}` : 'Select an available time'}
             </button>
           </form>
         </div>

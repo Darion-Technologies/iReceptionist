@@ -1,0 +1,11 @@
+PASS landing at 390px, keyboard skip link and no horizontal overflow
+PASS landing at 768px, keyboard skip link and no horizontal overflow
+PASS landing at 1440px, keyboard skip link and no horizontal overflow
+PASS anonymous voice token denied, with no transcript or simulated call reported
+PASS unknown workspace has no public booking controls
+PASS synthetic local booking, secure manage link and injected reschedule outage
+PASS anonymous access redirects from /account
+PASS anonymous access redirects from /client
+PASS anonymous access redirects from /admin
+PASS anonymous access redirects from /onboarding
+PASS anonymous access redirects from /verify-mobile
