@@ -24,6 +24,7 @@ import {
   TeamMember,
   TranscriptEntry,
 } from '../lib/api';
+import { openCashfreeCheckout } from '../lib/cashfree';
 import { operationsApi } from '../lib/operationsApi';
 
 const VERTICAL_LABELS = {
@@ -83,7 +84,8 @@ export function ClientPortalPage() {
   const [subEmail, setSubEmail] = useState('');
   const [subSaving, setSubSaving] = useState(false);
   const [invoices, setInvoices] = useState<InvoiceItem[]>([]);
-  const [razorpayConfigured, setRazorpayConfigured] = useState(false);
+  const [cashfreeConfigured, setCashfreeConfigured] = useState(false);
+  const [cashfreeEnv, setCashfreeEnv] = useState<'sandbox' | 'production'>('sandbox');
   const [directUpiConfigured, setDirectUpiConfigured] = useState(false);
   const [merchantUpiId, setMerchantUpiId] = useState('');
   const [activeUpiInvoice, setActiveUpiInvoice] = useState<InvoiceItem | null>(null);
@@ -224,12 +226,14 @@ export function ClientPortalPage() {
         apiFetch<ClientUsageSummary>(`/api/v1/clients/${encodeURIComponent(id)}/usage`),
         apiFetch<{
           invoices: InvoiceItem[];
-          razorpay_configured?: boolean;
+          cashfree_configured?: boolean;
+          cashfree_env?: 'sandbox' | 'production';
           direct_upi_configured?: boolean;
           merchant_upi_id?: string;
         }>(`/api/v1/clients/${encodeURIComponent(id)}/invoices`).catch(() => ({
           invoices: [],
-          razorpay_configured: false,
+          cashfree_configured: false,
+          cashfree_env: 'sandbox' as const,
           direct_upi_configured: false,
           merchant_upi_id: '',
         })),
@@ -237,7 +241,8 @@ export function ClientPortalPage() {
       setUsageSummary(u);
       const invList = invRes.invoices || [];
       setInvoices(invList);
-      setRazorpayConfigured(Boolean(invRes.razorpay_configured));
+      setCashfreeConfigured(Boolean(invRes.cashfree_configured));
+      setCashfreeEnv(invRes.cashfree_env === 'production' ? 'production' : 'sandbox');
       setDirectUpiConfigured(Boolean(invRes.direct_upi_configured));
       setMerchantUpiId(invRes.merchant_upi_id || '');
       if (activeUpiInvoice) {
@@ -268,17 +273,14 @@ export function ClientPortalPage() {
     apiFetch<AuthMeResponse>('/api/v1/auth/me')
       .then((me) => {
         setIsSuperadmin(me.user?.global_role === 'superadmin');
-        if (me.auth_mode === 'enforced' && !me.authenticated) return;
-        loadDashboard(clientId);
-        loadUsage(clientId);
-        loadSupport(clientId);
-        apiFetch<TeamMember[]>(`/api/v1/clients/${encodeURIComponent(clientId)}/members`)
-          .then(setMembers)
-          .catch(() => setMembers([]));
       })
-      .catch(() => {
-        loadDashboard(clientId);
-      });
+      .catch(() => {});
+    loadDashboard(clientId);
+    loadUsage(clientId);
+    loadSupport(clientId);
+    apiFetch<TeamMember[]>(`/api/v1/clients/${encodeURIComponent(clientId)}/members`)
+      .then(setMembers)
+      .catch(() => setMembers([]));
   }, [clientId]);
 
   useEffect(() => {
@@ -307,7 +309,29 @@ export function ClientPortalPage() {
       next.delete('google_error');
       setSearchParams(next, { replace: true });
     }
-  }, [searchParams, setSearchParams]);
+    const cfOrderId = searchParams.get('cf_order_id');
+    if (cfOrderId) {
+      setActiveNav('usage');
+      const next = new URLSearchParams(searchParams);
+      next.delete('cf_order_id');
+      setSearchParams(next, { replace: true });
+      apiFetch<{ verified: boolean; order_status: string }>(
+        `/api/v1/clients/${encodeURIComponent(clientId)}/billing/cashfree/verify`,
+        { method: 'POST', body: JSON.stringify({ order_id: cfOrderId }) }
+      )
+        .then(async (verifyRes) => {
+          await loadUsage(clientId);
+          showToast(
+            verifyRes.verified
+              ? 'Payment confirmed! Subscription plan activated.'
+              : `Order status: ${verifyRes.order_status}. Complete payment to activate.`
+          );
+        })
+        .catch((err) => {
+          showToast(err instanceof Error ? err.message : 'Could not verify Cashfree payment.');
+        });
+    }
+  }, [clientId, searchParams, setSearchParams]);
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -760,21 +784,29 @@ export function ClientPortalPage() {
       searchPlaceholder="Search caller, phone, project..."
       isFallback={data.isFallback}
       workspaceSwitcher={
-        <select
-          aria-label="Switch client tenant"
-          value={clientId}
-          onChange={(e) => navigate(`/client/${e.target.value}`)}
-          className="w-full h-8 px-2.5 rounded-lg border border-[#dcdfe9] bg-white text-xs text-tx cursor-pointer focus:outline-none focus:border-sr-indigo-500"
-        >
-          {data.all_clients.map((c) => (
-            <option key={c.client_id} value={c.client_id}>
-              {c.name} ({c.client_id})
-            </option>
-          ))}
-        </select>
+        data.all_clients.length > 1 ? (
+          <select
+            aria-label="Switch client tenant"
+            value={clientId}
+            onChange={(e) => navigate(`/client/${e.target.value}`)}
+            className="w-full h-8 px-2.5 rounded-lg border border-[#dcdfe9] bg-white text-xs text-tx cursor-pointer focus:outline-none focus:border-sr-indigo-500"
+          >
+            {data.all_clients.map((c) => (
+              <option key={c.client_id} value={c.client_id}>
+                {c.name} ({c.client_id})
+              </option>
+            ))}
+          </select>
+        ) : undefined
       }
       actions={
         <>
+          <Link
+            to={`/agent-builder/${encodeURIComponent(clientId)}`}
+            className="h-8 px-3 rounded-lg border border-sr-indigo-200 bg-sr-indigo-50/70 hover:bg-sr-indigo-100 text-xs font-medium text-sr-indigo-900 flex items-center transition-colors"
+          >
+            Prompt Builder
+          </Link>
           <button
             type="button"
             onClick={copyBookingLink}
@@ -1963,15 +1995,42 @@ export function ClientPortalPage() {
                       try {
                         const res = await apiFetch<{
                           mode: string;
-                          short_url?: string | null;
+                          order_id?: string;
+                          payment_session_id?: string | null;
+                          cashfree_env?: 'sandbox' | 'production';
                           invoice?: InvoiceItem | null;
                           detail: string;
                         }>(`/api/v1/clients/${encodeURIComponent(data.client.client_id)}/billing/checkout`, {
                           method: 'POST',
                           body: JSON.stringify({ plan_code: subPlan, billing_cycle: subCycle }),
                         });
-                        if (res.short_url) {
-                          window.open(res.short_url, '_blank', 'noopener,noreferrer');
+                        if (res.mode === 'cashfree' && res.payment_session_id && res.order_id) {
+                          const result = await openCashfreeCheckout({
+                            paymentSessionId: res.payment_session_id,
+                            mode: res.cashfree_env === 'production' ? 'production' : cashfreeEnv,
+                            redirectTarget: '_modal',
+                          });
+                          if (result.error) {
+                            await loadUsage(clientId);
+                            showToast('Payment was not completed.');
+                            return;
+                          }
+                          if (result.redirect) {
+                            return;
+                          }
+                          if (result.paymentDetails) {
+                            const verifyRes = await apiFetch<{ verified: boolean; order_status: string }>(
+                              `/api/v1/clients/${encodeURIComponent(data.client.client_id)}/billing/cashfree/verify`,
+                              { method: 'POST', body: JSON.stringify({ order_id: res.order_id }) }
+                            );
+                            await loadUsage(clientId);
+                            showToast(
+                              verifyRes.verified
+                                ? 'Payment confirmed! Subscription plan activated.'
+                                : `Payment status: ${verifyRes.order_status}. Refresh in a moment.`
+                            );
+                            return;
+                          }
                         }
                         if (res.mode === 'direct_upi' && res.invoice) {
                           setActiveUpiInvoice(res.invoice);
@@ -1989,11 +2048,11 @@ export function ClientPortalPage() {
                   >
                     {checkoutBusy
                       ? 'Connecting…'
-                      : !razorpayConfigured && directUpiConfigured
+                      : !cashfreeConfigured && directUpiConfigured
                       ? 'Pay via UPI QR (0% Fee)'
-                      : usageSummary?.subscription.razorpay_subscription_id
-                      ? 'Manage / Renew Autopay'
-                      : 'Activate UPI / Card Autopay'}
+                      : usageSummary?.subscription.cashfree_order_id
+                      ? 'Pay / Upgrade via Cashfree'
+                      : 'Pay with Cashfree (UPI / Cards)'}
                   </button>
                   <button
                     type="button"
@@ -2112,7 +2171,7 @@ export function ClientPortalPage() {
               </div>
               {invoices.length === 0 ? (
                 <div className="p-6 text-center text-xs text-tx-tertiary">
-                  No invoices issued yet. Click &quot;Activate UPI / Card Autopay&quot; or &quot;+ Generate GST Invoice&quot;.
+                  No invoices issued yet. Click &quot;Pay with Cashfree (UPI / Cards)&quot; or &quot;+ Generate GST Invoice&quot;.
                 </div>
               ) : (
                 <table className="w-full text-left border-collapse text-xs">
@@ -2232,7 +2291,7 @@ export function ClientPortalPage() {
                   gstin: subGstin,
                   billing_email: subEmail,
                 };
-                if (!(razorpayConfigured || directUpiConfigured) || isSuperadmin) {
+                if (!(cashfreeConfigured || directUpiConfigured) || isSuperadmin) {
                   payload.plan_code = subPlan;
                   payload.billing_cycle = subCycle;
                 }
@@ -2311,10 +2370,10 @@ export function ClientPortalPage() {
                   className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9] uppercase font-mono"
                 />
               </div>
-              {(razorpayConfigured || directUpiConfigured) && !isSuperadmin && (
+              {(cashfreeConfigured || directUpiConfigured) && !isSuperadmin && (
                 <p className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-2.5 py-2">
                   Plan tier and cycle upgrades activate once payment is confirmed via{' '}
-                  {razorpayConfigured ? 'Razorpay checkout' : 'Direct UPI QR & UTR'} on the left.
+                  {cashfreeConfigured ? 'Cashfree checkout' : 'Direct UPI QR & UTR'} on the left.
                 </p>
               )}
               <button
@@ -2324,7 +2383,7 @@ export function ClientPortalPage() {
               >
                 {subSaving
                   ? 'Saving…'
-                  : (razorpayConfigured || directUpiConfigured) && !isSuperadmin
+                  : (cashfreeConfigured || directUpiConfigured) && !isSuperadmin
                   ? 'Save Overage & GST Settings'
                   : 'Update Plan & Quotas'}
               </button>

@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from psycopg.rows import dict_row
 
-from ireceptionist.integrations.pg_pool import pg_connection
+from ireceptionist.integrations.pg_pool import pg_connection, pg_pipeline
 
 TicketCategory = Literal["outage", "voice_tuning", "calendar_sync", "billing", "telephony", "other"]
 TicketPriority = Literal["p1", "p2", "p3"]
@@ -228,22 +228,19 @@ class SupportStorage:
         self, *, client_id: str | None = None, limit: int = 100
     ) -> list[SupportTicketRecord]:
         if self.is_postgres_enabled:
-            with (
-                pg_connection(
-                    self._database_url,
-                    row_factory=dict_row,
-                    tenant_id=client_id or "*",
-                ) as conn,
-                conn.cursor() as cur,
-            ):
+            with pg_pipeline(
+                self._database_url,
+                row_factory=dict_row,
+                tenant_id=client_id or "*",
+            ) as conn:
                 if client_id:
-                    cur.execute(
+                    q = conn.execute(
                         "SELECT * FROM support_tickets WHERE client_id = %s ORDER BY created_at DESC LIMIT %s",
                         (client_id, limit),
                     )
                 else:
-                    cur.execute("SELECT * FROM support_tickets ORDER BY created_at DESC LIMIT %s", (limit,))
-                return [self._row_to_ticket(r) for r in cur.fetchall()]
+                    q = conn.execute("SELECT * FROM support_tickets ORDER BY created_at DESC LIMIT %s", (limit,))
+            return [self._row_to_ticket(r) for r in q.fetchall()]
         if self.is_sqlite_enabled:
             with self._sqlite_conn() as conn:
                 if client_id:

@@ -24,6 +24,7 @@ from fastapi.staticfiles import StaticFiles
 from livekit import api as livekit_api
 from pydantic import BaseModel, Field
 
+from ireceptionist.api.agent_builder_routes import router as agent_builder_router
 from ireceptionist.api.auth_routes import (
     SessionCtxDep,
     _require_client_admin,
@@ -95,7 +96,6 @@ from ireceptionist.integrations.google_oauth import (
     verify_signed_state_with_pkce,
 )
 from ireceptionist.integrations.pg_pool import check_pg_health, close_all_pg_pools
-from ireceptionist.integrations.razorpay_client import is_razorpay_configured
 from ireceptionist.integrations.storage import QualificationStatus
 from ireceptionist.observability import configure_logging, correlation_id_ctx
 from ireceptionist.settings import AppSettings, get_settings
@@ -208,13 +208,25 @@ class DpdpEraseRequest(BaseModel):
     phone: str = Field(min_length=6, max_length=32)
 
 
-def _enrich_bookings(storage: CallStorage, client_id: str | None = None) -> list[dict[str, Any]]:
-    leads_by_id = {lead.id: lead for lead in storage.list_leads(client_id=client_id)}
-    sessions_by_id = {
-        s.id: s for s in storage.list_call_sessions(client_id=client_id)
-    }
+def _enrich_bookings(
+    storage: CallStorage,
+    client_id: str | None = None,
+    *,
+    calls: list[Any] | None = None,
+    leads: list[Any] | None = None,
+    bookings: list[Any] | None = None,
+) -> list[dict[str, Any]]:
+    if calls is None or leads is None or bookings is None:
+        fetched_calls, fetched_leads, fetched_bookings = storage.list_dashboard_records(
+            client_id=client_id
+        )
+        calls = fetched_calls if calls is None else calls
+        leads = fetched_leads if leads is None else leads
+        bookings = fetched_bookings if bookings is None else bookings
+    leads_by_id = {lead.id: lead for lead in leads}
+    sessions_by_id = {s.id: s for s in calls}
     enriched: list[dict[str, Any]] = []
-    for booking in storage.list_bookings(client_id=client_id):
+    for booking in bookings:
         item = asdict(booking)
         lead = leads_by_id.get(booking.lead_id) if booking.lead_id else None
         session = (
@@ -295,8 +307,10 @@ def _validate_production_settings(settings: AppSettings) -> None:
         secret = settings.auth_session_secret.strip()
         if not secret or len(secret) < 24:
             missing.append("AUTH_SESSION_SECRET (>= 24 chars)")
-        if is_razorpay_configured(settings) and not settings.razorpay_webhook_secret.strip():
-            missing.append("RAZORPAY_WEBHOOK_SECRET")
+        if settings.cashfree_app_id.strip() and not settings.cashfree_secret_key.strip():
+            missing.append("CASHFREE_SECRET_KEY")
+        if settings.cashfree_secret_key.strip() and not settings.cashfree_app_id.strip():
+            missing.append("CASHFREE_APP_ID")
     if missing:
         prefix = (
             "Production startup blocked"
@@ -477,6 +491,7 @@ def create_app() -> FastAPI:
     app.include_router(support_router)
     app.include_router(operations_router)
     app.include_router(knowledge_router)
+    app.include_router(agent_builder_router)
 
     if FRONTEND_DIST_DIR.is_dir():
         for mount_name in ("assets", "cdn-assets", "fonts"):
@@ -495,6 +510,11 @@ def create_app() -> FastAPI:
     def root_ui() -> HTMLResponse:
         return HTMLResponse(_read_spa_html(fallback_file="admin.html"))
 
+    @app.get("/pricing", response_class=HTMLResponse)
+    @app.get("/contact", response_class=HTMLResponse)
+    @app.get("/terms", response_class=HTMLResponse)
+    @app.get("/refunds", response_class=HTMLResponse)
+    @app.get("/privacy", response_class=HTMLResponse)
     @app.get("/demo", response_class=HTMLResponse)
     @app.get("/demo/{client_id}", response_class=HTMLResponse)
     @app.get("/book", response_class=HTMLResponse)
@@ -508,6 +528,8 @@ def create_app() -> FastAPI:
     @app.get("/forgot-password", response_class=HTMLResponse)
     @app.get("/reset-password", response_class=HTMLResponse)
     @app.get("/onboarding", response_class=HTMLResponse)
+    @app.get("/agent-builder", response_class=HTMLResponse)
+    @app.get("/agent-builder/{client_id}", response_class=HTMLResponse)
     @app.get("/account", response_class=HTMLResponse)
     @app.get("/invite/{token}", response_class=HTMLResponse)
     @app.get("/client", response_class=HTMLResponse)
@@ -575,9 +597,7 @@ def create_app() -> FastAPI:
         clients = list_client_configs(
             settings.client_configs_dir, database_url=settings.database_url
         )
-        calls = storage.list_call_sessions()
-        leads = storage.list_leads()
-        bookings = storage.list_bookings()
+        counts = storage.get_overview_counts()
         active_cfg = next(
             (c for c in clients if c.client_id == settings.active_client_id), None
         )
@@ -596,16 +616,7 @@ def create_app() -> FastAPI:
             ),
             "counts": {
                 "clients": len(clients),
-                "calls": len(calls),
-                "active_calls": sum(1 for c in calls if c.status == "active"),
-                "leads": len(leads),
-                "qualified_leads": sum(
-                    1 for lead in leads if lead.qualification_status == "qualified"
-                ),
-                "bookings": len(bookings),
-                "confirmed_bookings": sum(
-                    1 for b in bookings if b.confirmation_status == "confirmed"
-                ),
+                **counts,
             },
             "clients": [
                 {
@@ -726,6 +737,7 @@ def create_app() -> FastAPI:
         client_id: str,
         settings: SettingsDep,
         storage: StorageDep,
+        ctx: SessionCtxDep,
     ) -> dict[str, Any]:
         try:
             config = load_client_config(
@@ -734,16 +746,30 @@ def create_app() -> FastAPI:
         except ClientConfigNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-        bookings = _enrich_bookings(storage, client_id=client_id)
-        leads = [asdict(lead) for lead in storage.list_leads(client_id=client_id)]
-        calls = [
-            asdict(call) for call in storage.list_call_sessions(client_id=client_id)
-        ]
+        call_records, lead_records, booking_records = storage.list_dashboard_records(
+            client_id=client_id
+        )
+        bookings = _enrich_bookings(
+            storage,
+            client_id=client_id,
+            calls=call_records,
+            leads=lead_records,
+            bookings=booking_records,
+        )
+        leads = [asdict(lead) for lead in lead_records]
+        calls = [asdict(call) for call in call_records]
+        allowed_ids: set[str] | None = None
+        if settings.auth_mode.lower() == "enforced":
+            if ctx.user is None:
+                allowed_ids = set()
+            elif ctx.user.global_role != "superadmin":
+                allowed_ids = {m.client_id for m in ctx.memberships}
         all_clients = [
             {"client_id": c.client_id, "name": c.agency.name, "city": c.agency.city}
             for c in list_client_configs(
                 settings.client_configs_dir, database_url=settings.database_url
             )
+            if allowed_ids is None or c.client_id in allowed_ids
         ]
         return {
             "client": config.model_dump(),
@@ -1114,16 +1140,7 @@ def create_app() -> FastAPI:
             confirmation_status=final_status,
         )
 
-        messaging = MessagingDispatcher(
-            provider=settings.messaging_provider,
-            twilio_account_sid=settings.twilio_account_sid,
-            twilio_auth_token=settings.twilio_auth_token,
-            twilio_whatsapp_from=settings.twilio_whatsapp_from,
-            twilio_sms_from=settings.twilio_sms_from,
-            gupshup_api_key=settings.gupshup_api_key,
-            gupshup_app_name=settings.gupshup_app_name,
-            gupshup_source_number=settings.gupshup_source_number,
-        )
+        messaging = MessagingDispatcher.from_settings(settings)
         visit_display = cal_start.strftime("%d %b %Y, %I:%M %p").replace(" 0", " ")
         manage_token = create_visit_manage_token(booking.id, settings)
         base_url = (

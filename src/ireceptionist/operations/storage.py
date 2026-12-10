@@ -12,7 +12,7 @@ from uuid import uuid4
 
 from psycopg.rows import dict_row
 
-from ireceptionist.integrations.pg_pool import pg_connection
+from ireceptionist.integrations.pg_pool import pg_connection, pg_pipeline
 from ireceptionist.operations.policies import RECOVERY_CONFIRMING_STAGES
 
 _SQLITE_OPS_DDL = """
@@ -461,15 +461,14 @@ class OperationsStorage:
 
     def list_opportunities(self, client_id: str, limit: int = 100) -> list[OpportunityRecord]:
         if self.is_postgres_enabled:
-            with (
-                pg_connection(self._database_url, row_factory=dict_row, tenant_id=client_id) as conn,
-                conn.cursor() as cur,
-            ):
-                cur.execute(
+            with pg_pipeline(
+                self._database_url, row_factory=dict_row, tenant_id=client_id
+            ) as conn:
+                q = conn.execute(
                     "SELECT * FROM opportunities WHERE client_id = %s ORDER BY priority ASC, created_at DESC LIMIT %s",
                     (client_id, limit),
                 )
-                return [self._row_to_opp(r) for r in cur.fetchall()]
+            return [self._row_to_opp(r) for r in q.fetchall()]
         if self.is_sqlite_enabled:
             with self._sqlite_conn() as conn:
                 rows = conn.execute(
@@ -698,15 +697,14 @@ class OperationsStorage:
 
     def list_workflow_runs(self, client_id: str, limit: int = 100) -> list[WorkflowRunRecord]:
         if self.is_postgres_enabled:
-            with (
-                pg_connection(self._database_url, row_factory=dict_row, tenant_id=client_id) as conn,
-                conn.cursor() as cur,
-            ):
-                cur.execute(
+            with pg_pipeline(
+                self._database_url, row_factory=dict_row, tenant_id=client_id
+            ) as conn:
+                q = conn.execute(
                     "SELECT * FROM workflow_runs WHERE client_id = %s ORDER BY created_at DESC LIMIT %s",
                     (client_id, limit),
                 )
-                return [self._row_to_wf(r) for r in cur.fetchall()]
+            return [self._row_to_wf(r) for r in q.fetchall()]
         if self.is_sqlite_enabled:
             with self._sqlite_conn() as conn:
                 rows = conn.execute(
@@ -1035,15 +1033,14 @@ class OperationsStorage:
 
     def list_outcomes(self, client_id: str, limit: int = 200) -> list[OutcomeEvidenceRecord]:
         if self.is_postgres_enabled:
-            with (
-                pg_connection(self._database_url, row_factory=dict_row, tenant_id=client_id) as conn,
-                conn.cursor() as cur,
-            ):
-                cur.execute(
+            with pg_pipeline(
+                self._database_url, row_factory=dict_row, tenant_id=client_id
+            ) as conn:
+                q = conn.execute(
                     "SELECT * FROM outcome_evidence WHERE client_id = %s ORDER BY recorded_at DESC LIMIT %s",
                     (client_id, limit),
                 )
-                return [self._row_to_outcome(r) for r in cur.fetchall()]
+            return [self._row_to_outcome(r) for r in q.fetchall()]
         if self.is_sqlite_enabled:
             with self._sqlite_conn() as conn:
                 rows = conn.execute(
@@ -1139,8 +1136,29 @@ class OperationsStorage:
 
     def compute_conversion_funnel(self, client_id: str) -> dict[str, Any]:
         """Compute verified vs unverified commercial funnel counts for a tenant."""
-        opps = self.list_opportunities(client_id, limit=500)
-        outcomes = [o for o in self.list_outcomes(client_id, limit=500) if o.dispute_status != "disputed"]
+        if self.is_postgres_enabled:
+            with pg_pipeline(
+                self._database_url, row_factory=dict_row, tenant_id=client_id
+            ) as conn:
+                q_opps = conn.execute(
+                    "SELECT * FROM opportunities WHERE client_id = %s ORDER BY priority ASC, created_at DESC LIMIT 500",
+                    (client_id,),
+                )
+                q_outcomes = conn.execute(
+                    "SELECT * FROM outcome_evidence WHERE client_id = %s ORDER BY recorded_at DESC LIMIT 500",
+                    (client_id,),
+                )
+            opps = [self._row_to_opp(r) for r in q_opps.fetchall()]
+            outcomes = [
+                o
+                for o in (self._row_to_outcome(r) for r in q_outcomes.fetchall())
+                if o.dispute_status != "disputed"
+            ]
+        else:
+            opps = self.list_opportunities(client_id, limit=500)
+            outcomes = [
+                o for o in self.list_outcomes(client_id, limit=500) if o.dispute_status != "disputed"
+            ]
         stage_counts: dict[str, int] = {}
         for o in outcomes:
             stage_counts[o.stage] = stage_counts.get(o.stage, 0) + 1

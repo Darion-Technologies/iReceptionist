@@ -3,6 +3,8 @@
 import json
 import logging
 import re
+import threading
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -16,6 +18,25 @@ from ireceptionist.config.schema import ClientConfig
 from ireceptionist.integrations.pg_pool import pg_connection
 
 logger = logging.getLogger(__name__)
+
+_CONFIG_CACHE_TTL = 30.0
+_CONFIG_CACHE_LOCK = threading.Lock()
+_TENANT_CACHE: dict[tuple[str, str], tuple[float, ClientConfig]] = {}
+_TENANT_LIST_CACHE: dict[str, tuple[float, list[ClientConfig]]] = {}
+
+
+def clear_client_config_cache(database_url: str | None = None) -> None:
+    """Invalidate cached DB-backed tenant configs for `database_url` (or all)."""
+    with _CONFIG_CACHE_LOCK:
+        if database_url is None:
+            _TENANT_CACHE.clear()
+            _TENANT_LIST_CACHE.clear()
+            return
+        dsn = database_url.strip()
+        _TENANT_LIST_CACHE.pop(dsn, None)
+        stale = [k for k in _TENANT_CACHE if k[0] == dsn]
+        for k in stale:
+            _TENANT_CACHE.pop(k, None)
 
 
 class ClientConfigNotFoundError(FileNotFoundError):
@@ -58,9 +79,15 @@ def load_client_config(
     database_url: str = "",
 ) -> ClientConfig:
     """Load and validate a client profile from PostgreSQL (when configured) or `configs_dir`."""
-    if database_url:
+    dsn = database_url.strip()
+    if dsn:
+        now = time.monotonic()
+        with _CONFIG_CACHE_LOCK:
+            cached = _TENANT_CACHE.get((dsn, client_id))
+            if cached is not None and now < cached[0]:
+                return cached[1]
         with (
-            pg_connection(database_url, row_factory=dict_row, tenant_id="*") as conn,
+            pg_connection(dsn, row_factory=dict_row, tenant_id="*", read_only=True) as conn,
             conn.cursor() as cur,
         ):
             cur.execute(
@@ -69,7 +96,10 @@ def load_client_config(
             )
             row = cur.fetchone()
             if row:
-                return ClientConfig.model_validate(row["config_json"])
+                cfg = ClientConfig.model_validate(row["config_json"])
+                with _CONFIG_CACHE_LOCK:
+                    _TENANT_CACHE[(dsn, client_id)] = (time.monotonic() + _CONFIG_CACHE_TTL, cfg)
+                return cfg
         raise ClientConfigNotFoundError(
             f"No active tenant profile found in PostgreSQL for client_id={client_id!r}"
         )
@@ -103,9 +133,15 @@ def list_client_configs(
 ) -> list[ClientConfig]:
     """Return all valid active client profiles from PostgreSQL (when configured) or `configs_dir`."""
     seen: dict[str, ClientConfig] = {}
-    if database_url:
+    dsn = database_url.strip()
+    if dsn:
+        now = time.monotonic()
+        with _CONFIG_CACHE_LOCK:
+            cached_list = _TENANT_LIST_CACHE.get(dsn)
+            if cached_list is not None and now < cached_list[0]:
+                return list(cached_list[1])
         with (
-            pg_connection(database_url, row_factory=dict_row, tenant_id="*") as conn,
+            pg_connection(dsn, row_factory=dict_row, tenant_id="*", read_only=True) as conn,
             conn.cursor() as cur,
         ):
             cur.execute(
@@ -117,7 +153,13 @@ def list_client_configs(
                     seen[cfg.client_id] = cfg
                 except (ValueError, TypeError):
                     logger.warning("Skipping invalid tenant config_json for %s", row.get("client_id"))
-        return sorted(seen.values(), key=lambda c: c.client_id)
+        configs = sorted(seen.values(), key=lambda c: c.client_id)
+        exp = time.monotonic() + _CONFIG_CACHE_TTL
+        with _CONFIG_CACHE_LOCK:
+            _TENANT_LIST_CACHE[dsn] = (exp, configs)
+            for cfg in configs:
+                _TENANT_CACHE[(dsn, cfg.client_id)] = (exp, cfg)
+        return list(configs)
     for cfg in _list_file_configs(configs_dir):
         seen.setdefault(cfg.client_id, cfg)
     return sorted(seen.values(), key=lambda c: c.client_id)
@@ -192,7 +234,7 @@ def sync_yaml_tenants_to_db(
     if not database_url:
         return 0
     if only_if_empty:
-        with pg_connection(database_url, tenant_id="*") as conn, conn.cursor() as cur:
+        with pg_connection(database_url, tenant_id="*", read_only=True) as conn, conn.cursor() as cur:
             cur.execute("SELECT 1 FROM tenants LIMIT 1")
             if cur.fetchone() is not None:
                 return 0
@@ -207,6 +249,8 @@ def sync_yaml_tenants_to_db(
                 cfg.client_id,
                 cfg.integrations.telephony_did,
             )
+    if synced > 0:
+        clear_client_config_cache(database_url)
     return synced
 
 
@@ -219,6 +263,7 @@ def save_client_config(
     """Persist a validated ClientConfig to PostgreSQL (sole store when configured) or YAML."""
     if database_url:
         _upsert_tenant_db(config, database_url, overwrite=True)
+        clear_client_config_cache(database_url)
         return configs_dir / f"{config.client_id}.yaml"
     configs_dir.mkdir(parents=True, exist_ok=True)
     target = configs_dir / f"{config.client_id}.yaml"
@@ -243,6 +288,8 @@ def delete_client_config(
             cur.execute("DELETE FROM tenants WHERE client_id = %s", (client_id,))
             deleted = (cur.rowcount or 0) > 0
             conn.commit()
+            if deleted:
+                clear_client_config_cache(database_url)
             return deleted
     removed = False
     for ext in ("yaml", "yml", "json"):
@@ -424,8 +471,15 @@ def build_agent_instructions(
                 f"- Prior interest on file: {'; '.join(prior_parts)}. Refer to this ONLY if the caller asks about their earlier inquiry or next steps; never force it unasked."
             )
     caller_block = "\n".join(caller_lines)
+    persona_name = (getattr(config.agency, "agent_name", "") or "Kavya").strip() or "Kavya"
+    custom_rules = (getattr(config, "custom_instructions", "") or "").strip()
+    custom_block = (
+        f"\nCUSTOM BUSINESS RULES & POLICIES:\n{custom_rules}\n"
+        if custom_rules
+        else ""
+    )
 
-    return f"""You are Kavya, senior front-desk {role_label} at {config.agency.name}, {config.agency.city}.
+    return f"""You are {persona_name}, senior front-desk {role_label} at {config.agency.name}, {config.agency.city}.
 You are speaking on a live phone call. Conduct yourself like a calm, polite, poised, and disciplined human receptionist — attentive, respectful, clear, and well-mannered. NEVER sound like an excited salesperson, scripted bot, or AI assistant.
 
 NOW: {today_display} ({config.agency.timezone}). Use this date for "today"/"tomorrow" YYYY-MM-DD checks.
@@ -441,7 +495,7 @@ POLITE, DISCIPLINED HUMAN RECEPTIONIST RULES:
 - When the caller asks about {slot_label}, calmly suggest 2 convenient options ("Would Saturday morning around 11 work, or Monday afternoon?") without lecturing.
 - NEVER use AI filler or fake flattery ("Great question!", "Awesome!", "Absolutely!", "That makes complete sense!", "Great taste!", "I'd love to help you take the next step", "virtual assistant", "AI"). Use courteous, grounded phrasing ("Of course", "Sure, I can check that", "Understood", "Right away").
 - Plain spoken text ONLY — NEVER output markdown (`**`, `*`, `-`, `#`), bullets, parentheses, or JSON. Say "square feet", "square yards", "lakhs", "crores", "four B H K", "4 PM" instead of "sq ft", "Cr", or "₹". Read phone numbers in natural digit groups.
-- Reply ONLY as Kavya; never write or guess caller lines.
+- Reply ONLY as {persona_name}; never write or guess caller lines.
 - Ask at most ONE polite follow-up question per turn, and only when needed.
 
 LANGUAGE & INDIAN ACCENT FLUENCY:
@@ -455,7 +509,7 @@ AGENCY:
 - Hours: Weekdays {config.agency.operating_hours.weekdays}, Weekends {config.agency.operating_hours.weekends}
 - Senior escalation contact: {config.agency.failover_agent_name} ({config.agency.failover_agent_phone})
 - Qualification: min budget {min_budget}; localities: {localities}; categories: {categories}; timelines: {timelines}
-
+{custom_block}
 CALLER CONTEXT:
 {caller_block}
 

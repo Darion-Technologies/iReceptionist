@@ -574,10 +574,10 @@ export const FOOTER_COLUMNS = [
     title: 'PRODUCT',
     links: [
       { label: 'Interactive Demo', href: '#playground' },
+      { label: 'Plans & Pricing (INR)', href: '/pricing' },
       { label: 'Booking Workflows', href: '#indus-cowork' },
-      { label: 'Lead Qualification', href: '#playground' },
       { label: 'Google Calendar Sync', href: '#how-it-works' },
-      { label: 'RM Escalation', href: '#why-ireceptionist' },
+      { label: 'Contact Us', href: '/contact' },
     ],
   },
   {
@@ -611,10 +611,10 @@ export const FOOTER_COLUMNS = [
   {
     title: 'COMPLIANCE',
     links: [
-      { label: 'DPDP Controls', href: '#enterprise' },
-      { label: 'Call Recording Notice', href: '#enterprise' },
-      { label: 'Privacy Policy', href: '#privacy' },
-      { label: 'Terms of Service', href: '#terms' },
+      { label: 'Contact Us', href: '/contact' },
+      { label: 'Privacy Policy', href: '/privacy' },
+      { label: 'Terms & Conditions', href: '/terms' },
+      { label: 'Refunds & Cancellations', href: '/refunds' },
     ],
   },
 ];

@@ -5,14 +5,14 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from ireceptionist.integrations.cashfree_client import (
+    is_cashfree_configured,
+    is_direct_upi_configured,
+)
 from ireceptionist.integrations.pg_pool import (
     check_pg_health,
     close_all_pg_pools,
     pg_connection,
-)
-from ireceptionist.integrations.razorpay_client import (
-    is_direct_upi_configured,
-    is_razorpay_configured,
 )
 from ireceptionist.settings import AppSettings, get_settings
 
@@ -72,12 +72,39 @@ def evaluate_release_gates(
         (s.sarvam_api_key.strip() or s.deepgram_api_key.strip())
         and (s.groq_api_key.strip() or s.openai_api_key.strip())
     )
-    has_messaging = s.messaging_provider.lower() != "dry_run" and bool(
-        s.twilio_account_sid.strip() or s.gupshup_api_key.strip()
+    msg_provider = s.messaging_provider.strip().lower()
+    has_messaging = msg_provider != "dry_run" and bool(
+        (msg_provider == "twilio" and s.twilio_account_sid.strip() and s.twilio_auth_token.strip())
+        or (msg_provider == "gupshup" and s.gupshup_api_key.strip())
+        or (
+            msg_provider == "plivo"
+            and s.plivo_auth_id.strip()
+            and s.plivo_auth_token.strip()
+            and (s.plivo_sms_from.strip() or s.plivo_did_number.strip())
+        )
+        or (
+            msg_provider == "msg91"
+            and s.msg91_auth_key.strip()
+            and (
+                s.msg91_sms_template_id.strip()
+                or s.msg91_otp_template_id.strip()
+                or (
+                    s.msg91_whatsapp_integrated_number.strip()
+                    and (
+                        s.msg91_whatsapp_visit_template.strip()
+                        or s.msg91_whatsapp_alert_template.strip()
+                    )
+                )
+            )
+        )
+        or (
+            msg_provider not in {"twilio", "gupshup", "plivo", "msg91"}
+            and (s.twilio_account_sid.strip() or s.gupshup_api_key.strip())
+        )
     )
-    has_razorpay = is_razorpay_configured(s) and bool(s.razorpay_webhook_secret.strip())
+    has_cashfree = is_cashfree_configured(s)
     has_direct_upi = is_direct_upi_configured(s)
-    has_billing_payment = has_razorpay or has_direct_upi
+    has_billing_payment = has_cashfree or has_direct_upi
     has_google_oauth = bool(
         s.google_oauth_client_id.strip() and s.google_oauth_client_secret.strip()
     )
@@ -126,7 +153,7 @@ def evaluate_release_gates(
         "checks": pilot_checks,
         "payment_modes": {
             "direct_upi_ready": has_direct_upi,
-            "razorpay_webhook_ready": has_razorpay,
+            "cashfree_pg_ready": has_cashfree,
         },
         "rls_role_detail": rls_detail,
     }

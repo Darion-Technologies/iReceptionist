@@ -130,8 +130,8 @@ def test_livez_readyz_request_id_and_csrf_guard(
 
     # Server-to-server webhook POST without session cookie is not blocked by CSRF cookie guard
     webhook = client.post(
-        "/api/v1/billing/webhooks/razorpay",
-        headers={"Origin": "https://api.razorpay.com"},
+        "/api/v1/billing/webhooks/cashfree",
+        headers={"Origin": "https://api.cashfree.com"},
         content=b"{}",
     )
     assert webhook.status_code != 403 or "CSRF" not in webhook.text
@@ -141,12 +141,12 @@ def test_observability_secret_redaction_and_json_logs() -> None:
     sample = (
         "Failed connecting to postgresql://irecep_user:SuperSecretPass!@10.0.0.5:5432/db "
         "with Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig "
-        "and razorpay_key_secret=rzp_live_secret999"
+        "and cashfree_secret_key=cfsk_live_secret999"
     )
     redacted = redact_sensitive_text(sample)
     assert "SuperSecretPass!" not in redacted
     assert "eyJhbGciOiJIUzI1NiJ9" not in redacted
-    assert "rzp_live_secret999" not in redacted
+    assert "cfsk_live_secret999" not in redacted
     assert "postgresql://irecep_user:***@10.0.0.5:5432/db" in redacted
 
     tok = correlation_id_ctx.set("corr-xyz-42")

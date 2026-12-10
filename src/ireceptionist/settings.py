@@ -56,6 +56,7 @@ class AppSettings(BaseSettings):
     plivo_auth_id: str = ""
     plivo_auth_token: str = ""
     plivo_did_number: str = ""
+    plivo_sms_from: str = ""
     exotel_account_sid: str = ""
     exotel_api_key: str = ""
     exotel_api_token: str = ""
@@ -92,20 +93,36 @@ class AppSettings(BaseSettings):
     google_oauth_state_secret: str = ""
     google_tokens_dir: Path = Path("secrets/google_oauth")
 
-    # Billing, Direct UPI, Razorpay Subscriptions & GST Invoicing
+    # Billing, Direct UPI, Cashfree Payment Gateway & GST Invoicing
     merchant_upi_id: str = ""
     merchant_upi_name: str = ""
     merchant_alert_phone: str = ""
-    razorpay_key_id: str = ""
-    razorpay_key_secret: str = ""
-    razorpay_webhook_secret: str = ""
-    razorpay_plan_ids_json: str = ""
+    cashfree_app_id: str = ""
+    cashfree_secret_key: str = ""
+    cashfree_env: str = "sandbox"
+    cashfree_api_version: str = "2026-01-01"
     supplier_legal_name: str = "Darion Group Technologies Pvt Ltd"
     supplier_gstin: str = ""
     supplier_state_code: str = "36"
 
-    # Messaging (WhatsApp / SMS)
+    # Messaging (WhatsApp / SMS / OTP)
     messaging_provider: str = "dry_run"
+    otp_provider: str = ""
+    msg91_auth_key: str = ""
+    msg91_otp_template_id: str = ""
+    msg91_otp_expiry_minutes: int = 10
+    msg91_sms_template_id: str = ""
+    msg91_sms_agent_template_id: str = ""
+    msg91_sms_alert_template_id: str = ""
+    msg91_whatsapp_integrated_number: str = ""
+    msg91_whatsapp_visit_template: str = ""
+    msg91_whatsapp_agent_template: str = ""
+    msg91_whatsapp_alert_template: str = ""
+    msg91_whatsapp_otp_template: str = ""
+    msg91_whatsapp_otp_copy_button: bool = False
+    msg91_whatsapp_language_code: str = "en"
+    msg91_whatsapp_visit_vars: str = ""
+    msg91_whatsapp_agent_vars: str = ""
     twilio_account_sid: str = ""
     twilio_auth_token: str = ""
     twilio_whatsapp_from: str = ""

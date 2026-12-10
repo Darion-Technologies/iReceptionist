@@ -343,7 +343,8 @@ export interface InvoiceItem {
   gst_inr: number;
   total_inr: number;
   status: 'draft' | 'issued' | 'paid' | 'void';
-  razorpay_payment_id: string;
+  cashfree_order_id?: string;
+  cashfree_payment_id: string;
   plan_code?: string;
   billing_cycle?: string;
   upi_utr?: string;
@@ -365,7 +366,7 @@ export interface ClientUsageSummary {
     included_voice_minutes: number;
     included_notifications: number;
     overage_policy: 'auto_overage' | 'failover_cap';
-    razorpay_subscription_id?: string;
+    cashfree_order_id?: string;
     gstin: string;
     billing_email: string;
     current_period_start: string;
@@ -399,9 +400,11 @@ export interface AdminUsageOverview {
     client_id: string;
     agency_name: string;
     city: string;
-    plan_code: string;
+    plan_code: 'pilot' | 'starter' | 'growth' | 'enterprise';
     plan_name: string;
-    status: string;
+    billing_cycle?: 'monthly' | 'annual';
+    overage_policy?: 'auto_overage' | 'failover_cap';
+    status: 'trialing' | 'active' | 'past_due' | 'paused' | 'cancelled';
     monthly_price_inr: number;
     voice_minutes_used: number;
     included_voice_minutes: number;

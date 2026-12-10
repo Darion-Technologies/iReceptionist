@@ -1,13 +1,14 @@
-"""Razorpay Subscriptions / Webhook verification and GST Tax Invoice renderer."""
+"""Cashfree Payment Gateway client, webhook verification, Direct UPI QR, and GST Tax Invoice renderer."""
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import html
-import json
 from typing import Any
 from urllib.parse import urlencode
+from uuid import uuid4
 
 import httpx
 import segno
@@ -19,11 +20,26 @@ from ireceptionist.integrations.billing_storage import (
 )
 from ireceptionist.settings import AppSettings
 
-RAZORPAY_SUBSCRIPTIONS_URL = "https://api.razorpay.com/v1/subscriptions"
+CASHFREE_SANDBOX_BASE_URL = "https://sandbox.cashfree.com/pg"
+CASHFREE_PRODUCTION_BASE_URL = "https://api.cashfree.com/pg"
 
 
-def is_razorpay_configured(settings: AppSettings) -> bool:
-    return bool(settings.razorpay_key_id.strip() and settings.razorpay_key_secret.strip())
+def resolve_cashfree_env(settings: AppSettings) -> str:
+    """Return normalized Cashfree environment ('sandbox' or 'production')."""
+    env = settings.cashfree_env.strip().lower()
+    return "production" if env == "production" else "sandbox"
+
+
+def resolve_cashfree_base_url(settings: AppSettings) -> str:
+    """Return Cashfree PG API base URL matching `CASHFREE_ENV`."""
+    if resolve_cashfree_env(settings) == "production":
+        return CASHFREE_PRODUCTION_BASE_URL
+    return CASHFREE_SANDBOX_BASE_URL
+
+
+def is_cashfree_configured(settings: AppSettings) -> bool:
+    """Return True when both Cashfree App ID and Secret Key are configured."""
+    return bool(settings.cashfree_app_id.strip() and settings.cashfree_secret_key.strip())
 
 
 def is_direct_upi_configured(settings: AppSettings) -> bool:
@@ -56,72 +72,165 @@ def render_upi_qr_data_uri(upi_uri: str) -> str:
     return segno.make(upi_uri, error="m").svg_data_uri(scale=5, border=2, dark="#131313")
 
 
-def verify_razorpay_signature(body: bytes, signature: str, secret: str) -> bool:
-    """Verify `X-Razorpay-Signature` HMAC-SHA256 hex signature."""
-    if not secret or not signature:
+def verify_cashfree_signature(
+    *,
+    raw_body: bytes,
+    timestamp: str,
+    signature: str,
+    secret_key: str,
+) -> bool:
+    """Verify Cashfree `x-webhook-signature` (Base64 HMAC-SHA256 of timestamp + raw_body)."""
+    clean_secret = secret_key.strip()
+    clean_ts = timestamp.strip()
+    clean_sig = signature.strip()
+    if not clean_secret or not clean_ts or not clean_sig:
         return False
-    expected = hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(expected, signature.strip())
+    signed_payload = clean_ts.encode("utf-8") + raw_body
+    digest = hmac.new(clean_secret.encode("utf-8"), signed_payload, hashlib.sha256).digest()
+    expected = base64.b64encode(digest).decode("utf-8")
+    return hmac.compare_digest(expected, clean_sig)
 
 
-async def create_razorpay_subscription(
+def _cashfree_headers(settings: AppSettings) -> dict[str, str]:
+    return {
+        "x-client-id": settings.cashfree_app_id.strip(),
+        "x-client-secret": settings.cashfree_secret_key.strip(),
+        "x-api-version": settings.cashfree_api_version.strip() or "2026-01-01",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+
+
+def _sanitize_cashfree_id(value: str, fallback: str) -> str:
+    cleaned = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in value.strip())
+    return (cleaned or fallback)[:48]
+
+
+def _normalize_indian_phone(phone: str) -> str:
+    digits = "".join(ch for ch in (phone or "") if ch.isdigit())
+    if len(digits) >= 10:
+        return digits[-10:]
+    return "9999999999"
+
+
+async def create_cashfree_order(
     *,
     client_id: str,
     plan_code: str,
     billing_cycle: str,
+    amount_inr: float,
     customer_email: str,
+    customer_phone: str,
+    customer_name: str,
+    invoice_id: str,
     settings: AppSettings,
 ) -> dict[str, Any]:
-    """Create a Razorpay recurring subscription (or sandbox preview when keys are unset)."""
-    plan_key = f"{plan_code}_{billing_cycle}"
-    plan_id = ""
-    if settings.razorpay_plan_ids_json.strip():
-        try:
-            mapping = json.loads(settings.razorpay_plan_ids_json)
-            plan_id = str(mapping.get(plan_key, "")).strip()
-        except (json.JSONDecodeError, TypeError, ValueError):
-            plan_id = ""
+    """Create a Cashfree PG order in INR rupees (or sandbox preview when keys are unset)."""
+    order_id = _sanitize_cashfree_id(
+        f"cf_{client_id[:14]}_{uuid4().hex[:10]}",
+        f"cf_{uuid4().hex[:16]}",
+    )
+    customer_id = _sanitize_cashfree_id(f"cust_{client_id}", "cust_irecep")
 
-    if not is_razorpay_configured(settings) or not plan_id:
+    if not is_cashfree_configured(settings):
         if settings.app_env.lower() == "production":
             raise RuntimeError(
-                "Razorpay billing is not configured in production (RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET, RAZORPAY_PLAN_IDS_JSON required)."
+                "Cashfree billing is not configured in production (CASHFREE_APP_ID and CASHFREE_SECRET_KEY required)."
             )
-        sandbox_sub_id = f"sub_sandbox_{client_id[:16]}_{plan_code}"
         return {
             "mode": "sandbox",
-            "subscription_id": sandbox_sub_id,
-            "customer_id": f"cust_sandbox_{client_id[:16]}",
-            "short_url": None,
+            "order_id": order_id,
+            "cf_order_id": f"cf_sandbox_{uuid4().hex[:8]}",
+            "payment_session_id": None,
+            "customer_id": customer_id,
+            "cashfree_env": "sandbox",
             "status": "active",
             "detail": (
                 f"Activated in local sandbox mode ({PLAN_CATALOG[plan_code]['name']}). "
-                "Add RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET, and RAZORPAY_PLAN_IDS_JSON to enable live UPI Autopay checkout."
+                "Add CASHFREE_APP_ID and CASHFREE_SECRET_KEY to enable live Cashfree checkout."
             ),
         }
 
-    total_count = 12 if billing_cycle == "monthly" else 5
+    base_url = resolve_cashfree_base_url(settings)
+    public_base = settings.public_base_url.strip().rstrip("/")
+    order_meta: dict[str, str] = {}
+    if public_base:
+        order_meta["return_url"] = f"{public_base}/client/{client_id}?cf_order_id={{order_id}}"
+        order_meta["notify_url"] = f"{public_base}/api/v1/billing/webhooks/cashfree"
+
+    payload: dict[str, Any] = {
+        "order_id": order_id,
+        "order_amount": round(float(amount_inr), 2),
+        "order_currency": "INR",
+        "customer_details": {
+            "customer_id": customer_id,
+            "customer_phone": _normalize_indian_phone(customer_phone),
+            **({"customer_email": customer_email.strip()} if customer_email.strip() else {}),
+            **({"customer_name": customer_name.strip()[:100]} if customer_name.strip() else {}),
+        },
+        "order_note": f"iReceptionist {PLAN_CATALOG[plan_code]['name']} ({billing_cycle})",
+        "order_tags": {
+            "client_id": client_id[:50],
+            "plan_code": plan_code,
+            "billing_cycle": billing_cycle,
+            "invoice_id": invoice_id[:50],
+        },
+    }
+    if order_meta:
+        payload["order_meta"] = order_meta
+
     async with httpx.AsyncClient(timeout=15.0) as client:
         resp = await client.post(
-            RAZORPAY_SUBSCRIPTIONS_URL,
-            auth=(settings.razorpay_key_id.strip(), settings.razorpay_key_secret.strip()),
-            json={
-                "plan_id": plan_id,
-                "total_count": total_count,
-                "customer_notify": 1,
-                "notes": {"client_id": client_id, "plan_code": plan_code, "billing_cycle": billing_cycle},
-                **({"notify_info": {"notify_email": customer_email}} if customer_email else {}),
-            },
+            f"{base_url}/orders",
+            headers=_cashfree_headers(settings),
+            json=payload,
         )
         resp.raise_for_status()
         data = resp.json()
+
     return {
-        "mode": "live",
-        "subscription_id": str(data.get("id", "")),
-        "customer_id": str(data.get("customer_id", "")),
-        "short_url": data.get("short_url"),
-        "status": str(data.get("status", "created")),
-        "detail": "Redirecting to Razorpay UPI Autopay / Card mandate checkout.",
+        "mode": "cashfree",
+        "order_id": str(data.get("order_id") or order_id),
+        "cf_order_id": str(data.get("cf_order_id") or ""),
+        "payment_session_id": str(data.get("payment_session_id") or ""),
+        "customer_id": customer_id,
+        "cashfree_env": resolve_cashfree_env(settings),
+        "status": str(data.get("order_status") or "ACTIVE"),
+        "detail": "Opening Cashfree secure payment checkout.",
+    }
+
+
+async def fetch_cashfree_order(
+    *,
+    order_id: str,
+    settings: AppSettings,
+) -> dict[str, Any]:
+    """Fetch authoritative Cashfree order status via `GET /pg/orders/{order_id}`."""
+    if not is_cashfree_configured(settings):
+        raise RuntimeError("Cashfree credentials are not configured.")
+    base_url = resolve_cashfree_base_url(settings)
+    headers = _cashfree_headers(settings)
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        resp = await client.get(f"{base_url}/orders/{order_id}", headers=headers)
+        resp.raise_for_status()
+        order_data = resp.json()
+        cf_payment_id = ""
+        if str(order_data.get("order_status", "")).upper() == "PAID":
+            pay_resp = await client.get(f"{base_url}/orders/{order_id}/payments", headers=headers)
+            if pay_resp.status_code == 200:
+                payments = pay_resp.json()
+                if isinstance(payments, list):
+                    for p in payments:
+                        if str(p.get("payment_status", "")).upper() == "SUCCESS":
+                            cf_payment_id = str(p.get("cf_payment_id") or "")
+                            break
+    return {
+        "order_id": str(order_data.get("order_id") or order_id),
+        "cf_order_id": str(order_data.get("cf_order_id") or ""),
+        "order_status": str(order_data.get("order_status") or ""),
+        "order_amount": float(order_data.get("order_amount") or 0.0),
+        "order_tags": order_data.get("order_tags") or {},
+        "cf_payment_id": cf_payment_id,
     }
 
 
@@ -193,6 +302,10 @@ def render_gst_invoice_html(
         {utr_line}
       </div>
     </div>"""
+    pay_ref_display = (
+        invoice.cashfree_payment_id
+        or (f"UTR {invoice.upi_utr}" if invoice.upi_utr else "Pending Settlement")
+    )
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -255,7 +368,7 @@ def render_gst_invoice_html(
     </table>
 
     <p class="muted" style="margin-top:24px;">
-      Payment Reference: {html.escape(invoice.razorpay_payment_id or (f"UTR {invoice.upi_utr}" if invoice.upi_utr else "Pending Settlement"))} · Generated electronically by iReceptionist Billing.
+      Payment Reference: {html.escape(pay_ref_display)} · Generated electronically by iReceptionist Billing.
     </p>{upi_section}
   </div>
 </body>
@@ -314,7 +427,10 @@ def render_gst_invoice_pdf(
     else:
         lines.append((f"IGST @ 18% (SAC 998314):                           INR {invoice.gst_inr:,.2f}", 11, 590))
     total_pdf_label = "TOTAL PAYABLE (incl. 18% GST):" if gst_active else "TOTAL PAYABLE (NON-GST):      "
-    pay_ref = invoice.razorpay_payment_id or (f"UTR {invoice.upi_utr}" if invoice.upi_utr else "Pending Settlement")
+    pay_ref = (
+        invoice.cashfree_payment_id
+        or (f"UTR {invoice.upi_utr}" if invoice.upi_utr else "Pending Settlement")
+    )
     lines.extend(
         [
             ("--------------------------------------------------------------------------", 10, 550),

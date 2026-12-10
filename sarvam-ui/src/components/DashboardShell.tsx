@@ -152,15 +152,11 @@ export function DashboardShell({
               <span>Client Portal</span>
             </Link>
           )}
-          {authMe?.user?.global_role === 'superadmin' && (
+          {roleLabel === 'Superadmin' && (
             <Link
               to="/admin"
               onClick={() => setMobileSidebarOpen(false)}
-              className={`flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg text-[12.5px] font-matter ${
-                roleLabel === 'Superadmin'
-                  ? 'text-sr-indigo-800 font-medium bg-sr-indigo-50/40'
-                  : 'text-tx-secondary hover:bg-[#f4f5f8] hover:text-tx'
-              }`}
+              className="flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg text-[12.5px] font-matter text-sr-indigo-800 font-medium bg-sr-indigo-50/40"
             >
               <NavMenuIcon iconKey="server" className="w-3.5 h-3.5" />
               <span>Superadmin Console</span>

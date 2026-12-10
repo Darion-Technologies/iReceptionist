@@ -153,11 +153,11 @@ MERCHANT_UPI_ID=yourname@okaxis
 MERCHANT_UPI_NAME=Darion Group Technologies
 MERCHANT_ALERT_PHONE=+9198XXXXXXXX
 
-# Payments: Option B — Razorpay Subscriptions (Optional if using Direct UPI above)
-# RAZORPAY_KEY_ID=rzp_live_...
-# RAZORPAY_KEY_SECRET=...
-# RAZORPAY_WEBHOOK_SECRET=...
-# RAZORPAY_PLAN_IDS_JSON={"pilot_monthly":"plan_...","starter_monthly":"plan_...","growth_monthly":"plan_...","enterprise_monthly":"plan_..."}
+# Payments: Option B — Cashfree Payment Gateway (Optional if using Direct UPI above)
+# CASHFREE_APP_ID=...
+# CASHFREE_SECRET_KEY=...
+# CASHFREE_ENV=production
+# CASHFREE_API_VERSION=2026-01-01
 SUPPLIER_LEGAL_NAME=Darion Group Technologies Pvt Ltd
 SUPPLIER_GSTIN=36XXXXXXXXXXXXX
 SUPPLIER_STATE_CODE=36
@@ -209,10 +209,10 @@ curl -fsS https://ireceptionist.darion.in/readyz
    - Authorized Redirect URIs:
      - `https://ireceptionist.darion.in/api/v1/integrations/google/callback`
      - `https://ireceptionist.darion.in/api/v1/auth/google/callback` *(for "Continue with Google" SSO)*
-2. **Razorpay Dashboard → Webhooks *(optional if using Direct UPI QR)*:**
-   - URL: `https://ireceptionist.darion.in/api/v1/billing/webhooks/razorpay`
-   - Secret: match `RAZORPAY_WEBHOOK_SECRET` in `.env`
-   - Events: `subscription.activated`, `subscription.charged`, `subscription.pending`, `subscription.halted`, `subscription.cancelled`, `invoice.payment_failed`
+2. **Cashfree Merchant Dashboard → Webhooks *(optional if using Direct UPI QR)*:**
+   - URL: `https://ireceptionist.darion.in/api/v1/billing/webhooks/cashfree`
+   - API Version: `2025-01-01` or `2026-01-01` (verified via `x-webhook-signature` + `x-webhook-timestamp` using `CASHFREE_SECRET_KEY`)
+   - Events: `PAYMENT_SUCCESS_WEBHOOK`, `PAYMENT_FAILED_WEBHOOK`, `PAYMENT_USER_DROPPED_WEBHOOK`
 3. **Plivo + LiveKit SIP:**
    - Verify your Plivo DID routes to LiveKit Inbound SIP Trunk (`*.sip.livekit.cloud`), and if using Plivo XML Answer URL, point it to `https://ireceptionist.darion.in/telephony/plivo/inbound`.
 

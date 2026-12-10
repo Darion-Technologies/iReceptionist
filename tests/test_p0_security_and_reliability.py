@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
@@ -216,7 +217,7 @@ def test_rbac_authoritative_call_duration_and_webhook_dedup(tmp_path: Path) -> N
     auth_store = AuthStorage(sqlite_path=str(db_file))
     billing_store = BillingStorage(sqlite_path=str(db_file))
 
-    rzp_secret = "rzp_wh_secret_12345"
+    cf_secret = "cf_wh_secret_12345"
     cfg = AppSettings(
         _env_file=None,
         app_env="test",
@@ -225,7 +226,7 @@ def test_rbac_authoritative_call_duration_and_webhook_dedup(tmp_path: Path) -> N
         client_configs_dir=configs_dir,
         database_url="",
         sqlite_db_path=db_file,
-        razorpay_webhook_secret=rzp_secret,
+        cashfree_secret_key=cf_secret,
     )
     app = create_app()
     app.dependency_overrides[get_settings] = lambda: cfg
@@ -293,26 +294,40 @@ def test_rbac_authoritative_call_duration_and_webhook_dedup(tmp_path: Path) -> N
         json={"call_session_id": other_sess.id, "duration_seconds": 60},
     ).status_code == 403
 
-    # Razorpay webhook replay deduplication
+    # Cashfree webhook replay deduplication
     wh_body = json.dumps(
         {
-            "event": "subscription.charged",
-            "payload": {
-                "subscription": {"entity": {"id": "sub_1", "notes": {"client_id": "darion_demo_realty"}}},
-                "payment": {"entity": {"id": "pay_unique_1"}},
+            "type": "PAYMENT_SUCCESS_WEBHOOK",
+            "data": {
+                "order": {
+                    "order_id": "cf_ord_1",
+                    "order_tags": {"client_id": "darion_demo_realty"},
+                },
+                "payment": {"cf_payment_id": "cf_pay_unique_1", "payment_status": "SUCCESS"},
             },
         }
     ).encode("utf-8")
-    sig = hmac.new(rzp_secret.encode("utf-8"), wh_body, hashlib.sha256).hexdigest()
+    ts = "1733830000000"
+    sig = base64.b64encode(
+        hmac.new(cf_secret.encode("utf-8"), ts.encode("utf-8") + wh_body, hashlib.sha256).digest()
+    ).decode("utf-8")
     first = TestClient(app).post(
-        "/api/v1/billing/webhooks/razorpay",
+        "/api/v1/billing/webhooks/cashfree",
         content=wh_body,
-        headers={"X-Razorpay-Signature": sig, "X-Razorpay-Event-Id": "evt_1"},
+        headers={
+            "x-webhook-signature": sig,
+            "x-webhook-timestamp": ts,
+            "x-idempotency-key": "evt_cf_1",
+        },
     )
     second = TestClient(app).post(
-        "/api/v1/billing/webhooks/razorpay",
+        "/api/v1/billing/webhooks/cashfree",
         content=wh_body,
-        headers={"X-Razorpay-Signature": sig, "X-Razorpay-Event-Id": "evt_1"},
+        headers={
+            "x-webhook-signature": sig,
+            "x-webhook-timestamp": ts,
+            "x-idempotency-key": "evt_cf_1",
+        },
     )
     assert first.status_code == 200 and first.json().get("duplicate") is not True
     assert second.status_code == 200 and second.json().get("duplicate") is True

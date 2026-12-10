@@ -160,15 +160,37 @@ export function OnboardingWizardPage() {
       title={`Set up ${agencyName}`}
       subtitle="Configure your greeting, catalog, hours, and calendar rules in five quick steps."
       rightSlot={
-        <Link
-          to={`/client/${clientId}`}
-          className="h-9 px-4 rounded-xl border border-[#dcdfe9] bg-white flex items-center text-xs font-medium text-tx hover:bg-[#f4f5f8]"
-        >
-          Skip to Portal →
-        </Link>
+        <div className="flex flex-wrap items-center gap-2">
+          <Link
+            to={clientId ? `/agent-builder/${encodeURIComponent(clientId)}` : '/agent-builder'}
+            className="h-9 px-4 rounded-xl bg-sr-indigo-600 hover:bg-sr-indigo-500 flex items-center text-xs font-medium text-white"
+          >
+            Prompt-to-Agent Studio →
+          </Link>
+          <Link
+            to={`/client/${clientId}`}
+            className="h-9 px-4 rounded-xl border border-[#dcdfe9] bg-white flex items-center text-xs font-medium text-tx hover:bg-[#f4f5f8]"
+          >
+            Skip to Portal →
+          </Link>
+        </div>
       }
     >
       <div className="max-w-3xl mx-auto space-y-5">
+        <div className="rounded-2xl border border-sr-indigo-200 bg-sr-indigo-50/60 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+          <div>
+            <span className="font-semibold text-sr-indigo-950">Want fully autonomous 1-prompt setup?</span>
+            <span className="text-sr-indigo-900/80 ml-1.5">
+              Describe your business once and let AI plan, configure, verify, and launch your agent automatically.
+            </span>
+          </div>
+          <Link
+            to={clientId ? `/agent-builder/${encodeURIComponent(clientId)}` : '/agent-builder'}
+            className="shrink-0 font-semibold text-sr-indigo-800 hover:underline"
+          >
+            Open Prompt-to-Agent →
+          </Link>
+        </div>
         {/* Progress Stepper */}
         <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
           {STEP_TITLES.map((label, idx) => (

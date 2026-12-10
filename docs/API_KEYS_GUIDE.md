@@ -137,11 +137,18 @@ Leave `GOOGLE_CALENDAR_CREDENTIALS_FILE` blank during local testing to use the d
 
 ---
 
-## 8. WhatsApp & SMS Notifications (Twilio or Gupshup)
+## 8. WhatsApp, SMS & OTP Notifications (MSG91, Twilio, Gupshup, or Plivo)
 
 Keep `MESSAGING_PROVIDER=dry_run` in `.env` to log confirmations locally without sending real messages.
 
-### Option A: Twilio (WhatsApp + SMS)
+### Option A: MSG91 (Recommended for India OTP + SMS + WhatsApp)
+1. Log in at [https://control.msg91.com](https://control.msg91.com) and copy your **Authkey** into `MSG91_AUTH_KEY`.
+2. For **Mobile OTP** (`/api/v5/otp`): create an OTP template containing `##OTP##` and set `MSG91_OTP_TEMPLATE_ID`.
+3. For **Transactional SMS** (`/api/v5/flow`): set `MSG91_SMS_TEMPLATE_ID` (and optionally `MSG91_SMS_AGENT_TEMPLATE_ID`, `MSG91_SMS_ALERT_TEMPLATE_ID`).
+4. For **WhatsApp** (`/api/v5/whatsapp/whatsapp-outbound-message/bulk/`): set `MSG91_WHATSAPP_INTEGRATED_NUMBER`, `MSG91_WHATSAPP_VISIT_TEMPLATE`, `MSG91_WHATSAPP_ALERT_TEMPLATE`, and optionally `MSG91_WHATSAPP_OTP_TEMPLATE`.
+5. Set `MESSAGING_PROVIDER=msg91` (and optionally `OTP_PROVIDER=msg91`) in `.env`.
+
+### Option B: Twilio (WhatsApp + SMS)
 1. Log in at [https://console.twilio.com](https://console.twilio.com).
 2. From the **Account Info** panel copy:
    - **Account SID** → `TWILIO_ACCOUNT_SID`
@@ -150,7 +157,7 @@ Keep `MESSAGING_PROVIDER=dry_run` in `.env` to log confirmations locally without
 4. Copy your SMS-capable Twilio number into `TWILIO_SMS_FROM`.
 5. Set `MESSAGING_PROVIDER=twilio` in `.env`.
 
-### Option B: Gupshup (WhatsApp)
+### Option C: Gupshup (WhatsApp)
 1. Log in at [https://www.gupshup.io](https://www.gupshup.io) and open your WhatsApp Business API app.
 2. Copy:
    - **API Key** → `GUPSHUP_API_KEY`

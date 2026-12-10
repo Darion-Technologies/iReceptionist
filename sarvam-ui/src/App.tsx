@@ -41,6 +41,9 @@ const VoiceDemoPage = lazy(() =>
 const OnboardingWizardPage = lazy(() =>
   import('./pages/OnboardingWizardPage').then((m) => ({ default: m.OnboardingWizardPage }))
 );
+const AgentBuilderPage = lazy(() =>
+  import('./pages/AgentBuilderPage').then((m) => ({ default: m.AgentBuilderPage }))
+);
 const AccountPage = lazy(() =>
   import('./pages/AuthPages').then((m) => ({ default: m.AccountPage }))
 );
@@ -64,6 +67,21 @@ const VerifyMobilePage = lazy(() =>
 );
 const VerifyEmailPage = lazy(() =>
   import('./pages/AuthPages').then((m) => ({ default: m.VerifyEmailPage }))
+);
+const PricingPage = lazy(() =>
+  import('./pages/CompliancePages').then((m) => ({ default: m.PricingPage }))
+);
+const ContactPage = lazy(() =>
+  import('./pages/CompliancePages').then((m) => ({ default: m.ContactPage }))
+);
+const TermsPage = lazy(() =>
+  import('./pages/CompliancePages').then((m) => ({ default: m.TermsPage }))
+);
+const RefundPolicyPage = lazy(() =>
+  import('./pages/CompliancePages').then((m) => ({ default: m.RefundPolicyPage }))
+);
+const PrivacyPolicyPage = lazy(() =>
+  import('./pages/CompliancePages').then((m) => ({ default: m.PrivacyPolicyPage }))
 );
 
 function LandingPage() {
@@ -178,6 +196,11 @@ export default function App() {
       >
         <Routes>
         <Route path="/" element={<LandingPage />} />
+        <Route path="/pricing" element={<PricingPage />} />
+        <Route path="/contact" element={<ContactPage />} />
+        <Route path="/terms" element={<TermsPage />} />
+        <Route path="/refunds" element={<RefundPolicyPage />} />
+        <Route path="/privacy" element={<PrivacyPolicyPage />} />
         <Route path="/demo" element={<VoiceDemoPage />} />
         <Route path="/demo/:clientId" element={<VoiceDemoPage />} />
         <Route path="/book" element={<BookWorkspaceNotice />} />
@@ -191,6 +214,8 @@ export default function App() {
         <Route path="/reset-password" element={<ResetPasswordPage />} />
         <Route path="/invite/:token" element={<InviteAcceptPage />} />
         <Route path="/onboarding" element={<OnboardingWizardPage />} />
+        <Route path="/agent-builder" element={<AgentBuilderPage />} />
+        <Route path="/agent-builder/:clientId" element={<AgentBuilderPage />} />
         <Route path="/account" element={<AccountPage />} />
         <Route path="/client" element={<ClientEntryRedirect />} />
         <Route path="/client/:clientId" element={<ClientPortalPage />} />

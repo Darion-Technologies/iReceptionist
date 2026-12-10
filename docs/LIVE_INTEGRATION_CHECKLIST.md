@@ -11,7 +11,7 @@ Required environment variables when `APP_ENV=production`:
 - `PUBLIC_BASE_URL` (`https://...`, used for OAuth callbacks and visit-management links)
 - `TRUST_PROXY_HEADERS=true` (when behind TLS-terminating Caddy / Nginx reverse proxy so Plivo Signature V2 URL matches `https://`)
 - `CORS_ALLOW_ORIGINS` (explicit allowed origin list if frontend is served cross-origin)
-- `RAZORPAY_WEBHOOK_SECRET` (required whenever `RAZORPAY_KEY_ID`/`RAZORPAY_KEY_SECRET` are set)
+- `CASHFREE_APP_ID` and `CASHFREE_SECRET_KEY` (both required together whenever Cashfree PG is enabled)
 - `PLIVO_AUTH_TOKEN` and/or `EXOTEL_API_TOKEN` (webhooks fail closed `503` without secrets in enforced/production mode)
 
 Apply SQL migrations in order before starting `api` and `voice-worker`:
@@ -32,7 +32,7 @@ psql "$DATABASE_URL" -f migrations/004_tenants_rls_and_rate_limits.sql
 | **Sarvam Voice Cloning (`svc-*`)** | Run 3-turn streaming call with barge-in and language switch using a consented `svc-*` voice ID | Zero WebSocket crashes; clean `aclose()` | UNVERIFIED |
 | **Google Calendar OAuth & Sync** | Complete OAuth connect in `/client/<id>`; book slot; verify real `calendar_event_id` in Google Calendar; reschedule & cancel | Google Calendar event ID + free/busy block reflected | UNVERIFIED |
 | **WhatsApp / SMS (Twilio/Gupshup)** | Trigger booking with `MESSAGING_PROVIDER=twilio` or `gupshup`; confirm prospect & RM both receive messages and `usage_ledger` records `2` per channel | Provider delivery SIDs + `usage_ledger` rows | UNVERIFIED |
-| **Razorpay Live Checkout & Webhook** | Create test-mode Razorpay subscription -> send `subscription.charged` -> verify invoice paid & replay deduplicated | Razorpay payment ID + single paid invoice | UNVERIFIED |
+| **Cashfree Live Checkout & Webhook** | Create sandbox Cashfree order -> complete checkout or send `PAYMENT_SUCCESS_WEBHOOK` -> verify `GET /pg/orders/{order_id}`, invoice paid & replay deduplicated | Cashfree `cf_payment_id` + single paid invoice | UNVERIFIED |
 | **Backup & Restore** | Take `pg_dump` snapshot of staging DB via `scripts/backup_restore_verify.py`, verify archive TOC, and run `--restore-dsn` against isolated scratch DB | `pg_dump` (`63248` bytes) + `pg_restore --list` (34 TOC tables, 13 required tables) verified; live `--restore-dsn` against separate scratch DB pending | **PARTIAL** |
 
 ## 3. Initial Unit Economics Measurement Plan

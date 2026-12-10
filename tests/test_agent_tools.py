@@ -451,3 +451,46 @@ async def test_switch_language_telugu_prosody_and_multilingual_farewells() -> No
     assert is_caller_closing("సరే అండీ థాంక్యూ") is True
     assert is_caller_closing("ठीक है जी धन्यवाद") is True
     assert is_agent_farewell("చాలా సంతోషం అండీ, take care, bye అండీ!") is True
+
+
+def test_pipeline_with_fallback_wraps_sarvam_when_spare_keys_exist() -> None:
+    from livekit.agents import llm as lk_llm
+    from livekit.agents import stt as lk_stt
+    from livekit.agents import tts as lk_tts
+
+    from ireceptionist.agent.pipeline import (
+        build_llm_with_fallback,
+        build_stt_with_fallback,
+        build_tts_with_fallback,
+    )
+
+    cfg = load_client_config("darion_demo_realty", Path("configs/clients"))
+    settings = AppSettings(
+        _env_file=None,
+        deepgram_api_key="test-dg",
+        groq_api_key="test-groq",
+        sarvam_api_key="test-sarvam",
+    )
+    stt_inst = build_stt_with_fallback(cfg.voice_pipeline, settings)
+    llm_inst = build_llm_with_fallback(cfg.voice_pipeline, settings)
+    session_tts, primary_tts = build_tts_with_fallback(cfg.voice_pipeline, settings)
+
+    assert isinstance(stt_inst, lk_stt.FallbackAdapter)
+    assert isinstance(llm_inst, lk_llm.FallbackAdapter)
+    assert isinstance(session_tts, lk_tts.FallbackAdapter)
+    assert hasattr(primary_tts, "update_options")
+
+    # Without spare keys, primary instances are returned directly.
+    sarvam_only = AppSettings(
+        _env_file=None,
+        sarvam_api_key="test-sarvam",
+        deepgram_api_key="",
+        groq_api_key="",
+        openai_api_key="",
+        cartesia_api_key="",
+        eleven_api_key="",
+    )
+    solo_tts, solo_primary = build_tts_with_fallback(cfg.voice_pipeline, sarvam_only)
+    assert solo_tts is solo_primary
+    assert not isinstance(build_stt_with_fallback(cfg.voice_pipeline, sarvam_only), lk_stt.FallbackAdapter)
+    assert not isinstance(build_llm_with_fallback(cfg.voice_pipeline, sarvam_only), lk_llm.FallbackAdapter)

@@ -26,16 +26,7 @@ _LOGGER = logging.getLogger(__name__)
 
 
 def _dispatcher_for_settings(settings: AppSettings) -> MessagingDispatcher:
-    return MessagingDispatcher(
-        provider=settings.messaging_provider,
-        twilio_account_sid=settings.twilio_account_sid,
-        twilio_auth_token=settings.twilio_auth_token,
-        twilio_whatsapp_from=settings.twilio_whatsapp_from,
-        twilio_sms_from=settings.twilio_sms_from,
-        gupshup_api_key=settings.gupshup_api_key,
-        gupshup_app_name=settings.gupshup_app_name,
-        gupshup_source_number=settings.gupshup_source_number,
-    )
+    return MessagingDispatcher.from_settings(settings)
 
 
 def submit_action_proposal(

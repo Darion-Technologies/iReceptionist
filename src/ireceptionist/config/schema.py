@@ -18,6 +18,7 @@ class AgencyProfile(BaseModel):
     failover_agent_name: str
     failover_agent_phone: str
     agent_email: str = ""
+    agent_name: str = "Kavya"
 
 
 class VoicePipelineProfile(BaseModel):
@@ -81,3 +82,12 @@ class ClientConfig(BaseModel):
     inventory: list[PropertyListing] = Field(default_factory=list)
     faqs: list[FAQItem] = Field(default_factory=list)
     integrations: ClientIntegrations = Field(default_factory=ClientIntegrations)
+    custom_instructions: str = ""
+    autonomous_workflows: list[str] = Field(
+        default_factory=lambda: [
+            "missed_call_callback",
+            "nurture_followup",
+            "reschedule_recovery",
+            "human_escalation",
+        ]
+    )

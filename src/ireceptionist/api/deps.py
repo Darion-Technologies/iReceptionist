@@ -7,6 +7,7 @@ from typing import Annotated
 
 from fastapi import Depends
 
+from ireceptionist.agent.prompt_storage import PromptBuilderStorage
 from ireceptionist.evals import EvaluationStorage
 from ireceptionist.integrations import CallStorage
 from ireceptionist.knowledge import KnowledgeStorage
@@ -78,3 +79,19 @@ def get_evaluation_storage(
 
 get_evaluation_storage.cache_clear = _cached_evaluation_storage.cache_clear  # type: ignore[attr-defined]
 EvaluationStorageDep = Annotated[EvaluationStorage, Depends(get_evaluation_storage)]
+
+
+@lru_cache(maxsize=4)
+def _cached_prompt_builder_storage(database_url: str, sqlite_path: str) -> PromptBuilderStorage:
+    return PromptBuilderStorage(database_url=database_url, sqlite_path=sqlite_path)
+
+
+def get_prompt_builder_storage(
+    settings: Annotated[AppSettings, Depends(get_settings)],
+) -> PromptBuilderStorage:
+    db_url, sqlite_path = resolve_runtime_storage_args(settings)
+    return _cached_prompt_builder_storage(db_url, sqlite_path)
+
+
+get_prompt_builder_storage.cache_clear = _cached_prompt_builder_storage.cache_clear  # type: ignore[attr-defined]
+PromptBuilderStorageDep = Annotated[PromptBuilderStorage, Depends(get_prompt_builder_storage)]

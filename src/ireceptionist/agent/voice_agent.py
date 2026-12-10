@@ -23,9 +23,9 @@ from livekit.agents.voice.room_io import AudioInputOptions, RoomOptions
 
 from ireceptionist.agent.pipeline import (
     WebRtcNoiseSuppressionProcessor,
-    build_llm,
-    build_stt,
-    build_tts,
+    build_llm_with_fallback,
+    build_stt_with_fallback,
+    build_tts_with_fallback,
     build_vad,
 )
 from ireceptionist.agent.tools import CallContextState, ReceptionistToolset
@@ -34,11 +34,13 @@ from ireceptionist.config import (
     DuplicateDIDError,
     UnknownDIDError,
     build_agent_instructions,
+    list_client_configs,
     load_client_config,
     resolve_client_by_did,
 )
 from ireceptionist.integrations import CalendarService, CallStorage, MessagingDispatcher
 from ireceptionist.integrations.billing_storage import BillingStorage
+from ireceptionist.integrations.pg_pool import get_pg_pool
 from ireceptionist.knowledge import KnowledgeStorage
 from ireceptionist.settings import get_settings, resolve_runtime_storage_args
 
@@ -68,13 +70,13 @@ _SPOKEN_PATTERNS: list[tuple[re.Pattern[str], str]] = [
 ]
 
 _OPENING_GREETINGS = (
-    "Hello, thank you for calling {agency}. This is Kavya speaking — how may I help you today?",
-    "Good day, thank you for calling {agency}. Kavya here — how may I help you?",
+    "Hello, thank you for calling {agency}. This is {agent_name} speaking — how may I help you today?",
+    "Good day, thank you for calling {agency}. {agent_name} here — how may I help you?",
 )
 
 _RETURNING_GREETINGS = (
-    "Hello {name}, welcome back to {agency}. This is Kavya — how may I help you today?",
-    "Good day {name}, thank you for calling {agency} again. Kavya here — how can I assist you?",
+    "Hello {name}, welcome back to {agency}. This is {agent_name} — how may I help you today?",
+    "Good day {name}, thank you for calling {agency} again. {agent_name} here — how can I assist you?",
 )
 
 _AWAY_CHECKINS = (
@@ -162,8 +164,18 @@ async def spoken_text_transform(text: AsyncIterable[str]) -> AsyncGenerator[str,
 
 
 def prewarm(proc: agents.JobProcess) -> None:
-    """Preload Silero VAD once per worker process so calls answer immediately."""
+    """Preload Silero VAD, Postgres pool, and tenant configs once per worker so calls answer fast."""
     proc.userdata["vad"] = build_vad()
+    try:
+        settings = get_settings()
+        if settings.database_url.strip():
+            get_pg_pool(settings.database_url)
+            list_client_configs(
+                settings.client_configs_dir,
+                database_url=settings.database_url,
+            )
+    except Exception:
+        logger.warning("Skipping DB prewarm in worker process", exc_info=True)
 
 
 def _extract_caller_phone(ctx: agents.JobContext) -> str:
@@ -232,16 +244,7 @@ async def entrypoint(ctx: agents.JobContext) -> None:
         database_url=db_url,
         sqlite_path=sqlite_path,
     )
-    messaging = MessagingDispatcher(
-        provider=settings.messaging_provider,
-        twilio_account_sid=settings.twilio_account_sid,
-        twilio_auth_token=settings.twilio_auth_token,
-        twilio_whatsapp_from=settings.twilio_whatsapp_from,
-        twilio_sms_from=settings.twilio_sms_from,
-        gupshup_api_key=settings.gupshup_api_key,
-        gupshup_app_name=settings.gupshup_app_name,
-        gupshup_source_number=settings.gupshup_source_number,
-    )
+    messaging = MessagingDispatcher.from_settings(settings)
 
     await ctx.connect()
     await ctx.wait_for_participant()
@@ -291,23 +294,26 @@ async def entrypoint(ctx: agents.JobContext) -> None:
     )
 
     caller_phone = _extract_caller_phone(ctx)
-    returning_caller = (
-        await asyncio.to_thread(
-            storage.find_returning_caller, config.client_id, caller_phone
-        )
+
+    async def _noop_returning() -> None:
+        return None
+
+    returning_caller, call_record, should_failover = await asyncio.gather(
+        asyncio.to_thread(storage.find_returning_caller, config.client_id, caller_phone)
         if caller_phone
-        else None
-    )
-    call_record = await asyncio.to_thread(
-        storage.create_call_session,
-        client_id=config.client_id,
-        room_name=ctx.room.name,
-        caller_number=caller_phone,
-        called_did=called_did,
+        else _noop_returning(),
+        asyncio.to_thread(
+            storage.create_call_session,
+            client_id=config.client_id,
+            room_name=ctx.room.name,
+            caller_number=caller_phone,
+            called_did=called_did,
+        ),
+        asyncio.to_thread(billing.should_failover_inbound, config.client_id),
     )
 
     profile = config.voice_pipeline
-    tts_inst = build_tts(profile, settings)
+    session_tts, primary_tts = build_tts_with_fallback(profile, settings)
     vad_inst = ctx.proc.userdata.get("vad") or build_vad()
 
     state = CallContextState(
@@ -322,7 +328,7 @@ async def entrypoint(ctx: agents.JobContext) -> None:
         calendar=calendar,
         messaging=messaging,
         state=state,
-        tts=tts_inst,
+        tts=primary_tts,
         billing=billing,
         app_env=settings.app_env,
         settings=settings,
@@ -330,23 +336,23 @@ async def entrypoint(ctx: agents.JobContext) -> None:
     )
 
     session = AgentSession(
-        stt=build_stt(profile, settings, keyterms=_build_stt_keyterms(config)),
-        llm=build_llm(profile, settings),
-        tts=tts_inst,
+        stt=build_stt_with_fallback(profile, settings, keyterms=_build_stt_keyterms(config)),
+        llm=build_llm_with_fallback(profile, settings),
+        tts=session_tts,
         vad=vad_inst,
         aec_warmup_duration=0.0,
         user_away_timeout=12.0,
         tts_text_transforms=["filter_markdown", "filter_emoji", spoken_text_transform],
         turn_handling={
             "turn_detection": "vad",
-            "endpointing": {"mode": "fixed", "min_delay": 0.70, "max_delay": 2.2},
+            "endpointing": {"mode": "fixed", "min_delay": 0.45, "max_delay": 1.8},
             "interruption": {
                 "enabled": profile.allow_interruptions,
                 "mode": "adaptive",
-                "min_duration": max(0.55, profile.min_interruption_duration),
+                "min_duration": max(0.45, profile.min_interruption_duration),
                 "min_words": 2,
                 "resume_false_interruption": True,
-                "false_interruption_timeout": 1.5,
+                "false_interruption_timeout": 1.2,
                 "backchannel_boundary": (1.0, 1.0),
             },
             "preemptive_generation": {
@@ -382,6 +388,7 @@ async def entrypoint(ctx: agents.JobContext) -> None:
         transcript_queue.put_nowait((call_session_id, speaker, content))
 
     bg_audio: BackgroundAudioPlayer | None = None
+    bg_audio_task: asyncio.Task[None] | None = None
     noise_processor = WebRtcNoiseSuppressionProcessor()
     away_prompted = False
     away_hangup_handle: asyncio.TimerHandle | None = None
@@ -520,10 +527,24 @@ async def entrypoint(ctx: agents.JobContext) -> None:
             away_prompted = False
             _cancel_away_hangup()
 
+    @session.on("error")
+    def _on_session_error(event) -> None:
+        err = getattr(event, "error", event)
+        source = getattr(event, "source", None)
+        logger.error("AgentSession error from %s: %s", type(source).__name__ if source else "session", err)
+        if not getattr(err, "recoverable", True):
+            _enqueue_transcript(
+                call_record.id,
+                "system",
+                f"Speech pipeline error ({type(source).__name__ if source else 'session'}): {err}",
+            )
+
     @session.on("close")
     def _on_session_close(_event) -> None:
         _cancel_away_hangup()
         _cancel_farewell_hangup()
+        if bg_audio_task is not None and not bg_audio_task.done():
+            bg_audio_task.cancel()
         if bg_audio is not None:
             asyncio.create_task(bg_audio.aclose())
         transcript_queue.put_nowait(None)
@@ -574,19 +595,8 @@ async def entrypoint(ctx: agents.JobContext) -> None:
             audio_input=AudioInputOptions(noise_cancellation=noise_processor),
         ),
     )
-    try:
-        bg_audio = BackgroundAudioPlayer(
-            ambient_sound=AudioConfig(BuiltinAudioClip.OFFICE_AMBIENCE, volume=0.03),
-            thinking_sound=[
-                AudioConfig(BuiltinAudioClip.KEYBOARD_TYPING, volume=0.06, probability=0.4),
-            ],
-        )
-        await bg_audio.start(room=ctx.room, agent_session=session)
-    except Exception:
-        bg_audio = None
-        logger.debug("Skipping background ambience audio for room %s", ctx.room.name, exc_info=True)
 
-    if await asyncio.to_thread(billing.should_failover_inbound, config.client_id):
+    if should_failover:
         state.hangup_requested = True
         state.hangup_reason = "billing_failover"
         await session.say(
@@ -599,14 +609,41 @@ async def entrypoint(ctx: agents.JobContext) -> None:
         )
         session.shutdown(drain=True)
         return
+
+    async def _start_bg_audio() -> None:
+        nonlocal bg_audio
+        try:
+            player = BackgroundAudioPlayer(
+                ambient_sound=AudioConfig(BuiltinAudioClip.OFFICE_AMBIENCE, volume=0.03),
+                thinking_sound=[
+                    AudioConfig(BuiltinAudioClip.KEYBOARD_TYPING, volume=0.06, probability=0.4),
+                ],
+            )
+            await player.start(room=ctx.room, agent_session=session)
+            if state.hangup_requested:
+                await player.aclose()
+                return
+            bg_audio = player
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            logger.debug("Skipping background ambience audio for room %s", ctx.room.name, exc_info=True)
+
+    bg_audio_task = asyncio.create_task(_start_bg_audio())
+
+    agent_name = (getattr(config.agency, "agent_name", "") or "Kavya").strip() or "Kavya"
     if returning_caller is not None and returning_caller.caller_name:
         first_name = returning_caller.caller_name.split()[0]
         greeting = random.choice(_RETURNING_GREETINGS).format(
             name=first_name,
             agency=config.agency.name,
+            agent_name=agent_name,
         )
     else:
-        greeting = random.choice(_OPENING_GREETINGS).format(agency=config.agency.name)
+        greeting = random.choice(_OPENING_GREETINGS).format(
+            agency=config.agency.name,
+            agent_name=agent_name,
+        )
     await session.say(greeting, allow_interruptions=True)
 
 

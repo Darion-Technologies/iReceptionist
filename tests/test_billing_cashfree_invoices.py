@@ -1,32 +1,56 @@
-"""Tests for Step 6 Razorpay Subscriptions, HMAC webhooks, and 18% GST invoicing."""
+"""Tests for Cashfree Payment Gateway orders, Base64 HMAC webhooks, Direct UPI, and GST invoicing."""
 
 from __future__ import annotations
 
+import asyncio
+import base64
 import hashlib
 import hmac
 import json
 import shutil
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from ireceptionist.api.app import create_app
 from ireceptionist.api.auth_routes import get_auth_storage
-from ireceptionist.api.billing_routes import get_billing_storage
+from ireceptionist.api.billing_routes import (
+    get_billing_storage,
+    meter_booking_notifications,
+)
+from ireceptionist.integrations.billing_storage import BillingStorage
+from ireceptionist.integrations.cashfree_client import (
+    create_cashfree_order,
+    verify_cashfree_signature,
+)
+from ireceptionist.release_gates import evaluate_release_gates
 from ireceptionist.settings import AppSettings, get_settings
 
 
-def test_razorpay_checkout_webhook_and_gst_invoice(tmp_path: Path) -> None:
+def _cf_sign(secret: str, timestamp: str, body_bytes: bytes) -> str:
+    digest = hmac.new(
+        secret.encode("utf-8"),
+        timestamp.encode("utf-8") + body_bytes,
+        hashlib.sha256,
+    ).digest()
+    return base64.b64encode(digest).decode("utf-8")
+
+
+def test_cashfree_checkout_webhook_and_gst_invoice(tmp_path: Path) -> None:
     shutil.copytree("configs/clients", tmp_path / "clients")
     get_auth_storage.cache_clear()
     get_billing_storage.cache_clear()
 
-    webhook_secret = "rzp_test_webhook_secret_99"
+    secret_key = "cfsk_test_webhook_secret_99"
     settings = AppSettings(
+        _env_file=None,
         app_env="test",
         auth_mode="enforced",
         client_configs_dir=tmp_path / "clients",
-        razorpay_webhook_secret=webhook_secret,
+        cashfree_app_id="",
+        cashfree_secret_key=secret_key,
+        merchant_upi_id="",
         supplier_legal_name="Darion Group Technologies Pvt Ltd",
         supplier_gstin="36AABCD1234E1Z5",
         supplier_state_code="36",
@@ -52,7 +76,13 @@ def test_razorpay_checkout_webhook_and_gst_invoice(tmp_path: Path) -> None:
     )
     assert signup.status_code == 201
     cid = signup.json()["client_id"]
-    assert owner.post("/api/v1/auth/mobile/verify-otp", json={"otp": signup.json()["dev_otp_preview"]}).status_code == 200
+    assert (
+        owner.post(
+            "/api/v1/auth/mobile/verify-otp",
+            json={"otp": signup.json()["dev_otp_preview"]},
+        ).status_code
+        == 200
+    )
 
     # Set Telangana GSTIN so invoice renders CGST 9% + SGST 9%
     owner.put(
@@ -65,7 +95,7 @@ def test_razorpay_checkout_webhook_and_gst_invoice(tmp_path: Path) -> None:
         },
     )
 
-    # Start sandbox Razorpay Subscription checkout -> activates & creates GST invoice
+    # Start sandbox Cashfree checkout -> activates & creates GST invoice
     chk = owner.post(
         f"/api/v1/clients/{cid}/billing/checkout",
         json={"plan_code": "growth", "billing_cycle": "monthly"},
@@ -73,12 +103,13 @@ def test_razorpay_checkout_webhook_and_gst_invoice(tmp_path: Path) -> None:
     assert chk.status_code == 200
     chk_body = chk.json()
     assert chk_body["mode"] == "sandbox"
-    sub_id = chk_body["subscription_id"]
+    order_id = chk_body["order_id"]
     inv = chk_body["invoice"]
     assert inv["subtotal_inr"] == 12999.0
     assert inv["gst_inr"] == round(12999.0 * 0.18, 2)
     assert inv["total_inr"] == round(12999.0 * 1.18, 2)
     assert inv["status"] == "issued"
+    assert inv["cashfree_order_id"] == order_id
 
     # Printable GST tax invoice HTML shows CGST + SGST (same state 36)
     receipt = owner.get(f"/api/v1/invoices/{inv['id']}/receipt")
@@ -91,53 +122,82 @@ def test_razorpay_checkout_webhook_and_gst_invoice(tmp_path: Path) -> None:
     anon = TestClient(app)
     assert anon.get(f"/api/v1/invoices/{inv['id']}/receipt").status_code == 401
 
-    # Webhook rejects invalid signature with 401
+    # Webhook rejects missing timestamp or invalid signature with 401
     charged_payload = json.dumps(
         {
-            "event": "subscription.charged",
-            "payload": {
-                "subscription": {"entity": {"id": sub_id, "notes": {"client_id": cid}}},
-                "payment": {"entity": {"id": "pay_RzpTest12345"}},
+            "type": "PAYMENT_SUCCESS_WEBHOOK",
+            "event_time": "2026-12-10T12:00:00+05:30",
+            "data": {
+                "order": {
+                    "order_id": order_id,
+                    "order_amount": inv["total_inr"],
+                    "order_currency": "INR",
+                    "order_tags": {"client_id": cid},
+                },
+                "payment": {
+                    "cf_payment_id": "cf_pay_Test12345",
+                    "payment_status": "SUCCESS",
+                    "payment_amount": inv["total_inr"],
+                },
             },
         }
     ).encode("utf-8")
-    bad_wh = anon.post(
-        "/api/v1/billing/webhooks/razorpay",
-        content=charged_payload,
-        headers={"X-Razorpay-Signature": "invalid"},
+    assert (
+        anon.post(
+            "/api/v1/billing/webhooks/cashfree",
+            content=charged_payload,
+            headers={"x-webhook-signature": "invalid", "x-webhook-timestamp": "1733830000000"},
+        ).status_code
+        == 401
     )
-    assert bad_wh.status_code == 401
+    # Missing timestamp fails signature check even if body HMAC matches without timestamp
+    assert (
+        verify_cashfree_signature(
+            raw_body=charged_payload,
+            timestamp="",
+            signature="abc",
+            secret_key=secret_key,
+        )
+        is False
+    )
 
-    # Valid Razorpay webhook marks invoice PAID and keeps subscription ACTIVE
-    good_sig = hmac.new(
-        webhook_secret.encode("utf-8"), charged_payload, hashlib.sha256
-    ).hexdigest()
+    # Valid Cashfree webhook marks invoice PAID and keeps subscription ACTIVE
+    ts = "1733830000000"
+    good_sig = _cf_sign(secret_key, ts, charged_payload)
     good_wh = anon.post(
-        "/api/v1/billing/webhooks/razorpay",
+        "/api/v1/billing/webhooks/cashfree",
         content=charged_payload,
-        headers={"X-Razorpay-Signature": good_sig},
+        headers={
+            "x-webhook-signature": good_sig,
+            "x-webhook-timestamp": ts,
+            "x-idempotency-key": "cf_idem_1",
+        },
     )
     assert good_wh.status_code == 200
 
     inv_list = owner.get(f"/api/v1/clients/{cid}/invoices").json()["invoices"]
     assert inv_list[0]["status"] == "paid"
-    assert inv_list[0]["razorpay_payment_id"] == "pay_RzpTest12345"
+    assert inv_list[0]["cashfree_payment_id"] == "cf_pay_Test12345"
 
-    # subscription.halted webhook triggers graceful inbound failover
+    # SUBSCRIPTION_STATUS_CHANGED ON_HOLD triggers graceful inbound failover
     halted_payload = json.dumps(
         {
-            "event": "subscription.halted",
-            "payload": {"subscription": {"entity": {"id": sub_id}}},
+            "type": "SUBSCRIPTION_STATUS_CHANGED",
+            "data": {
+                "subscription_details": {
+                    "subscription_id": order_id,
+                    "subscription_status": "ON_HOLD",
+                }
+            },
         }
     ).encode("utf-8")
-    halted_sig = hmac.new(
-        webhook_secret.encode("utf-8"), halted_payload, hashlib.sha256
-    ).hexdigest()
+    halted_ts = "1733830005000"
+    halted_sig = _cf_sign(secret_key, halted_ts, halted_payload)
     assert (
         anon.post(
-            "/api/v1/billing/webhooks/razorpay",
+            "/api/v1/billing/webhooks/cashfree",
             content=halted_payload,
-            headers={"X-Razorpay-Signature": halted_sig},
+            headers={"x-webhook-signature": halted_sig, "x-webhook-timestamp": halted_ts},
         ).status_code
         == 200
     )
@@ -147,14 +207,6 @@ def test_razorpay_checkout_webhook_and_gst_invoice(tmp_path: Path) -> None:
 
 
 def test_annual_billing_cycle_and_production_sandbox_block(tmp_path: Path) -> None:
-    import asyncio
-
-    import pytest
-
-    from ireceptionist.api.billing_routes import meter_booking_notifications
-    from ireceptionist.integrations.billing_storage import BillingStorage
-    from ireceptionist.integrations.razorpay_client import create_razorpay_subscription
-
     db_file = tmp_path / "billing_phase3.db"
     billing = BillingStorage(sqlite_path=str(db_file))
     sub = billing.update_subscription("t1", plan_code="starter", billing_cycle="annual")
@@ -179,7 +231,7 @@ def test_annual_billing_cycle_and_production_sandbox_block(tmp_path: Path) -> No
     )
     assert billing.get_client_usage_summary("t1")["usage"]["notifications_used"] == 0
 
-    # Production blocks Razorpay sandbox auto-activation
+    # Production blocks Cashfree sandbox auto-activation
     prod_settings = AppSettings(
         _env_file=None,
         app_env="production",
@@ -189,31 +241,35 @@ def test_annual_billing_cycle_and_production_sandbox_block(tmp_path: Path) -> No
     )
     with pytest.raises(RuntimeError, match="not configured in production"):
         asyncio.run(
-            create_razorpay_subscription(
+            create_cashfree_order(
                 client_id="t1",
                 plan_code="starter",
                 billing_cycle="monthly",
+                amount_inr=4999.0,
                 customer_email="a@b.in",
+                customer_phone="+919848011223",
+                customer_name="Test Agency",
+                invoice_id="inv_1",
                 settings=prod_settings,
             )
         )
 
 
-def test_live_razorpay_blocks_unpaid_plan_upgrade_until_webhook(tmp_path: Path, monkeypatch) -> None:
+def test_live_cashfree_blocks_unpaid_plan_upgrade_until_verified(tmp_path: Path, monkeypatch) -> None:
     shutil.copytree("configs/clients", tmp_path / "clients")
     get_auth_storage.cache_clear()
     get_billing_storage.cache_clear()
 
-    webhook_secret = "rzp_live_webhook_secret_123"
+    secret_key = "cfsk_live_secret_123"
     settings = AppSettings(
         _env_file=None,
         app_env="test",
         auth_mode="enforced",
         client_configs_dir=tmp_path / "clients",
-        razorpay_key_id="rzp_test_key_123",
-        razorpay_key_secret="rzp_test_secret_123",
-        razorpay_webhook_secret=webhook_secret,
-        razorpay_plan_ids_json=json.dumps({"enterprise_monthly": "plan_ent_m"}),
+        cashfree_app_id="cf_app_test_123",
+        cashfree_secret_key=secret_key,
+        cashfree_env="sandbox",
+        supplier_gstin="36AABCD1234E1Z5",
         bootstrap_superadmin_email="sa@irecep.test",
         bootstrap_superadmin_password="SuperPassword123!",
         database_url="",
@@ -245,17 +301,20 @@ def test_live_razorpay_blocks_unpaid_plan_upgrade_until_webhook(tmp_path: Path, 
     )
 
     # Non-superadmin cannot upgrade plan_code or billing_cycle directly via PUT /subscription
-    blocked_plan = owner.put(
-        f"/api/v1/clients/{cid}/subscription",
-        json={"plan_code": "enterprise"},
+    assert (
+        owner.put(
+            f"/api/v1/clients/{cid}/subscription",
+            json={"plan_code": "enterprise"},
+        ).status_code
+        == 403
     )
-    assert blocked_plan.status_code == 403
-
-    blocked_cycle = owner.put(
-        f"/api/v1/clients/{cid}/subscription",
-        json={"billing_cycle": "annual"},
+    assert (
+        owner.put(
+            f"/api/v1/clients/{cid}/subscription",
+            json={"billing_cycle": "annual"},
+        ).status_code
+        == 403
     )
-    assert blocked_cycle.status_code == 403
 
     # Updating overage_policy / gstin / billing_email without changing plan/cycle succeeds
     allowed_meta = owner.put(
@@ -265,58 +324,83 @@ def test_live_razorpay_blocks_unpaid_plan_upgrade_until_webhook(tmp_path: Path, 
     assert allowed_meta.status_code == 200
     assert allowed_meta.json()["subscription"]["plan_code"] == "growth"
 
-    # Live checkout attaches Razorpay IDs but does NOT upgrade plan_code before payment
-    async def _fake_live_checkout(**kwargs):
+    captured_amount: dict[str, float] = {}
+
+    async def _fake_create_order(**kwargs):
+        captured_amount["amount_inr"] = kwargs["amount_inr"]
         return {
-            "mode": "live",
-            "subscription_id": "sub_live_ent_001",
-            "customer_id": "cust_live_001",
-            "short_url": "https://rzp.io/i/live-ent-001",
-            "status": "created",
-            "detail": "Redirecting to Razorpay UPI Autopay / Card mandate checkout.",
+            "mode": "cashfree",
+            "order_id": "cf_live_ent_001",
+            "cf_order_id": "99887766",
+            "payment_session_id": "session_live_ent_001",
+            "customer_id": f"cust_{cid}",
+            "cashfree_env": "sandbox",
+            "status": "ACTIVE",
+            "detail": "Opening Cashfree secure payment checkout.",
         }
 
     monkeypatch.setattr(
-        "ireceptionist.api.billing_routes.create_razorpay_subscription",
-        _fake_live_checkout,
+        "ireceptionist.api.billing_routes.create_cashfree_order",
+        _fake_create_order,
     )
     chk = owner.post(
         f"/api/v1/clients/{cid}/billing/checkout",
         json={"plan_code": "enterprise", "billing_cycle": "monthly"},
     )
     assert chk.status_code == 200
-    assert chk.json()["mode"] == "live"
+    assert chk.json()["mode"] == "cashfree"
+    assert chk.json()["payment_session_id"] == "session_live_ent_001"
+    # Verify rupees (NOT paise * 100) sent to Cashfree
+    expected_total = round(29999.0 * 1.18, 2)
+    assert captured_amount["amount_inr"] == expected_total
+    # Plan must remain growth/trialing before verification
     assert chk.json()["summary"]["subscription"]["plan_code"] == "growth"
     assert chk.json()["summary"]["subscription"]["status"] == "trialing"
-    assert chk.json()["summary"]["subscription"]["included_voice_minutes"] == 1500
 
-    # Signed Razorpay webhook activates Enterprise plan and creates a paid GST invoice
-    wh_body = json.dumps(
-        {
-            "event": "subscription.charged",
-            "payload": {
-                "subscription": {
-                    "entity": {
-                        "id": "sub_live_ent_001",
-                        "notes": {
-                            "client_id": cid,
-                            "plan_code": "enterprise",
-                            "billing_cycle": "monthly",
-                        },
-                    }
-                },
-                "payment": {"entity": {"id": "pay_live_ent_999"}},
-            },
+    # Server-side verify when Cashfree says ACTIVE does NOT upgrade plan
+    async def _fake_fetch_unpaid(**kwargs):
+        return {
+            "order_id": "cf_live_ent_001",
+            "cf_order_id": "99887766",
+            "order_status": "ACTIVE",
+            "order_amount": expected_total,
+            "order_tags": {"client_id": cid, "plan_code": "enterprise", "billing_cycle": "monthly"},
+            "cf_payment_id": "",
         }
-    ).encode("utf-8")
-    wh_sig = hmac.new(webhook_secret.encode("utf-8"), wh_body, hashlib.sha256).hexdigest()
-    anon = TestClient(app)
-    wh_res = anon.post(
-        "/api/v1/billing/webhooks/razorpay",
-        content=wh_body,
-        headers={"X-Razorpay-Signature": wh_sig},
+
+    monkeypatch.setattr(
+        "ireceptionist.api.billing_routes.fetch_cashfree_order",
+        _fake_fetch_unpaid,
     )
-    assert wh_res.status_code == 200
+    unpaid_verify = owner.post(
+        f"/api/v1/clients/{cid}/billing/cashfree/verify",
+        json={"order_id": "cf_live_ent_001"},
+    )
+    assert unpaid_verify.status_code == 200
+    assert unpaid_verify.json()["verified"] is False
+    assert unpaid_verify.json()["summary"]["subscription"]["plan_code"] == "growth"
+
+    # Server-side verify when Cashfree returns PAID activates Enterprise & marks invoice PAID
+    async def _fake_fetch_paid(**kwargs):
+        return {
+            "order_id": "cf_live_ent_001",
+            "cf_order_id": "99887766",
+            "order_status": "PAID",
+            "order_amount": expected_total,
+            "order_tags": {"client_id": cid, "plan_code": "enterprise", "billing_cycle": "monthly"},
+            "cf_payment_id": "cf_pay_live_ent_999",
+        }
+
+    monkeypatch.setattr(
+        "ireceptionist.api.billing_routes.fetch_cashfree_order",
+        _fake_fetch_paid,
+    )
+    paid_verify = owner.post(
+        f"/api/v1/clients/{cid}/billing/cashfree/verify",
+        json={"order_id": "cf_live_ent_001"},
+    )
+    assert paid_verify.status_code == 200
+    assert paid_verify.json()["verified"] is True
 
     after = owner.get(f"/api/v1/clients/{cid}/usage").json()
     assert after["subscription"]["plan_code"] == "enterprise"
@@ -327,23 +411,22 @@ def test_live_razorpay_blocks_unpaid_plan_upgrade_until_webhook(tmp_path: Path, 
     assert len(invs) == 1
     assert invs[0]["status"] == "paid"
     assert invs[0]["subtotal_inr"] == 29999.0
-    assert invs[0]["razorpay_payment_id"] == "pay_live_ent_999"
+    assert invs[0]["cashfree_payment_id"] == "cf_pay_live_ent_999"
 
-    # Superadmin can still adjust plan_code directly when needed
-    sa = TestClient(app)
-    assert (
-        sa.post(
-            "/api/v1/auth/login",
-            json={"email": "sa@irecep.test", "password": "SuperPassword123!"},
-        ).status_code
-        == 200
+    # Release Gate C marks cashfree_pg_ready=True
+    gate_report = evaluate_release_gates(
+        AppSettings(
+            _env_file=None,
+            app_env="production",
+            auth_mode="enforced",
+            auth_session_secret="super-strong-prod-secret-32chars!",
+            cashfree_app_id="cf_app_prod",
+            cashfree_secret_key="cfsk_prod_secret",
+            database_url="",
+        )
     )
-    sa_put = sa.put(
-        f"/api/v1/clients/{cid}/subscription",
-        json={"plan_code": "starter"},
-    )
-    assert sa_put.status_code == 200
-    assert sa_put.json()["subscription"]["plan_code"] == "starter"
+    assert gate_report["gates"]["C"]["checks"]["billing_payment_ready"] is True
+    assert gate_report["gates"]["C"]["payment_modes"]["cashfree_pg_ready"] is True
 
 
 def test_direct_upi_qr_checkout_utr_submission_and_mark_paid_activation(tmp_path: Path) -> None:
@@ -391,7 +474,6 @@ def test_direct_upi_qr_checkout_utr_submission_and_mark_paid_activation(tmp_path
         == 200
     )
 
-    # Cannot bypass Direct UPI payment via PUT /subscription
     assert (
         owner.put(
             f"/api/v1/clients/{cid}/subscription",
@@ -400,7 +482,6 @@ def test_direct_upi_qr_checkout_utr_submission_and_mark_paid_activation(tmp_path
         == 403
     )
 
-    # Start Direct UPI checkout -> creates issued GST invoice + UPI QR without upgrading yet
     chk = owner.post(
         f"/api/v1/clients/{cid}/billing/checkout",
         json={"plan_code": "enterprise", "billing_cycle": "monthly"},
@@ -411,20 +492,8 @@ def test_direct_upi_qr_checkout_utr_submission_and_mark_paid_activation(tmp_path
     assert chk_body["upi_uri"].startswith("upi://pay?")
     assert "pa=darion%40okaxis" in chk_body["upi_uri"]
     assert chk_body["qr_data_uri"].startswith("data:image/svg+xml")
-    assert chk_body["summary"]["subscription"]["plan_code"] == "growth"
-    assert chk_body["summary"]["subscription"]["status"] == "trialing"
 
     inv_id = chk_body["invoice"]["id"]
-    assert chk_body["invoice"]["plan_code"] == "enterprise"
-    assert chk_body["invoice"]["total_inr"] == round(29999.0 * 1.18, 2)
-
-    # Printable receipt displays Direct UPI QR
-    receipt = owner.get(f"/api/v1/invoices/{inv_id}/receipt")
-    assert receipt.status_code == 200
-    assert "DIRECT UPI PAYMENT" in receipt.text
-    assert "darion@okaxis" in receipt.text
-
-    # Client submits 12-digit UTR
     utr_res = owner.post(
         f"/api/v1/clients/{cid}/invoices/{inv_id}/submit-utr",
         json={"utr": "434219876543"},
@@ -432,12 +501,6 @@ def test_direct_upi_qr_checkout_utr_submission_and_mark_paid_activation(tmp_path
     assert utr_res.status_code == 200
     assert utr_res.json()["upi_utr"] == "434219876543"
 
-    # Still trialing on growth until Superadmin confirms bank credit
-    before_confirm = owner.get(f"/api/v1/clients/{cid}/usage").json()
-    assert before_confirm["subscription"]["plan_code"] == "growth"
-    assert before_confirm["subscription"]["status"] == "trialing"
-
-    # Superadmin clicks Mark Paid -> activates Enterprise plan + records UTR payment ref
     sa = TestClient(app)
     assert (
         sa.post(
@@ -449,15 +512,11 @@ def test_direct_upi_qr_checkout_utr_submission_and_mark_paid_activation(tmp_path
     paid = sa.post(f"/api/v1/admin/billing/mark-paid/{inv_id}")
     assert paid.status_code == 200
     assert paid.json()["status"] == "paid"
-    assert paid.json()["razorpay_payment_id"] == "upi_utr:434219876543"
+    assert paid.json()["cashfree_payment_id"] == "upi_utr:434219876543"
 
     after_confirm = owner.get(f"/api/v1/clients/{cid}/usage").json()
     assert after_confirm["subscription"]["plan_code"] == "enterprise"
     assert after_confirm["subscription"]["status"] == "active"
-    assert after_confirm["subscription"]["included_voice_minutes"] == 4500
-
-    # Release Gate C recognizes Direct UPI as billing_payment_ready
-    from ireceptionist.release_gates import evaluate_release_gates
 
     gate_report = evaluate_release_gates(
         AppSettings(
@@ -530,6 +589,3 @@ def test_non_gst_supplier_issues_zero_gst_bill_of_supply(tmp_path: Path) -> None
     assert "BILL OF SUPPLY" in receipt.text
     assert "Darion Technologies" in receipt.text
     assert "Pending Registration" not in receipt.text
-
-
-

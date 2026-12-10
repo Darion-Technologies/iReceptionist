@@ -14,7 +14,7 @@ correlation_id_ctx: ContextVar[str] = ContextVar("correlation_id", default="-")
 _DSN_PASSWORD_RE = re.compile(r"(postgres(?:ql)?://[^:\s/@]+:)([^@\s]+)(@)", re.IGNORECASE)
 _AUTH_HEADER_RE = re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._\-=+/]{6,}", re.IGNORECASE)
 _SECRET_KV_RE = re.compile(
-    r"(?i)\b((?:api[-_]?key|auth[-_]?token|secret|password|razorpay[-_]?key[-_]?secret|"
+    r"(?i)\b((?:api[-_]?key|auth[-_]?token|secret|password|cashfree[-_]?secret[-_]?key|razorpay[-_]?key[-_]?secret|"
     r"livekit[-_]?api[-_]?secret|google[-_]?client[-_]?secret|database[-_]?url)\s*[:=]\s*[\"']?)"
     r"([^\s,\"';&]+)"
 )

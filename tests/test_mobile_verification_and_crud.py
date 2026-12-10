@@ -263,3 +263,99 @@ async def test_send_otp_falls_back_to_twilio_whatsapp_when_sms_unset(monkeypatch
     assert calls[0][0] == "whatsapp:+919848011223"
     assert calls[0][1] == "whatsapp:+14155238886"
     assert "654321" in calls[0][2]
+
+
+@pytest.mark.asyncio
+async def test_send_otp_with_plivo_sms_and_otp_provider_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ireceptionist.integrations.messaging import MessagingDispatcher
+    from ireceptionist.release_gates import evaluate_release_gates
+
+    plivo_calls: list[tuple[str, str, str]] = []
+
+    async def _fake_send_plivo(self, *, to_number: str, from_number: str, body: str) -> bool:
+        plivo_calls.append((to_number, from_number, body))
+        return True
+
+    monkeypatch.setattr(MessagingDispatcher, "_send_plivo_sms", _fake_send_plivo)
+
+    # 1. Direct Plivo dispatcher uses plivo_sms_from
+    dispatcher = MessagingDispatcher(
+        provider="plivo",
+        plivo_auth_id="MA_TEST",
+        plivo_auth_token="tok_test",
+        plivo_sms_from="+14155550100",
+    )
+    ok = await dispatcher.send_otp(to_phone="+919848011223", otp="123456")
+    assert ok is True
+    assert len(plivo_calls) == 1
+    assert plivo_calls[0][0] == "+919848011223"
+    assert plivo_calls[0][1] == "+14155550100"
+    assert "123456" in plivo_calls[0][2]
+
+    # 2. otp_provider="plivo" overrides messaging_provider="twilio" and falls back to plivo_did_number
+    shutil.copytree("configs/clients", tmp_path / "clients")
+    get_auth_storage.cache_clear()
+    settings = AppSettings(
+        _env_file=None,
+        app_env="test",
+        auth_mode="enforced",
+        auth_session_secret="plivo-otp-test-secret-at-least-32chars!",
+        client_configs_dir=tmp_path / "clients",
+        messaging_provider="twilio",
+        otp_provider="plivo",
+        plivo_auth_id="MA_TEST",
+        plivo_auth_token="tok_test",
+        plivo_did_number="+918031178575",
+        database_url="",
+    )
+    app = create_app()
+    app.dependency_overrides[get_settings] = lambda: settings
+    client = TestClient(app)
+    signup = client.post(
+        "/api/v1/auth/signup",
+        json={
+            "full_name": "Plivo Owner",
+            "email": "plivo_owner@darion.example",
+            "phone": "+919848077889",
+            "password": "StrongPassword!1",
+            "agency_name": "Plivo Realty",
+            "vertical": "real_estate",
+            "city": "Hyderabad",
+        },
+    )
+    assert signup.status_code == 201
+    assert signup.json()["otp_sent"] is True
+    assert "dev_otp_preview" not in signup.json()
+    assert len(plivo_calls) == 2
+    assert plivo_calls[1][0] == "+919848077889"
+    assert plivo_calls[1][1] == "+918031178575"
+
+    # 3. Failing Plivo dispatch surfaces diagnostic error instead of silent success
+    async def _fail_plivo(self, *, to_number: str, from_number: str, body: str) -> bool:
+        self.last_error = "plivo HTTP 400: Invalid source"
+        return False
+
+    monkeypatch.setattr(MessagingDispatcher, "_send_plivo_sms", _fail_plivo)
+    resend = client.post("/api/v1/auth/mobile/send-otp", json={"phone": "+919848077889"})
+    assert resend.status_code == 200
+    assert resend.json()["sent"] is False
+    assert resend.json()["provider"] == "plivo"
+    assert "plivo HTTP 400" in resend.json()["error"]
+
+    # 4. Release gates accept plivo as a live messaging provider
+    gate_report = evaluate_release_gates(
+        AppSettings(
+            _env_file=None,
+            app_env="production",
+            auth_mode="enforced",
+            messaging_provider="plivo",
+            plivo_auth_id="MA_TEST",
+            plivo_auth_token="tok_test",
+            plivo_sms_from="+14155550100",
+            database_url="",
+        )
+    )
+    assert gate_report["gates"]["C"]["checks"]["live_messaging_configured"] is True
+    app.dependency_overrides.clear()

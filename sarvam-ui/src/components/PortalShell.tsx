@@ -29,6 +29,7 @@ export function PortalShell({
 
   const navLinks = [
     { label: 'Home', to: '/' },
+    { label: 'Agent Studio', to: '/agent-builder' },
     ...(authMe?.authenticated && authMe.user
       ? [
           ...(authMe.user.default_client_id

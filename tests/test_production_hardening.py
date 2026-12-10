@@ -299,7 +299,7 @@ def test_fail_closed_webhooks_production_guard_and_rate_limits(tmp_path: Path) -
     # Enforced mode refuses unsigned webhooks when secrets are unset (503)
     assert client.post("/telephony/plivo/inbound").status_code == 503
     assert client.post("/telephony/exotel/inbound").status_code == 503
-    assert client.post("/api/v1/billing/webhooks/razorpay", content=b"{}").status_code == 503
+    assert client.post("/api/v1/billing/webhooks/cashfree", content=b"{}").status_code == 503
 
     # Spoofing X-Forwarded-For does NOT bypass rate limit when trust_proxy_headers=False
     r1 = client.post(

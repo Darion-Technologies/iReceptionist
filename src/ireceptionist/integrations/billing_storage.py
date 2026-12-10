@@ -15,7 +15,7 @@ from uuid import uuid4
 import psycopg
 from psycopg.rows import dict_row
 
-from ireceptionist.integrations.pg_pool import pg_connection
+from ireceptionist.integrations.pg_pool import pg_connection, pg_pipeline
 
 PlanCode = Literal["pilot", "starter", "growth", "enterprise"]
 BillingCycle = Literal["monthly", "annual"]
@@ -42,6 +42,9 @@ CostCategory = Literal[
     "sales_cac",
 ]
 CostSource = Literal["invoice_reconciled", "rate_card_estimate"]
+ApiBillingCycle = Literal["monthly", "annual", "usage_prepaid", "pay_as_you_go"]
+ApiSubscriptionStatus = Literal["active", "trial", "paused", "cancelled"]
+CurrencyCode = Literal["INR", "USD"]
 
 PLAN_CATALOG: dict[str, dict[str, Any]] = {
     "pilot": {
@@ -98,8 +101,8 @@ CREATE TABLE IF NOT EXISTS tenant_subscriptions (
     included_voice_minutes INTEGER NOT NULL DEFAULT 1500,
     included_notifications INTEGER NOT NULL DEFAULT 1000,
     overage_policy TEXT NOT NULL DEFAULT 'auto_overage',
-    razorpay_customer_id TEXT NOT NULL DEFAULT '',
-    razorpay_subscription_id TEXT NOT NULL DEFAULT '',
+    cashfree_customer_id TEXT NOT NULL DEFAULT '',
+    cashfree_order_id TEXT NOT NULL DEFAULT '',
     gstin TEXT NOT NULL DEFAULT '',
     billing_email TEXT NOT NULL DEFAULT '',
     current_period_start TEXT NOT NULL,
@@ -129,7 +132,8 @@ CREATE TABLE IF NOT EXISTS invoices (
     gst_inr REAL NOT NULL,
     total_inr REAL NOT NULL,
     status TEXT NOT NULL DEFAULT 'issued',
-    razorpay_payment_id TEXT NOT NULL DEFAULT '',
+    cashfree_order_id TEXT NOT NULL DEFAULT '',
+    cashfree_payment_id TEXT NOT NULL DEFAULT '',
     plan_code TEXT NOT NULL DEFAULT '',
     billing_cycle TEXT NOT NULL DEFAULT '',
     upi_utr TEXT NOT NULL DEFAULT '',
@@ -165,6 +169,35 @@ CREATE TABLE IF NOT EXISTS provider_cost_entries (
     notes TEXT NOT NULL DEFAULT '',
     recorded_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS api_vendor_subscriptions (
+    id TEXT PRIMARY KEY,
+    vendor_name TEXT NOT NULL,
+    service_category TEXT NOT NULL,
+    plan_name TEXT NOT NULL DEFAULT '',
+    billing_cycle TEXT NOT NULL DEFAULT 'monthly',
+    currency TEXT NOT NULL DEFAULT 'INR',
+    amount_original REAL NOT NULL DEFAULT 0,
+    fx_rate_to_inr REAL NOT NULL DEFAULT 1.0,
+    monthly_equivalent_inr REAL NOT NULL DEFAULT 0,
+    credit_balance_inr REAL NOT NULL DEFAULT 0,
+    low_credit_threshold_inr REAL NOT NULL DEFAULT 0,
+    next_renewal_date TEXT NOT NULL DEFAULT '',
+    auto_renew INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'active',
+    owner_email TEXT NOT NULL DEFAULT '',
+    notes TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS finance_budgets (
+    id TEXT PRIMARY KEY,
+    budget_month TEXT NOT NULL,
+    cost_category TEXT NOT NULL,
+    budget_inr REAL NOT NULL,
+    warn_threshold_pct INTEGER NOT NULL DEFAULT 80,
+    notes TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    UNIQUE (budget_month, cost_category)
+);
 """
 
 
@@ -197,8 +230,8 @@ class SubscriptionRecord:
     included_voice_minutes: int = 1500
     included_notifications: int = 1000
     overage_policy: OveragePolicy = "auto_overage"
-    razorpay_customer_id: str = ""
-    razorpay_subscription_id: str = ""
+    cashfree_customer_id: str = ""
+    cashfree_order_id: str = ""
     gstin: str = ""
     billing_email: str = ""
     current_period_start: datetime = field(default_factory=lambda: datetime.now(UTC))
@@ -232,7 +265,8 @@ class InvoiceRecord:
     gst_inr: float
     total_inr: float
     status: Literal["draft", "issued", "paid", "void"] = "issued"
-    razorpay_payment_id: str = ""
+    cashfree_order_id: str = ""
+    cashfree_payment_id: str = ""
     plan_code: str = ""
     billing_cycle: str = ""
     upi_utr: str = ""
@@ -256,6 +290,38 @@ class ProviderCostEntry:
     recorded_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
 
+@dataclass
+class ApiSubscriptionRecord:
+    id: str
+    vendor_name: str
+    service_category: str
+    plan_name: str = ""
+    billing_cycle: ApiBillingCycle = "monthly"
+    currency: CurrencyCode = "INR"
+    amount_original: float = 0.0
+    fx_rate_to_inr: float = 1.0
+    monthly_equivalent_inr: float = 0.0
+    credit_balance_inr: float = 0.0
+    low_credit_threshold_inr: float = 0.0
+    next_renewal_date: str = ""
+    auto_renew: bool = True
+    status: ApiSubscriptionStatus = "active"
+    owner_email: str = ""
+    notes: str = ""
+    updated_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+
+
+@dataclass
+class FinanceBudgetRecord:
+    id: str
+    budget_month: str
+    cost_category: str
+    budget_inr: float
+    warn_threshold_pct: int = 80
+    notes: str = ""
+    updated_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+
+
 class BillingStorage:
     """Persists tenant subscriptions, usage ledger events, and GST invoices."""
 
@@ -270,6 +336,8 @@ class BillingStorage:
         self._seen_alert_keys: set[str] = set()
         self._costs: list[ProviderCostEntry] = []
         self._seen_cost_keys: set[str] = set()
+        self._api_subs: dict[str, ApiSubscriptionRecord] = {}
+        self._budgets: dict[str, FinanceBudgetRecord] = {}
         self._next_id = 1
 
     @property
@@ -286,14 +354,19 @@ class BillingStorage:
         conn = sqlite3.connect(str(db_file), check_same_thread=False)
         conn.row_factory = sqlite3.Row
         conn.executescript(_SQLITE_BILLING_DDL)
+        sub_cols = {row["name"] for row in conn.execute("PRAGMA table_info(tenant_subscriptions)").fetchall()}
+        for col in ("cashfree_customer_id", "cashfree_order_id"):
+            if col not in sub_cols:
+                conn.execute(f"ALTER TABLE tenant_subscriptions ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
         cols = {row["name"] for row in conn.execute("PRAGMA table_info(invoices)").fetchall()}
-        for col in ("plan_code", "billing_cycle", "upi_utr"):
+        for col in ("plan_code", "billing_cycle", "upi_utr", "cashfree_order_id", "cashfree_payment_id"):
             if col not in cols:
                 conn.execute(f"ALTER TABLE invoices ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
         return conn
 
     @staticmethod
     def _row_to_sub(r: Any) -> SubscriptionRecord:
+        keys = set(r.keys()) if hasattr(r, "keys") else set()
         return SubscriptionRecord(
             client_id=r["client_id"],
             plan_code=r["plan_code"],
@@ -302,8 +375,8 @@ class BillingStorage:
             included_voice_minutes=int(r["included_voice_minutes"]),
             included_notifications=int(r["included_notifications"]),
             overage_policy=r["overage_policy"],
-            razorpay_customer_id=r["razorpay_customer_id"] or "",
-            razorpay_subscription_id=r["razorpay_subscription_id"] or "",
+            cashfree_customer_id=(r["cashfree_customer_id"] or "") if "cashfree_customer_id" in keys else "",
+            cashfree_order_id=(r["cashfree_order_id"] or "") if "cashfree_order_id" in keys else "",
             gstin=r["gstin"] or "",
             billing_email=r["billing_email"] or "",
             current_period_start=_parse_dt(r["current_period_start"]),
@@ -338,6 +411,18 @@ class BillingStorage:
         period_end = now + timedelta(days=30)
 
         if self.is_postgres_enabled:
+            with pg_pipeline(
+                self._database_url,
+                row_factory=dict_row,
+                tenant_id=client_id,
+            ) as conn:
+                q = conn.execute(
+                    "SELECT * FROM tenant_subscriptions WHERE client_id = %s",
+                    (client_id,),
+                )
+            r = q.fetchone()
+            if r:
+                return self._row_to_sub(r)
             with (
                 pg_connection(
                     self._database_url,
@@ -346,13 +431,6 @@ class BillingStorage:
                 ) as conn,
                 conn.cursor() as cur,
             ):
-                cur.execute(
-                    "SELECT * FROM tenant_subscriptions WHERE client_id = %s",
-                    (client_id,),
-                )
-                r = cur.fetchone()
-                if r:
-                    return self._row_to_sub(r)
                 cur.execute(
                     """
                     INSERT INTO tenant_subscriptions (
@@ -536,19 +614,16 @@ class BillingStorage:
 
     def list_usage_events(self, client_id: str, limit: int = 50) -> list[UsageEventRecord]:
         if self.is_postgres_enabled:
-            with (
-                pg_connection(
-                    self._database_url,
-                    row_factory=dict_row,
-                    tenant_id=client_id,
-                ) as conn,
-                conn.cursor() as cur,
-            ):
-                cur.execute(
+            with pg_pipeline(
+                self._database_url,
+                row_factory=dict_row,
+                tenant_id=client_id,
+            ) as conn:
+                q = conn.execute(
                     "SELECT * FROM usage_ledger WHERE client_id = %s ORDER BY id DESC LIMIT %s",
                     (client_id, limit),
                 )
-                return [self._row_to_event(r) for r in cur.fetchall()]
+            return [self._row_to_event(r) for r in q.fetchall()]
         if self.is_sqlite_enabled:
             with self._sqlite_conn() as conn:
                 rows = conn.execute(
@@ -563,15 +638,12 @@ class BillingStorage:
         self, client_id: str, period_start: datetime, period_end: datetime
     ) -> tuple[float, float, float, float]:
         if self.is_postgres_enabled:
-            with (
-                pg_connection(
-                    self._database_url,
-                    row_factory=dict_row,
-                    tenant_id=client_id,
-                ) as conn,
-                conn.cursor() as cur,
-            ):
-                cur.execute(
+            with pg_pipeline(
+                self._database_url,
+                row_factory=dict_row,
+                tenant_id=client_id,
+            ) as conn:
+                q = conn.execute(
                     """
                     SELECT
                         COALESCE(SUM(CASE WHEN metric_type = 'voice_minute' THEN quantity ELSE 0 END), 0) AS voice_mins,
@@ -585,13 +657,13 @@ class BillingStorage:
                     """,
                     (client_id, period_start, period_end),
                 )
-                r = cur.fetchone() or {}
-                return (
-                    float(r.get("voice_mins") or 0.0),
-                    float(r.get("wa_msgs") or 0.0),
-                    float(r.get("sms_msgs") or 0.0),
-                    _money(r.get("overage_inr") or 0.0),
-                )
+            r = q.fetchone() or {}
+            return (
+                float(r.get("voice_mins") or 0.0),
+                float(r.get("wa_msgs") or 0.0),
+                float(r.get("sms_msgs") or 0.0),
+                _money(r.get("overage_inr") or 0.0),
+            )
         if self.is_sqlite_enabled:
             with self._sqlite_conn() as conn:
                 rows = conn.execute(
@@ -751,12 +823,17 @@ class BillingStorage:
             metadata={"duration_seconds": duration_seconds, "call_session_id": call_session_id},
         )
 
-    def get_client_usage_summary(self, client_id: str) -> dict[str, Any]:
-        sub = self.get_or_create_subscription(client_id)
+    @staticmethod
+    def _build_usage_summary_payload(
+        client_id: str,
+        sub: SubscriptionRecord,
+        voice_mins: float,
+        wa_msgs: float,
+        sms_msgs: float,
+        overage_inr: float,
+        recent_events: list[UsageEventRecord],
+    ) -> dict[str, Any]:
         spec = PLAN_CATALOG[sub.plan_code]
-        voice_mins, wa_msgs, sms_msgs, overage_inr = self._period_totals(
-            client_id, sub.current_period_start, sub.current_period_end
-        )
         notifs_used = int(wa_msgs + sms_msgs)
         inc_mins = max(1, sub.included_voice_minutes)
         inc_notifs = max(1, sub.included_notifications)
@@ -798,7 +875,7 @@ class BillingStorage:
                 "included_voice_minutes": sub.included_voice_minutes,
                 "included_notifications": sub.included_notifications,
                 "overage_policy": sub.overage_policy,
-                "razorpay_subscription_id": sub.razorpay_subscription_id,
+                "cashfree_order_id": sub.cashfree_order_id,
                 "gstin": sub.gstin,
                 "billing_email": sub.billing_email,
                 "current_period_start": sub.current_period_start.isoformat(),
@@ -833,9 +910,125 @@ class BillingStorage:
                     "recorded_at": e.recorded_at.isoformat(),
                     "metadata": e.metadata,
                 }
-                for e in self.list_usage_events(client_id, limit=25)
+                for e in recent_events
             ],
         }
+
+    def get_client_usage_summary(
+        self, client_id: str, *, billing_email: str = ""
+    ) -> dict[str, Any]:
+        if self.is_postgres_enabled:
+            with pg_pipeline(
+                self._database_url,
+                row_factory=dict_row,
+                tenant_id=client_id,
+            ) as conn:
+                q_sub = conn.execute(
+                    "SELECT * FROM tenant_subscriptions WHERE client_id = %s",
+                    (client_id,),
+                )
+                q_totals = conn.execute(
+                    """
+                    SELECT
+                        COALESCE(SUM(CASE WHEN ul.metric_type = 'voice_minute' THEN ul.quantity ELSE 0 END), 0) AS voice_mins,
+                        COALESCE(SUM(CASE WHEN ul.metric_type = 'whatsapp_msg' THEN ul.quantity ELSE 0 END), 0) AS wa_msgs,
+                        COALESCE(SUM(CASE WHEN ul.metric_type = 'sms_msg' THEN ul.quantity ELSE 0 END), 0) AS sms_msgs,
+                        COALESCE(SUM(ul.amount_inr), 0) AS overage_inr
+                    FROM usage_ledger ul
+                    JOIN tenant_subscriptions ts ON ts.client_id = ul.client_id
+                    WHERE ul.client_id = %s
+                      AND ul.recorded_at >= ts.current_period_start
+                      AND ul.recorded_at <= ts.current_period_end
+                    """,
+                    (client_id,),
+                )
+                q_events = conn.execute(
+                    "SELECT * FROM usage_ledger WHERE client_id = %s ORDER BY id DESC LIMIT 25",
+                    (client_id,),
+                )
+            sub_row = q_sub.fetchone()
+            if sub_row is not None:
+                sub = self._row_to_sub(sub_row)
+                tot = q_totals.fetchone() or {}
+                events = [self._row_to_event(r) for r in q_events.fetchall()]
+                return self._build_usage_summary_payload(
+                    client_id,
+                    sub,
+                    float(tot.get("voice_mins") or 0.0),
+                    float(tot.get("wa_msgs") or 0.0),
+                    float(tot.get("sms_msgs") or 0.0),
+                    _money(tot.get("overage_inr") or 0.0),
+                    events,
+                )
+
+        sub = self.get_or_create_subscription(client_id, billing_email=billing_email)
+        voice_mins, wa_msgs, sms_msgs, overage_inr = self._period_totals(
+            client_id, sub.current_period_start, sub.current_period_end
+        )
+        return self._build_usage_summary_payload(
+            client_id,
+            sub,
+            voice_mins,
+            wa_msgs,
+            sms_msgs,
+            overage_inr,
+            self.list_usage_events(client_id, limit=25),
+        )
+
+    def get_admin_usage_summaries(
+        self, clients: list[tuple[str, str]]
+    ) -> tuple[dict[str, dict[str, Any]], list[InvoiceRecord]]:
+        """Load all tenant usage summaries and recent invoices in one pipelined DB trip."""
+        if self.is_postgres_enabled:
+            with pg_pipeline(
+                self._database_url,
+                row_factory=dict_row,
+                tenant_id="*",
+            ) as conn:
+                q_subs = conn.execute("SELECT * FROM tenant_subscriptions")
+                q_tots = conn.execute(
+                    """
+                    SELECT
+                        ul.client_id,
+                        COALESCE(SUM(CASE WHEN ul.metric_type = 'voice_minute' THEN ul.quantity ELSE 0 END), 0) AS voice_mins,
+                        COALESCE(SUM(CASE WHEN ul.metric_type = 'whatsapp_msg' THEN ul.quantity ELSE 0 END), 0) AS wa_msgs,
+                        COALESCE(SUM(CASE WHEN ul.metric_type = 'sms_msg' THEN ul.quantity ELSE 0 END), 0) AS sms_msgs,
+                        COALESCE(SUM(ul.amount_inr), 0) AS overage_inr
+                    FROM usage_ledger ul
+                    JOIN tenant_subscriptions ts ON ts.client_id = ul.client_id
+                    WHERE ul.recorded_at >= ts.current_period_start
+                      AND ul.recorded_at <= ts.current_period_end
+                    GROUP BY ul.client_id
+                    """
+                )
+                q_invs = conn.execute("SELECT * FROM invoices ORDER BY created_at DESC LIMIT 30")
+            subs_by_cid = {
+                r["client_id"]: self._row_to_sub(r) for r in q_subs.fetchall()
+            }
+            tots_by_cid = {r["client_id"]: r for r in q_tots.fetchall()}
+            invoices = [self._row_to_invoice(r) for r in q_invs.fetchall()]
+            summaries: dict[str, dict[str, Any]] = {}
+            for cid, email in clients:
+                sub = subs_by_cid.get(cid)
+                if sub is None:
+                    summaries[cid] = self.get_client_usage_summary(cid, billing_email=email)
+                    continue
+                tot = tots_by_cid.get(cid) or {}
+                summaries[cid] = self._build_usage_summary_payload(
+                    cid,
+                    sub,
+                    float(tot.get("voice_mins") or 0.0),
+                    float(tot.get("wa_msgs") or 0.0),
+                    float(tot.get("sms_msgs") or 0.0),
+                    _money(tot.get("overage_inr") or 0.0),
+                    [],
+                )
+            return summaries, invoices
+
+        summaries = {}
+        for cid, email in clients:
+            summaries[cid] = self.get_client_usage_summary(cid, billing_email=email)
+        return summaries, self.list_invoices(limit=30)
 
     def should_failover_inbound(self, client_id: str) -> bool:
         summary = self.get_client_usage_summary(client_id)
@@ -844,6 +1037,8 @@ class BillingStorage:
     @staticmethod
     def _row_to_invoice(r: Any, *, is_sqlite: bool = False) -> InvoiceRecord:
         keys = set(r.keys()) if hasattr(r, "keys") else set()
+        cf_pay = (r["cashfree_payment_id"] or "") if "cashfree_payment_id" in keys else ""
+        legacy_pay = (r["razorpay_payment_id"] or "") if "razorpay_payment_id" in keys else ""
         return InvoiceRecord(
             id=r["id"] if is_sqlite else str(r["id"]),
             invoice_number=r["invoice_number"],
@@ -854,7 +1049,8 @@ class BillingStorage:
             gst_inr=float(r["gst_inr"]),
             total_inr=float(r["total_inr"]),
             status=r["status"],
-            razorpay_payment_id=r["razorpay_payment_id"] or "",
+            cashfree_order_id=(r["cashfree_order_id"] or "") if "cashfree_order_id" in keys else "",
+            cashfree_payment_id=cf_pay or legacy_pay,
             plan_code=(r["plan_code"] or "") if "plan_code" in keys else "",
             billing_cycle=(r["billing_cycle"] or "") if "billing_cycle" in keys else "",
             upi_utr=(r["upi_utr"] or "") if "upi_utr" in keys else "",
@@ -914,7 +1110,8 @@ class BillingStorage:
         period_start: str | None = None,
         period_end: str | None = None,
         status: Literal["draft", "issued", "paid", "void"] = "issued",
-        razorpay_payment_id: str = "",
+        cashfree_order_id: str = "",
+        cashfree_payment_id: str = "",
         plan_code: str = "",
         billing_cycle: str = "",
         upi_utr: str = "",
@@ -955,12 +1152,12 @@ class BillingStorage:
                             """
                             INSERT INTO invoices (
                                 id, invoice_number, client_id, period_start, period_end,
-                                subtotal_inr, gst_inr, total_inr, status, razorpay_payment_id,
+                                subtotal_inr, gst_inr, total_inr, status, cashfree_order_id, cashfree_payment_id,
                                 plan_code, billing_cycle, upi_utr, pdf_url, created_at
-                            ) VALUES (%s::uuid, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                            ) VALUES (%s::uuid, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                             RETURNING *
                             """,
-                            (inv_id, inv_num, client_id, p_start, p_end, subtotal, gst, total, status, razorpay_payment_id, plan_code, billing_cycle, upi_utr, pdf_url, now),
+                            (inv_id, inv_num, client_id, p_start, p_end, subtotal, gst, total, status, cashfree_order_id, cashfree_payment_id, plan_code, billing_cycle, upi_utr, pdf_url, now),
                         )
                         r = cur.fetchone()
                         conn.commit()
@@ -978,11 +1175,11 @@ class BillingStorage:
                             """
                             INSERT INTO invoices (
                                 id, invoice_number, client_id, period_start, period_end,
-                                subtotal_inr, gst_inr, total_inr, status, razorpay_payment_id,
+                                subtotal_inr, gst_inr, total_inr, status, cashfree_order_id, cashfree_payment_id,
                                 plan_code, billing_cycle, upi_utr, pdf_url, created_at
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                             """,
-                            (inv_id, inv_num, client_id, p_start, p_end, subtotal, gst, total, status, razorpay_payment_id, plan_code, billing_cycle, upi_utr, pdf_url, now.isoformat()),
+                            (inv_id, inv_num, client_id, p_start, p_end, subtotal, gst, total, status, cashfree_order_id, cashfree_payment_id, plan_code, billing_cycle, upi_utr, pdf_url, now.isoformat()),
                         )
                         conn.commit()
                         r = conn.execute("SELECT * FROM invoices WHERE id = ?", (inv_id,)).fetchone()
@@ -1002,7 +1199,8 @@ class BillingStorage:
             gst_inr=gst,
             total_inr=total,
             status=status,
-            razorpay_payment_id=razorpay_payment_id,
+            cashfree_order_id=cashfree_order_id,
+            cashfree_payment_id=cashfree_payment_id,
             plan_code=plan_code,
             billing_cycle=billing_cycle,
             upi_utr=upi_utr,
@@ -1014,22 +1212,19 @@ class BillingStorage:
 
     def list_invoices(self, client_id: str | None = None, limit: int = 50) -> list[InvoiceRecord]:
         if self.is_postgres_enabled:
-            with (
-                pg_connection(
-                    self._database_url,
-                    row_factory=dict_row,
-                    tenant_id=client_id or "*",
-                ) as conn,
-                conn.cursor() as cur,
-            ):
+            with pg_pipeline(
+                self._database_url,
+                row_factory=dict_row,
+                tenant_id=client_id or "*",
+            ) as conn:
                 if client_id:
-                    cur.execute(
+                    q = conn.execute(
                         "SELECT * FROM invoices WHERE client_id = %s ORDER BY created_at DESC LIMIT %s",
                         (client_id, limit),
                     )
                 else:
-                    cur.execute("SELECT * FROM invoices ORDER BY created_at DESC LIMIT %s", (limit,))
-                return [self._row_to_invoice(r) for r in cur.fetchall()]
+                    q = conn.execute("SELECT * FROM invoices ORDER BY created_at DESC LIMIT %s", (limit,))
+            return [self._row_to_invoice(r) for r in q.fetchall()]
         if self.is_sqlite_enabled:
             with self._sqlite_conn() as conn:
                 if client_id:
@@ -1102,10 +1297,10 @@ class BillingStorage:
         return inv
 
     def mark_invoice_paid(
-        self, invoice_id: str, razorpay_payment_id: str = ""
+        self, invoice_id: str, cashfree_payment_id: str = ""
     ) -> InvoiceRecord | None:
         existing = self.get_invoice(invoice_id)
-        effective_ref = razorpay_payment_id.strip() or (
+        effective_ref = cashfree_payment_id.strip() or (
             f"upi_utr:{existing.upi_utr}" if existing and existing.upi_utr else ""
         )
         if self.is_postgres_enabled:
@@ -1121,7 +1316,7 @@ class BillingStorage:
                     """
                     UPDATE invoices
                     SET status = 'paid',
-                        razorpay_payment_id = CASE WHEN %s <> '' THEN %s ELSE razorpay_payment_id END
+                        cashfree_payment_id = CASE WHEN %s <> '' THEN %s ELSE cashfree_payment_id END
                     WHERE id = %s::uuid
                     RETURNING *
                     """,
@@ -1136,7 +1331,7 @@ class BillingStorage:
                     """
                     UPDATE invoices
                     SET status = 'paid',
-                        razorpay_payment_id = CASE WHEN ? <> '' THEN ? ELSE razorpay_payment_id END
+                        cashfree_payment_id = CASE WHEN ? <> '' THEN ? ELSE cashfree_payment_id END
                     WHERE id = ?
                     """,
                     (effective_ref, effective_ref, invoice_id),
@@ -1148,15 +1343,45 @@ class BillingStorage:
         if inv:
             inv.status = "paid"
             if effective_ref:
-                inv.razorpay_payment_id = effective_ref
+                inv.cashfree_payment_id = effective_ref
         return inv
 
-    def attach_razorpay_subscription(
+    def get_invoice_by_cashfree_order_id(self, order_id: str) -> InvoiceRecord | None:
+        if not order_id:
+            return None
+        if self.is_postgres_enabled:
+            with (
+                pg_connection(
+                    self._database_url,
+                    row_factory=dict_row,
+                    tenant_id="*",
+                ) as conn,
+                conn.cursor() as cur,
+            ):
+                cur.execute(
+                    "SELECT * FROM invoices WHERE cashfree_order_id = %s ORDER BY created_at DESC LIMIT 1",
+                    (order_id,),
+                )
+                r = cur.fetchone()
+                return self._row_to_invoice(r) if r else None
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                r = conn.execute(
+                    "SELECT * FROM invoices WHERE cashfree_order_id = ? ORDER BY created_at DESC LIMIT 1",
+                    (order_id,),
+                ).fetchone()
+                return self._row_to_invoice(r, is_sqlite=True) if r else None
+        return next(
+            (i for i in reversed(self._invoices) if i.cashfree_order_id == order_id),
+            None,
+        )
+
+    def attach_cashfree_order(
         self,
         *,
         client_id: str,
         customer_id: str,
-        subscription_id: str,
+        order_id: str,
         status: SubscriptionStatus = "active",
     ) -> SubscriptionRecord:
         self.get_or_create_subscription(client_id)
@@ -1173,11 +1398,11 @@ class BillingStorage:
                 cur.execute(
                     """
                     UPDATE tenant_subscriptions
-                    SET razorpay_customer_id = %s, razorpay_subscription_id = %s, status = %s, updated_at = %s
+                    SET cashfree_customer_id = %s, cashfree_order_id = %s, status = %s, updated_at = %s
                     WHERE client_id = %s
                     RETURNING *
                     """,
-                    (customer_id, subscription_id, status, now, client_id),
+                    (customer_id, order_id, status, now, client_id),
                 )
                 r = cur.fetchone()
                 conn.commit()
@@ -1187,10 +1412,10 @@ class BillingStorage:
                 conn.execute(
                     """
                     UPDATE tenant_subscriptions
-                    SET razorpay_customer_id = ?, razorpay_subscription_id = ?, status = ?, updated_at = ?
+                    SET cashfree_customer_id = ?, cashfree_order_id = ?, status = ?, updated_at = ?
                     WHERE client_id = ?
                     """,
-                    (customer_id, subscription_id, status, now.isoformat(), client_id),
+                    (customer_id, order_id, status, now.isoformat(), client_id),
                 )
                 conn.commit()
                 r = conn.execute(
@@ -1198,14 +1423,14 @@ class BillingStorage:
                 ).fetchone()
                 return self._row_to_sub(r)
         sub = self._subs[client_id]
-        sub.razorpay_customer_id = customer_id
-        sub.razorpay_subscription_id = subscription_id
+        sub.cashfree_customer_id = customer_id
+        sub.cashfree_order_id = order_id
         sub.status = status
         sub.updated_at = now
         return sub
 
-    def get_by_razorpay_subscription_id(self, subscription_id: str) -> SubscriptionRecord | None:
-        if not subscription_id:
+    def get_by_cashfree_order_id(self, order_id: str) -> SubscriptionRecord | None:
+        if not order_id:
             return None
         if self.is_postgres_enabled:
             with (
@@ -1217,20 +1442,20 @@ class BillingStorage:
                 conn.cursor() as cur,
             ):
                 cur.execute(
-                    "SELECT * FROM tenant_subscriptions WHERE razorpay_subscription_id = %s",
-                    (subscription_id,),
+                    "SELECT * FROM tenant_subscriptions WHERE cashfree_order_id = %s",
+                    (order_id,),
                 )
                 r = cur.fetchone()
                 return self._row_to_sub(r) if r else None
         if self.is_sqlite_enabled:
             with self._sqlite_conn() as conn:
                 r = conn.execute(
-                    "SELECT * FROM tenant_subscriptions WHERE razorpay_subscription_id = ?",
-                    (subscription_id,),
+                    "SELECT * FROM tenant_subscriptions WHERE cashfree_order_id = ?",
+                    (order_id,),
                 ).fetchone()
                 return self._row_to_sub(r) if r else None
         return next(
-            (s for s in self._subs.values() if s.razorpay_subscription_id == subscription_id),
+            (s for s in self._subs.values() if s.cashfree_order_id == order_id),
             None,
         )
 
@@ -1488,3 +1713,395 @@ class BillingStorage:
                 return [self._row_to_cost(r) for r in rows]
         items = [c for c in self._costs if not client_id or c.client_id == client_id]
         return list(reversed(items[-limit:]))
+
+    def delete_provider_cost(self, cost_id: str) -> bool:
+        if self.is_postgres_enabled:
+            with (
+                pg_connection(self._database_url, row_factory=dict_row, tenant_id="*") as conn,
+                conn.cursor() as cur,
+            ):
+                cur.execute("DELETE FROM provider_cost_entries WHERE id = %s::uuid", (cost_id,))
+                deleted = cur.rowcount > 0
+                conn.commit()
+                return deleted
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                cur = conn.execute("DELETE FROM provider_cost_entries WHERE id = ?", (cost_id,))
+                conn.commit()
+                return cur.rowcount > 0
+        before = len(self._costs)
+        self._costs = [c for c in self._costs if c.id != cost_id]
+        return len(self._costs) < before
+
+    @staticmethod
+    def _row_to_api_sub(r: Any) -> ApiSubscriptionRecord:
+        return ApiSubscriptionRecord(
+            id=str(r["id"]),
+            vendor_name=r["vendor_name"],
+            service_category=r["service_category"],
+            plan_name=r["plan_name"] or "",
+            billing_cycle=r["billing_cycle"],
+            currency=r["currency"],
+            amount_original=float(r["amount_original"]),
+            fx_rate_to_inr=float(r["fx_rate_to_inr"]),
+            monthly_equivalent_inr=float(r["monthly_equivalent_inr"]),
+            credit_balance_inr=float(r["credit_balance_inr"]),
+            low_credit_threshold_inr=float(r["low_credit_threshold_inr"]),
+            next_renewal_date=r["next_renewal_date"] or "",
+            auto_renew=bool(r["auto_renew"]),
+            status=r["status"],
+            owner_email=r["owner_email"] or "",
+            notes=r["notes"] or "",
+            updated_at=_parse_dt(r["updated_at"]),
+        )
+
+    def upsert_api_subscription(
+        self,
+        *,
+        sub_id: str | None = None,
+        vendor_name: str,
+        service_category: str,
+        plan_name: str = "",
+        billing_cycle: ApiBillingCycle = "monthly",
+        currency: CurrencyCode = "INR",
+        amount_original: float = 0.0,
+        fx_rate_to_inr: float = 1.0,
+        credit_balance_inr: float = 0.0,
+        low_credit_threshold_inr: float = 0.0,
+        next_renewal_date: str = "",
+        auto_renew: bool = True,
+        status: ApiSubscriptionStatus = "active",
+        owner_email: str = "",
+        notes: str = "",
+    ) -> ApiSubscriptionRecord:
+        eff_id = (sub_id or "").strip() or str(uuid4())
+        eff_fx = 1.0 if currency == "INR" else max(0.01, float(fx_rate_to_inr))
+        eff_amt = _money(max(0.0, float(amount_original)))
+        inr_total = eff_amt * eff_fx
+        monthly_eq = _money(inr_total / 12.0) if billing_cycle == "annual" else _money(inr_total)
+        now = datetime.now(UTC)
+
+        if self.is_postgres_enabled:
+            with (
+                pg_connection(self._database_url, row_factory=dict_row, tenant_id="*") as conn,
+                conn.cursor() as cur,
+            ):
+                cur.execute(
+                    """
+                    INSERT INTO api_vendor_subscriptions (
+                        id, vendor_name, service_category, plan_name, billing_cycle, currency,
+                        amount_original, fx_rate_to_inr, monthly_equivalent_inr, credit_balance_inr,
+                        low_credit_threshold_inr, next_renewal_date, auto_renew, status,
+                        owner_email, notes, updated_at
+                    ) VALUES (
+                        %s::uuid, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                    )
+                    ON CONFLICT (id) DO UPDATE SET
+                        vendor_name = EXCLUDED.vendor_name,
+                        service_category = EXCLUDED.service_category,
+                        plan_name = EXCLUDED.plan_name,
+                        billing_cycle = EXCLUDED.billing_cycle,
+                        currency = EXCLUDED.currency,
+                        amount_original = EXCLUDED.amount_original,
+                        fx_rate_to_inr = EXCLUDED.fx_rate_to_inr,
+                        monthly_equivalent_inr = EXCLUDED.monthly_equivalent_inr,
+                        credit_balance_inr = EXCLUDED.credit_balance_inr,
+                        low_credit_threshold_inr = EXCLUDED.low_credit_threshold_inr,
+                        next_renewal_date = EXCLUDED.next_renewal_date,
+                        auto_renew = EXCLUDED.auto_renew,
+                        status = EXCLUDED.status,
+                        owner_email = EXCLUDED.owner_email,
+                        notes = EXCLUDED.notes,
+                        updated_at = EXCLUDED.updated_at
+                    RETURNING *
+                    """,
+                    (
+                        eff_id,
+                        vendor_name.strip(),
+                        service_category.strip(),
+                        plan_name.strip(),
+                        billing_cycle,
+                        currency,
+                        eff_amt,
+                        round(eff_fx, 4),
+                        monthly_eq,
+                        _money(max(0.0, float(credit_balance_inr))),
+                        _money(max(0.0, float(low_credit_threshold_inr))),
+                        next_renewal_date.strip(),
+                        bool(auto_renew),
+                        status,
+                        owner_email.strip().lower(),
+                        notes.strip(),
+                        now,
+                    ),
+                )
+                r = cur.fetchone()
+                conn.commit()
+                return self._row_to_api_sub(r)
+
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO api_vendor_subscriptions (
+                        id, vendor_name, service_category, plan_name, billing_cycle, currency,
+                        amount_original, fx_rate_to_inr, monthly_equivalent_inr, credit_balance_inr,
+                        low_credit_threshold_inr, next_renewal_date, auto_renew, status,
+                        owner_email, notes, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (id) DO UPDATE SET
+                        vendor_name = excluded.vendor_name,
+                        service_category = excluded.service_category,
+                        plan_name = excluded.plan_name,
+                        billing_cycle = excluded.billing_cycle,
+                        currency = excluded.currency,
+                        amount_original = excluded.amount_original,
+                        fx_rate_to_inr = excluded.fx_rate_to_inr,
+                        monthly_equivalent_inr = excluded.monthly_equivalent_inr,
+                        credit_balance_inr = excluded.credit_balance_inr,
+                        low_credit_threshold_inr = excluded.low_credit_threshold_inr,
+                        next_renewal_date = excluded.next_renewal_date,
+                        auto_renew = excluded.auto_renew,
+                        status = excluded.status,
+                        owner_email = excluded.owner_email,
+                        notes = excluded.notes,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        eff_id,
+                        vendor_name.strip(),
+                        service_category.strip(),
+                        plan_name.strip(),
+                        billing_cycle,
+                        currency,
+                        eff_amt,
+                        round(eff_fx, 4),
+                        monthly_eq,
+                        _money(max(0.0, float(credit_balance_inr))),
+                        _money(max(0.0, float(low_credit_threshold_inr))),
+                        next_renewal_date.strip(),
+                        1 if auto_renew else 0,
+                        status,
+                        owner_email.strip().lower(),
+                        notes.strip(),
+                        now.isoformat(),
+                    ),
+                )
+                conn.commit()
+                row = conn.execute(
+                    "SELECT * FROM api_vendor_subscriptions WHERE id = ?", (eff_id,)
+                ).fetchone()
+                return self._row_to_api_sub(row)
+
+        rec = ApiSubscriptionRecord(
+            id=eff_id,
+            vendor_name=vendor_name.strip(),
+            service_category=service_category.strip(),
+            plan_name=plan_name.strip(),
+            billing_cycle=billing_cycle,
+            currency=currency,
+            amount_original=eff_amt,
+            fx_rate_to_inr=round(eff_fx, 4),
+            monthly_equivalent_inr=monthly_eq,
+            credit_balance_inr=_money(max(0.0, float(credit_balance_inr))),
+            low_credit_threshold_inr=_money(max(0.0, float(low_credit_threshold_inr))),
+            next_renewal_date=next_renewal_date.strip(),
+            auto_renew=bool(auto_renew),
+            status=status,
+            owner_email=owner_email.strip().lower(),
+            notes=notes.strip(),
+            updated_at=now,
+        )
+        self._api_subs[eff_id] = rec
+        return rec
+
+    def list_api_subscriptions(
+        self, *, status: str | None = None
+    ) -> list[ApiSubscriptionRecord]:
+        if self.is_postgres_enabled:
+            with (
+                pg_connection(self._database_url, row_factory=dict_row, tenant_id="*") as conn,
+                conn.cursor() as cur,
+            ):
+                if status:
+                    cur.execute(
+                        "SELECT * FROM api_vendor_subscriptions WHERE status = %s ORDER BY monthly_equivalent_inr DESC, vendor_name ASC",
+                        (status,),
+                    )
+                else:
+                    cur.execute(
+                        "SELECT * FROM api_vendor_subscriptions ORDER BY monthly_equivalent_inr DESC, vendor_name ASC"
+                    )
+                return [self._row_to_api_sub(r) for r in cur.fetchall()]
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                if status:
+                    rows = conn.execute(
+                        "SELECT * FROM api_vendor_subscriptions WHERE status = ? ORDER BY monthly_equivalent_inr DESC, vendor_name ASC",
+                        (status,),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT * FROM api_vendor_subscriptions ORDER BY monthly_equivalent_inr DESC, vendor_name ASC"
+                    ).fetchall()
+                return [self._row_to_api_sub(r) for r in rows]
+        items = [s for s in self._api_subs.values() if not status or s.status == status]
+        return sorted(items, key=lambda s: (-s.monthly_equivalent_inr, s.vendor_name))
+
+    def delete_api_subscription(self, sub_id: str) -> bool:
+        if self.is_postgres_enabled:
+            with (
+                pg_connection(self._database_url, row_factory=dict_row, tenant_id="*") as conn,
+                conn.cursor() as cur,
+            ):
+                cur.execute("DELETE FROM api_vendor_subscriptions WHERE id = %s::uuid", (sub_id,))
+                deleted = cur.rowcount > 0
+                conn.commit()
+                return deleted
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                cur = conn.execute("DELETE FROM api_vendor_subscriptions WHERE id = ?", (sub_id,))
+                conn.commit()
+                return cur.rowcount > 0
+        return self._api_subs.pop(sub_id, None) is not None
+
+    @staticmethod
+    def _row_to_budget(r: Any) -> FinanceBudgetRecord:
+        return FinanceBudgetRecord(
+            id=str(r["id"]),
+            budget_month=r["budget_month"],
+            cost_category=r["cost_category"],
+            budget_inr=float(r["budget_inr"]),
+            warn_threshold_pct=int(r["warn_threshold_pct"]),
+            notes=r["notes"] or "",
+            updated_at=_parse_dt(r["updated_at"]),
+        )
+
+    def upsert_finance_budget(
+        self,
+        *,
+        budget_month: str,
+        cost_category: str,
+        budget_inr: float,
+        warn_threshold_pct: int = 80,
+        notes: str = "",
+    ) -> FinanceBudgetRecord:
+        month = budget_month.strip()
+        cat = cost_category.strip()
+        amt = _money(max(0.0, float(budget_inr)))
+        warn_pct = max(1, min(100, int(warn_threshold_pct)))
+        budget_id = str(uuid4())
+        now = datetime.now(UTC)
+
+        if self.is_postgres_enabled:
+            with (
+                pg_connection(self._database_url, row_factory=dict_row, tenant_id="*") as conn,
+                conn.cursor() as cur,
+            ):
+                cur.execute(
+                    """
+                    INSERT INTO finance_budgets (
+                        id, budget_month, cost_category, budget_inr, warn_threshold_pct, notes, updated_at
+                    ) VALUES (%s::uuid, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (budget_month, cost_category) DO UPDATE SET
+                        budget_inr = EXCLUDED.budget_inr,
+                        warn_threshold_pct = EXCLUDED.warn_threshold_pct,
+                        notes = EXCLUDED.notes,
+                        updated_at = EXCLUDED.updated_at
+                    RETURNING *
+                    """,
+                    (budget_id, month, cat, amt, warn_pct, notes.strip(), now),
+                )
+                r = cur.fetchone()
+                conn.commit()
+                return self._row_to_budget(r)
+
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                conn.execute(
+                    """
+                    INSERT INTO finance_budgets (
+                        id, budget_month, cost_category, budget_inr, warn_threshold_pct, notes, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT (budget_month, cost_category) DO UPDATE SET
+                        budget_inr = excluded.budget_inr,
+                        warn_threshold_pct = excluded.warn_threshold_pct,
+                        notes = excluded.notes,
+                        updated_at = excluded.updated_at
+                    """,
+                    (budget_id, month, cat, amt, warn_pct, notes.strip(), now.isoformat()),
+                )
+                conn.commit()
+                row = conn.execute(
+                    "SELECT * FROM finance_budgets WHERE budget_month = ? AND cost_category = ?",
+                    (month, cat),
+                ).fetchone()
+                return self._row_to_budget(row)
+
+        key = f"{month}:{cat}"
+        existing = self._budgets.get(key)
+        rec = FinanceBudgetRecord(
+            id=existing.id if existing else budget_id,
+            budget_month=month,
+            cost_category=cat,
+            budget_inr=amt,
+            warn_threshold_pct=warn_pct,
+            notes=notes.strip(),
+            updated_at=now,
+        )
+        self._budgets[key] = rec
+        return rec
+
+    def list_finance_budgets(
+        self, *, budget_month: str | None = None
+    ) -> list[FinanceBudgetRecord]:
+        if self.is_postgres_enabled:
+            with (
+                pg_connection(self._database_url, row_factory=dict_row, tenant_id="*") as conn,
+                conn.cursor() as cur,
+            ):
+                if budget_month:
+                    cur.execute(
+                        "SELECT * FROM finance_budgets WHERE budget_month = %s ORDER BY cost_category ASC",
+                        (budget_month,),
+                    )
+                else:
+                    cur.execute(
+                        "SELECT * FROM finance_budgets ORDER BY budget_month DESC, cost_category ASC"
+                    )
+                return [self._row_to_budget(r) for r in cur.fetchall()]
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                if budget_month:
+                    rows = conn.execute(
+                        "SELECT * FROM finance_budgets WHERE budget_month = ? ORDER BY cost_category ASC",
+                        (budget_month,),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT * FROM finance_budgets ORDER BY budget_month DESC, cost_category ASC"
+                    ).fetchall()
+                return [self._row_to_budget(r) for r in rows]
+        items = [b for b in self._budgets.values() if not budget_month or b.budget_month == budget_month]
+        return sorted(items, key=lambda b: (b.budget_month, b.cost_category))
+
+    def delete_finance_budget(self, budget_id: str) -> bool:
+        if self.is_postgres_enabled:
+            with (
+                pg_connection(self._database_url, row_factory=dict_row, tenant_id="*") as conn,
+                conn.cursor() as cur,
+            ):
+                cur.execute("DELETE FROM finance_budgets WHERE id = %s::uuid", (budget_id,))
+                deleted = cur.rowcount > 0
+                conn.commit()
+                return deleted
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                cur = conn.execute("DELETE FROM finance_budgets WHERE id = ?", (budget_id,))
+                conn.commit()
+                return cur.rowcount > 0
+        for k, v in list(self._budgets.items()):
+            if v.id == budget_id:
+                del self._budgets[k]
+                return True
+        return False

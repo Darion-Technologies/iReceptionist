@@ -548,23 +548,19 @@ async def _issue_mobile_otp(
 ) -> dict[str, Any]:
     norm_phone = normalize_and_validate_phone(phone)
     otp = auth_store.create_mobile_otp(user_id, norm_phone)
-    dispatcher = MessagingDispatcher(
-        provider=settings.messaging_provider,
-        twilio_account_sid=settings.twilio_account_sid,
-        twilio_auth_token=settings.twilio_auth_token,
-        twilio_whatsapp_from=settings.twilio_whatsapp_from,
-        twilio_sms_from=settings.twilio_sms_from,
-        gupshup_api_key=settings.gupshup_api_key,
-        gupshup_app_name=settings.gupshup_app_name,
-        gupshup_source_number=settings.gupshup_source_number,
-    )
+    effective_provider = (
+        settings.otp_provider.strip() or settings.messaging_provider.strip() or "dry_run"
+    ).lower()
+    dispatcher = MessagingDispatcher.from_settings(settings, provider=effective_provider)
     dispatched = await dispatcher.send_otp(to_phone=norm_phone, otp=otp)
     payload: dict[str, Any] = {
         "sent": dispatched,
         "phone": norm_phone,
-        "provider": settings.messaging_provider,
+        "provider": effective_provider,
     }
-    if settings.app_env.lower() != "production" and settings.messaging_provider == "dry_run":
+    if not dispatched and dispatcher.last_error:
+        payload["error"] = dispatcher.last_error
+    if settings.app_env.lower() != "production" and effective_provider == "dry_run":
         payload["dev_otp_preview"] = otp
     return payload
 
@@ -652,6 +648,8 @@ async def auth_signup(
         "redirect_to": f"/verify-mobile?next={f'/onboarding?client_id={client_id}'}",
         "otp_sent": otp_info["sent"],
     }
+    if "error" in otp_info:
+        out["otp_error"] = otp_info["error"]
     if "dev_otp_preview" in otp_info:
         out["dev_otp_preview"] = otp_info["dev_otp_preview"]
     return out
@@ -1351,6 +1349,9 @@ async def accept_team_invite(
             auth_store=auth_store,
             settings=settings,
         )
+        out["otp_sent"] = otp_info["sent"]
+        if "error" in otp_info:
+            out["otp_error"] = otp_info["error"]
         if "dev_otp_preview" in otp_info:
             out["dev_otp_preview"] = otp_info["dev_otp_preview"]
     return out

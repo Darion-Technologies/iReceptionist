@@ -9,6 +9,8 @@ import json
 import os
 import secrets
 import sqlite3
+import threading
+import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -17,7 +19,7 @@ from uuid import uuid4
 
 from psycopg.rows import dict_row
 
-from ireceptionist.integrations.pg_pool import pg_connection
+from ireceptionist.integrations.pg_pool import pg_connection, pg_pipeline
 
 ClientRole = Literal["client_owner", "client_manager", "rm_coordinator", "viewer"]
 GlobalRole = Literal["superadmin", "user"]
@@ -254,6 +256,36 @@ class AuthStorage:
         self._branches: list[BranchRecord] = []
         self._departments: list[DepartmentRecord] = []
         self._audit_logs: list[SecurityAuditRecord] = []
+        self._session_cache: dict[
+            str, tuple[float, tuple[UserRecord, SessionRecord, list[MembershipRecord]]]
+        ] = {}
+        self._session_cache_lock = threading.Lock()
+        self._session_cache_ttl = 15.0
+
+    def _invalidate_session_cache(
+        self,
+        *,
+        token_hash: str | None = None,
+        user_id: str | None = None,
+        client_id: str | None = None,
+    ) -> None:
+        with self._session_cache_lock:
+            if token_hash is not None:
+                self._session_cache.pop(token_hash, None)
+            if user_id is not None:
+                stale = [
+                    k for k, (_, (u, _, _)) in self._session_cache.items() if u.id == user_id
+                ]
+                for k in stale:
+                    self._session_cache.pop(k, None)
+            if client_id is not None:
+                stale = [
+                    k
+                    for k, (_, (_, _, mems)) in self._session_cache.items()
+                    if any(m.client_id == client_id for m in mems)
+                ]
+                for k in stale:
+                    self._session_cache.pop(k, None)
 
     @property
     def is_postgres_enabled(self) -> bool:
@@ -479,14 +511,17 @@ class AuthStorage:
             with pg_connection(self._database_url, tenant_id="*") as conn, conn.cursor() as cur:
                 cur.execute("UPDATE users SET google_sub = %s WHERE id = %s::uuid", (google_sub, user_id))
                 conn.commit()
+            self._invalidate_session_cache(user_id=user_id)
             return
         if self.is_sqlite_enabled:
             with self._sqlite_conn() as conn:
                 conn.execute("UPDATE users SET google_sub = ? WHERE id = ?", (google_sub, user_id))
                 conn.commit()
+            self._invalidate_session_cache(user_id=user_id)
             return
         if user_id in self._users:
             self._users[user_id].google_sub = google_sub
+        self._invalidate_session_cache(user_id=user_id)
 
     def update_user_profile(
         self, user_id: str, *, full_name: str | None = None, phone: str | None = None
@@ -511,6 +546,7 @@ class AuthStorage:
                 )
                 r = cur.fetchone()
                 conn.commit()
+                self._invalidate_session_cache(user_id=user_id)
                 return self._row_to_user(r) if r else None
         if self.is_sqlite_enabled:
             with self._sqlite_conn() as conn:
@@ -519,9 +555,11 @@ class AuthStorage:
                     (new_name, new_phone, user_id),
                 )
                 conn.commit()
+            self._invalidate_session_cache(user_id=user_id)
             return self.get_user_by_id(user_id)
         user.full_name = new_name
         user.phone = new_phone
+        self._invalidate_session_cache(user_id=user_id)
         return user
 
     def update_password(self, user_id: str, new_password: str) -> bool:
@@ -530,14 +568,17 @@ class AuthStorage:
             with pg_connection(self._database_url, tenant_id="*") as conn, conn.cursor() as cur:
                 cur.execute("UPDATE users SET password_hash = %s WHERE id = %s::uuid", (pw_hash, user_id))
                 conn.commit()
+                self._invalidate_session_cache(user_id=user_id)
                 return cur.rowcount > 0
         if self.is_sqlite_enabled:
             with self._sqlite_conn() as conn:
                 cur = conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (pw_hash, user_id))
                 conn.commit()
+                self._invalidate_session_cache(user_id=user_id)
                 return cur.rowcount > 0
         if user_id in self._users:
             self._users[user_id].password_hash = pw_hash
+            self._invalidate_session_cache(user_id=user_id)
             return True
         return False
 
@@ -565,6 +606,7 @@ class AuthStorage:
                 )
                 r = cur.fetchone()
                 conn.commit()
+                self._invalidate_session_cache(user_id=user_id)
                 return self._row_to_membership(r)
         if self.is_sqlite_enabled:
             mid = str(uuid4())
@@ -582,13 +624,16 @@ class AuthStorage:
                     "SELECT * FROM client_memberships WHERE user_id = ? AND client_id = ?",
                     (user_id, client_id),
                 ).fetchone()
+                self._invalidate_session_cache(user_id=user_id)
                 return self._row_to_membership(r, is_sqlite=True)
         for m in self._memberships:
             if m.user_id == user_id and m.client_id == client_id:
                 m.role = role
+                self._invalidate_session_cache(user_id=user_id)
                 return m
         rec = MembershipRecord(id=str(uuid4()), user_id=user_id, client_id=client_id, role=role, created_at=now)
         self._memberships.append(rec)
+        self._invalidate_session_cache(user_id=user_id)
         return rec
 
     def list_memberships_for_user(self, user_id: str) -> list[MembershipRecord]:
@@ -734,42 +779,100 @@ class AuthStorage:
         if not raw_token:
             return None
         token_hash = _hash_session_token(raw_token)
+        now_mono = time.monotonic()
+        now_utc = datetime.now(UTC)
+
+        with self._session_cache_lock:
+            cached = self._session_cache.get(token_hash)
+            if cached is not None:
+                expires_mono, payload = cached
+                if now_mono < expires_mono and payload[1].expires_at > now_utc:
+                    return payload
+                self._session_cache.pop(token_hash, None)
+
         session: SessionRecord | None = None
+        user: UserRecord | None = None
+        memberships: list[MembershipRecord] = []
 
         if self.is_postgres_enabled:
-            with (
-                pg_connection(
-                    self._database_url,
-                    row_factory=dict_row,
-                    tenant_id="*",
-                ) as conn,
-                conn.cursor() as cur,
-            ):
-                cur.execute("SELECT * FROM user_sessions WHERE id = %s", (token_hash,))
-                r = cur.fetchone()
-                session = self._row_to_session(r) if r else None
-        elif self.is_sqlite_enabled:
-            with self._sqlite_conn() as conn:
-                r = conn.execute("SELECT * FROM user_sessions WHERE id = ?", (token_hash,)).fetchone()
-                session = self._row_to_session(r, is_sqlite=True) if r else None
+            with pg_pipeline(
+                self._database_url,
+                row_factory=dict_row,
+                tenant_id="*",
+            ) as conn:
+                q_sess_user = conn.execute(
+                    """
+                    SELECT
+                        s.id AS s_id,
+                        s.user_id AS s_user_id,
+                        s.expires_at AS s_expires_at,
+                        s.revoked_at AS s_revoked_at,
+                        s.user_agent AS s_user_agent,
+                        s.created_at AS s_created_at,
+                        u.*
+                    FROM user_sessions s
+                    JOIN users u ON u.id = s.user_id
+                    WHERE s.id = %s
+                    """,
+                    (token_hash,),
+                )
+                q_mems = conn.execute(
+                    """
+                    SELECT m.*
+                    FROM client_memberships m
+                    JOIN user_sessions s ON s.user_id = m.user_id
+                    WHERE s.id = %s
+                    ORDER BY m.created_at ASC
+                    """,
+                    (token_hash,),
+                )
+            r = q_sess_user.fetchone()
+            if not r:
+                return None
+            session = SessionRecord(
+                id=r["s_id"],
+                user_id=str(r["s_user_id"]),
+                expires_at=_parse_dt(r["s_expires_at"]),
+                revoked_at=_parse_dt(r["s_revoked_at"]) if r["s_revoked_at"] else None,
+                user_agent=r["s_user_agent"] or "",
+                created_at=_parse_dt(r["s_created_at"]),
+            )
+            if session.revoked_at is not None or session.expires_at <= now_utc:
+                return None
+            user = self._row_to_user(r)
+            if not user.is_active:
+                return None
+            memberships = [self._row_to_membership(mr) for mr in q_mems.fetchall()]
         else:
-            session = self._sessions.get(token_hash)
+            if self.is_sqlite_enabled:
+                with self._sqlite_conn() as conn:
+                    r = conn.execute("SELECT * FROM user_sessions WHERE id = ?", (token_hash,)).fetchone()
+                    session = self._row_to_session(r, is_sqlite=True) if r else None
+            else:
+                session = self._sessions.get(token_hash)
 
-        if session is None or session.revoked_at is not None:
-            return None
-        if session.expires_at <= datetime.now(UTC):
-            return None
+            if session is None or session.revoked_at is not None:
+                return None
+            if session.expires_at <= now_utc:
+                return None
 
-        user = self.get_user_by_id(session.user_id)
-        if user is None or not user.is_active:
-            return None
-        memberships = self.list_memberships_for_user(user.id)
-        return user, session, memberships
+            user = self.get_user_by_id(session.user_id)
+            if user is None or not user.is_active:
+                return None
+            memberships = self.list_memberships_for_user(user.id)
+
+        result = (user, session, memberships)
+        with self._session_cache_lock:
+            if len(self._session_cache) >= 512:
+                self._session_cache.clear()
+            self._session_cache[token_hash] = (now_mono + self._session_cache_ttl, result)
+        return result
 
     def revoke_session(self, raw_token: str) -> None:
         if not raw_token:
             return
         token_hash = _hash_session_token(raw_token)
+        self._invalidate_session_cache(token_hash=token_hash)
         now = datetime.now(UTC)
         if self.is_postgres_enabled:
             with pg_connection(self._database_url, tenant_id="*") as conn, conn.cursor() as cur:
@@ -788,6 +891,7 @@ class AuthStorage:
             self._sessions[token_hash].revoked_at = now
 
     def revoke_all_user_sessions(self, user_id: str) -> None:
+        self._invalidate_session_cache(user_id=user_id)
         now = datetime.now(UTC)
         if self.is_postgres_enabled:
             with pg_connection(self._database_url, tenant_id="*") as conn, conn.cursor() as cur:
@@ -1093,6 +1197,7 @@ class AuthStorage:
 
     def mark_email_verified(self, user_id: str) -> None:
         now = datetime.now(UTC)
+        self._invalidate_session_cache(user_id=user_id)
         if self.is_postgres_enabled:
             with pg_connection(self._database_url, tenant_id="*") as conn, conn.cursor() as cur:
                 cur.execute(
@@ -1298,6 +1403,7 @@ class AuthStorage:
                 )
                 updated_user = cur.fetchone()
                 conn.commit()
+                self._invalidate_session_cache(user_id=user_id)
                 return self._row_to_user(updated_user) if updated_user else None
 
         if self.is_sqlite_enabled:
@@ -1329,6 +1435,7 @@ class AuthStorage:
                     (row["phone"], now.isoformat(), user_id),
                 )
                 conn.commit()
+            self._invalidate_session_cache(user_id=user_id)
             return self.get_user_by_id(user_id)
 
         challenges = [c for c in self._mobile_otps.get(user_id, []) if c["verified_at"] is None]
@@ -1344,11 +1451,13 @@ class AuthStorage:
         latest["verified_at"] = now
         user.phone = str(latest["phone"])
         user.phone_verified_at = now
+        self._invalidate_session_cache(user_id=user_id)
         return user
 
     def update_member_role(
         self, client_id: str, membership_id: str, role: ClientRole
     ) -> MembershipRecord | None:
+        self._invalidate_session_cache(client_id=client_id)
         if self.is_postgres_enabled:
             with (
                 pg_connection(self._database_url, row_factory=dict_row, tenant_id=client_id) as conn,
@@ -1384,6 +1493,7 @@ class AuthStorage:
         return None
 
     def remove_member(self, client_id: str, membership_id: str) -> bool:
+        self._invalidate_session_cache(client_id=client_id)
         if self.is_postgres_enabled:
             with pg_connection(self._database_url, tenant_id=client_id) as conn, conn.cursor() as cur:
                 cur.execute(

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
+import time as _time
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
@@ -18,6 +20,19 @@ from googleapiclient.discovery import build
 
 CALENDAR_SCOPES = ["https://www.googleapis.com/auth/calendar"]
 _LOGGER = logging.getLogger(__name__)
+_BUSY_CACHE_TTL = 20.0
+_BUSY_CACHE_LOCK = threading.Lock()
+_BUSY_CACHE: dict[tuple[str, str, str, str], tuple[float, list[tuple[datetime, datetime]]]] = {}
+
+
+def invalidate_calendar_busy_cache(calendar_id: str | None = None) -> None:
+    with _BUSY_CACHE_LOCK:
+        if calendar_id is None:
+            _BUSY_CACHE.clear()
+            return
+        stale = [k for k in _BUSY_CACHE if k[1] == calendar_id]
+        for k in stale:
+            _BUSY_CACHE.pop(k, None)
 
 
 class SimulatedCalendarError(RuntimeError):
@@ -103,6 +118,7 @@ class CalendarService:
         calendar_id: str,
         window_start: datetime,
         window_end: datetime,
+        use_cache: bool = True,
     ) -> list[tuple[datetime, datetime]]:
         if not self.is_live:
             return [
@@ -110,6 +126,19 @@ class CalendarService:
                 for start, end in self._dry_run_events.get(calendar_id, [])
                 if end > window_start and start < window_end
             ]
+
+        cache_key = (
+            self._credentials_file,
+            calendar_id,
+            window_start.isoformat(),
+            window_end.isoformat(),
+        )
+        if use_cache:
+            now = _time.monotonic()
+            with _BUSY_CACHE_LOCK:
+                cached = _BUSY_CACHE.get(cache_key)
+                if cached is not None and now < cached[0]:
+                    return list(cached[1])
 
         service = self._build_client()
         body = {
@@ -124,6 +153,10 @@ class CalendarService:
             start = datetime.fromisoformat(entry["start"]).astimezone(self._tz)
             end = datetime.fromisoformat(entry["end"]).astimezone(self._tz)
             intervals.append((start, end))
+        with _BUSY_CACHE_LOCK:
+            if len(_BUSY_CACHE) >= 256:
+                _BUSY_CACHE.clear()
+            _BUSY_CACHE[cache_key] = (_time.monotonic() + _BUSY_CACHE_TTL, list(intervals))
         return intervals
 
     def get_available_slots(
@@ -185,6 +218,7 @@ class CalendarService:
             calendar_id=cal_id,
             window_start=localized_start,
             window_end=localized_end,
+            use_cache=False,
         )
         if any(
             b_start < localized_end and b_end > localized_start
@@ -225,6 +259,7 @@ class CalendarService:
             "end": {"dateTime": localized_end.isoformat(), "timeZone": str(self._tz)},
         }
         created = service.events().insert(calendarId=cal_id, body=event_body).execute()
+        invalidate_calendar_busy_cache(cal_id)
         return CalendarBookingResult(
             event_id=created["id"],
             html_link=created.get("htmlLink", ""),
@@ -253,6 +288,7 @@ class CalendarService:
             calendar_id=cal_id,
             window_start=localized_start,
             window_end=localized_end,
+            use_cache=False,
         )
         if any(b_start < localized_end and b_end > localized_start for b_start, b_end in busy):
             raise ValueError("Requested reschedule slot is no longer available on the calendar.")
@@ -267,6 +303,7 @@ class CalendarService:
                     "end": {"dateTime": localized_end.isoformat(), "timeZone": str(self._tz)},
                 },
             ).execute()
+            invalidate_calendar_busy_cache(cal_id)
         return localized_start, localized_end
 
     def cancel_event(self, *, event_id: str, calendar_id: str | None = None) -> None:
@@ -275,5 +312,6 @@ class CalendarService:
             service = self._build_client()
             try:
                 service.events().delete(calendarId=cal_id, eventId=event_id).execute()
+                invalidate_calendar_busy_cache(cal_id)
             except Exception:
                 _LOGGER.warning("Failed deleting calendar event %s", event_id, exc_info=True)

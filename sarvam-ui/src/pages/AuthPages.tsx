@@ -169,6 +169,8 @@ export function SignupPage() {
       const res = await apiFetch<{
         redirect_to: string;
         dev_otp_preview?: string;
+        otp_sent?: boolean;
+        otp_error?: string;
         client_id?: string;
       }>('/api/v1/auth/signup', {
         method: 'POST',
@@ -182,7 +184,15 @@ export function SignupPage() {
           city,
         }),
       });
-      navigate(res.redirect_to, { state: { devOtpPreview: res.dev_otp_preview || '' } });
+      navigate(res.redirect_to, {
+        state: {
+          devOtpPreview: res.dev_otp_preview || '',
+          otpError:
+            res.otp_sent === false
+              ? res.otp_error || 'Unable to send OTP automatically. Click "Send OTP" to retry.'
+              : '',
+        },
+      });
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Signup failed.');
     } finally {
@@ -366,14 +376,27 @@ export function InviteAcceptPage() {
       return;
     }
     try {
-      const res = await apiFetch<{ redirect_to: string; dev_otp_preview?: string }>(
+      const res = await apiFetch<{
+        redirect_to: string;
+        dev_otp_preview?: string;
+        otp_sent?: boolean;
+        otp_error?: string;
+      }>(
         `/api/v1/auth/invites/${encodeURIComponent(token)}/accept`,
         {
           method: 'POST',
           body: JSON.stringify({ full_name: fullName, phone, password }),
         }
       );
-      navigate(res.redirect_to, { state: { devOtpPreview: res.dev_otp_preview || '' } });
+      navigate(res.redirect_to, {
+        state: {
+          devOtpPreview: res.dev_otp_preview || '',
+          otpError:
+            res.otp_sent === false
+              ? res.otp_error || 'Unable to send OTP automatically. Click "Send OTP" to retry.'
+              : '',
+        },
+      });
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not accept invite.');
     }
@@ -749,12 +772,14 @@ export function VerifyMobilePage() {
   const nextPath = searchParams.get('next') || '';
   const initialPreview =
     ((location.state as { devOtpPreview?: string } | null)?.devOtpPreview ?? '').trim();
+  const initialOtpError =
+    ((location.state as { otpError?: string } | null)?.otpError ?? '').trim();
 
   const [phone, setPhone] = useState('');
   const [otp, setOtp] = useState('');
   const [devPreview, setDevPreview] = useState(initialPreview);
   const [notice, setNotice] = useState<string | null>(null);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(initialOtpError || null);
   const [sending, setSending] = useState(false);
   const [verifying, setVerifying] = useState(false);
 
@@ -789,13 +814,26 @@ export function VerifyMobilePage() {
     setErrorMsg(null);
     setNotice(null);
     try {
-      const res = await apiFetch<{ sent: boolean; phone: string; dev_otp_preview?: string }>(
+      const res = await apiFetch<{
+        sent: boolean;
+        phone: string;
+        provider?: string;
+        error?: string;
+        dev_otp_preview?: string;
+      }>(
         '/api/v1/auth/mobile/send-otp',
         { method: 'POST', body: JSON.stringify({ phone }) }
       );
       setPhone(res.phone);
       if (res.dev_otp_preview) {
         setDevPreview(res.dev_otp_preview);
+      }
+      if (!res.sent) {
+        setErrorMsg(
+          res.error ||
+            `Failed to send OTP via ${res.provider || 'configured messaging provider'}.`
+        );
+        return;
       }
       setNotice(`Verification code dispatched to ${res.phone}.`);
     } catch (err) {

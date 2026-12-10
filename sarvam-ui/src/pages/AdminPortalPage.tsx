@@ -1,7 +1,9 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { DashboardNavItem, DashboardShell } from '../components/DashboardShell';
+import { AdminFinancePanel } from '../components/portal/AdminFinancePanel';
 import { AdminUnitEconomicsPanel } from '../components/portal/AdminUnitEconomicsPanel';
+import { operationsApi } from '../lib/operationsApi';
 import {
   AdminOverviewResponse,
   AdminSupportResponse,
@@ -18,7 +20,7 @@ export function AdminPortalPage() {
   const [overview, setOverview] = useState<AdminOverviewResponse>(createEmptyAdminOverview);
   const [adminUsage, setAdminUsage] = useState<AdminUsageOverview | null>(null);
   const [adminSupport, setAdminSupport] = useState<AdminSupportResponse | null>(null);
-  const [activeNav, setActiveNav] = useState<'overview' | 'clients' | 'config' | 'schedules' | 'usage' | 'economics' | 'support' | 'audit'>('overview');
+  const [activeNav, setActiveNav] = useState<'overview' | 'clients' | 'config' | 'schedules' | 'usage' | 'finance' | 'economics' | 'support' | 'audit'>('overview');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedClientId, setSelectedClientId] = useState('');
   const [configJson, setConfigJson] = useState('');
@@ -43,11 +45,17 @@ export function AdminPortalPage() {
   const loadOverview = async () => {
     setLoadError(null);
     try {
-      const ov = await apiFetch<AdminOverviewResponse>('/api/v1/admin/overview');
+      const [ov, bks, usageRes, supRes] = await Promise.all([
+        apiFetch<AdminOverviewResponse>('/api/v1/admin/overview'),
+        apiFetch<EnrichedBooking[]>('/api/v1/bookings?enriched=true'),
+        apiFetch<AdminUsageOverview>('/api/v1/admin/usage').catch(() => null),
+        apiFetch<AdminSupportResponse>('/api/v1/admin/support/tickets').catch(() => null),
+      ]);
       setOverview({ ...ov, isFallback: false });
       setSelectedClientId(ov.active_client_id);
-      const bks = await apiFetch<EnrichedBooking[]>('/api/v1/bookings?enriched=true');
       setGlobalBookings(bks);
+      setAdminUsage(usageRes);
+      setAdminSupport(supRes);
       if (ov.active_client_id) {
         const cfg = await apiFetch<ClientConfig>(
           `/api/v1/clients/${encodeURIComponent(ov.active_client_id)}/config`
@@ -56,12 +64,6 @@ export function AdminPortalPage() {
       } else {
         setConfigJson('');
       }
-      const [usageRes, supRes] = await Promise.all([
-        apiFetch<AdminUsageOverview>('/api/v1/admin/usage').catch(() => null),
-        apiFetch<AdminSupportResponse>('/api/v1/admin/support/tickets').catch(() => null),
-      ]);
-      setAdminUsage(usageRes);
-      setAdminSupport(supRes);
     } catch (err) {
       setOverview(createEmptyAdminOverview());
       setGlobalBookings([]);
@@ -71,14 +73,7 @@ export function AdminPortalPage() {
   };
 
   useEffect(() => {
-    apiFetch<AuthMeResponse>('/api/v1/auth/me')
-      .then((me) => {
-        if (me.auth_mode === 'enforced' && !me.authenticated) return;
-        loadOverview();
-      })
-      .catch(() => {
-        loadOverview();
-      });
+    loadOverview();
   }, []);
 
   const loadConfigForClient = async (id: string) => {
@@ -195,6 +190,7 @@ export function AdminPortalPage() {
     { id: 'config', label: 'Config Studio', iconKey: 'code' },
     { id: 'schedules', label: 'Global Schedules', iconKey: 'calendar', badge: globalBookings.length },
     { id: 'usage', label: 'Plans & Usage', iconKey: 'pricing', badge: adminUsage ? `₹${Math.round(adminUsage.totals.mrr_inr / 1000)}k` : undefined },
+    { id: 'finance', label: 'API, Budgets & Finance', iconKey: 'pricing' },
     { id: 'economics', label: 'Unit Economics', iconKey: 'pricing' },
     { id: 'support', label: 'Support Queue', iconKey: 'shield', badge: adminSupport?.counts.open || undefined },
     { id: 'audit', label: 'Audit & Sweep', iconKey: 'shield' },
@@ -639,8 +635,52 @@ export function AdminPortalPage() {
                         <div className="text-[11px] font-mono text-tx-tertiary">{t.client_id}</div>
                       </td>
                       <td className="py-3 px-3">
-                        <span className="font-medium text-tx">{t.plan_name}</span>
-                        <span className="block text-[11px] text-tx-tertiary">₹{t.monthly_price_inr.toLocaleString('en-IN')}/mo · {t.status}</span>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <select
+                            aria-label={`Plan tier for ${t.client_id}`}
+                            value={t.plan_code}
+                            onChange={async (e) => {
+                              const nextPlan = e.target.value as 'pilot' | 'starter' | 'growth' | 'enterprise';
+                              try {
+                                await operationsApi.updateTenantSubscription(t.client_id, { plan_code: nextPlan });
+                                await loadOverview();
+                                notify(`Updated ${t.client_id} plan to ${nextPlan}.`);
+                              } catch (err) {
+                                notify(err instanceof Error ? err.message : 'Unable to update plan.');
+                              }
+                            }}
+                            className="h-7 px-1.5 rounded border border-[#dcdfe9] bg-white text-[11px] font-medium text-tx cursor-pointer"
+                          >
+                            <option value="pilot">Pilot (₹999)</option>
+                            <option value="starter">Starter (₹4,999)</option>
+                            <option value="growth">Growth (₹12,999)</option>
+                            <option value="enterprise">Enterprise (₹29,999)</option>
+                          </select>
+                          <select
+                            aria-label={`Subscription status for ${t.client_id}`}
+                            value={t.status}
+                            onChange={async (e) => {
+                              const nextStatus = e.target.value as 'trialing' | 'active' | 'past_due' | 'paused' | 'cancelled';
+                              try {
+                                await operationsApi.updateTenantSubscription(t.client_id, { status: nextStatus });
+                                await loadOverview();
+                                notify(`Updated ${t.client_id} status to ${nextStatus}.`);
+                              } catch (err) {
+                                notify(err instanceof Error ? err.message : 'Unable to update status.');
+                              }
+                            }}
+                            className="h-7 px-1.5 rounded border border-[#dcdfe9] bg-white text-[11px] text-tx-secondary cursor-pointer"
+                          >
+                            <option value="trialing">trialing</option>
+                            <option value="active">active</option>
+                            <option value="past_due">past_due</option>
+                            <option value="paused">paused</option>
+                            <option value="cancelled">cancelled</option>
+                          </select>
+                        </div>
+                        <span className="block text-[10.5px] text-tx-tertiary mt-1">
+                          ₹{t.monthly_price_inr.toLocaleString('en-IN')}/mo · {t.billing_cycle || 'monthly'}
+                        </span>
                       </td>
                       <td className="py-3 px-3 tabular-nums">
                         {t.voice_minutes_used} / {t.included_voice_minutes} ({t.minutes_pct}%)
@@ -856,6 +896,8 @@ export function AdminPortalPage() {
           )}
         </div>
       )}
+
+      {activeNav === 'finance' && <AdminFinancePanel onNotify={notify} />}
 
       {(activeNav === 'economics' || activeNav === 'audit') && (
         <AdminUnitEconomicsPanel mode={activeNav} onNotify={notify} />

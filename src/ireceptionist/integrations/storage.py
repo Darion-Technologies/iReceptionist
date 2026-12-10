@@ -14,7 +14,7 @@ from uuid import uuid4
 
 from psycopg.rows import dict_row
 
-from ireceptionist.integrations.pg_pool import pg_connection
+from ireceptionist.integrations.pg_pool import pg_connection, pg_pipeline
 
 QualificationStatus = Literal["qualified", "nurture", "unqualified"]
 
@@ -311,33 +311,18 @@ class CallStorage:
 
     def get_call_session(self, call_session_id: str) -> CallSessionRecord | None:
         if self.is_postgres_enabled:
-            with (
-                pg_connection(
-                    self._database_url,
-                    row_factory=dict_row,
-                    tenant_id="*",
-                ) as conn,
-                conn.cursor() as cur,
-            ):
+            with pg_connection(
+                self._database_url,
+                row_factory=dict_row,
+                tenant_id="*",
+                read_only=True,
+            ) as conn, conn.cursor() as cur:
                 cur.execute(
                     "SELECT * FROM call_sessions WHERE id = %s::uuid",
                     (call_session_id,),
                 )
                 r = cur.fetchone()
-                if not r:
-                    return None
-                return CallSessionRecord(
-                    id=str(r["id"]),
-                    client_id=r["client_id"],
-                    room_name=r["room_name"],
-                    caller_number=r["caller_number"],
-                    called_did=r["called_did"],
-                    telephony_provider=r["telephony_provider"],
-                    status=r["status"],
-                    started_at=r["started_at"],
-                    ended_at=r["ended_at"],
-                    metadata=r["metadata"] or {},
-                )
+                return self._row_to_call_session(r) if r else None
         if self.is_sqlite_enabled:
             with self._sqlite_conn() as conn:
                 r = conn.execute(
@@ -884,42 +869,155 @@ class CallStorage:
         self._bookings[booking_id] = record
         return record
 
+    @staticmethod
+    def _row_to_call_session(r: Any, *, is_sqlite: bool = False) -> CallSessionRecord:
+        return CallSessionRecord(
+            id=r["id"] if is_sqlite else str(r["id"]),
+            client_id=r["client_id"],
+            room_name=r["room_name"],
+            caller_number=r["caller_number"],
+            called_did=r["called_did"],
+            telephony_provider=r["telephony_provider"],
+            status=r["status"],
+            started_at=_parse_dt(r["started_at"]) if is_sqlite else r["started_at"],
+            ended_at=(
+                (_parse_dt(r["ended_at"]) if r["ended_at"] else None)
+                if is_sqlite
+                else r["ended_at"]
+            ),
+            metadata=json.loads(r["metadata"] or "{}") if is_sqlite else (r["metadata"] or {}),
+        )
+
+    @staticmethod
+    def _row_to_lead(r: Any, *, is_sqlite: bool = False) -> LeadRecord:
+        return LeadRecord(
+            id=r["id"] if is_sqlite else str(r["id"]),
+            client_id=r["client_id"],
+            caller_name=r["caller_name"],
+            caller_phone=r["caller_phone"],
+            budget_min_inr=r["budget_min_inr"],
+            budget_max_inr=r["budget_max_inr"],
+            preferred_locations=(
+                json.loads(r["preferred_locations"] or "[]")
+                if is_sqlite
+                else list(r["preferred_locations"] or [])
+            ),
+            asset_category=r["asset_category"],
+            acquisition_timeline=r["acquisition_timeline"],
+            qualification_status=r["qualification_status"],
+            qualification_notes=r["qualification_notes"],
+            call_session_id=(
+                r["call_session_id"]
+                if is_sqlite
+                else (str(r["call_session_id"]) if r["call_session_id"] else None)
+            ),
+            created_at=_parse_dt(r["created_at"]) if is_sqlite else r["created_at"],
+        )
+
+    def list_dashboard_records(
+        self, client_id: str | None = None
+    ) -> tuple[list[CallSessionRecord], list[LeadRecord], list[SiteVisitBookingRecord]]:
+        """Fetch recent calls, leads, and bookings in a single pipelined DB round-trip."""
+        if self.is_postgres_enabled:
+            with pg_pipeline(
+                self._database_url,
+                row_factory=dict_row,
+                tenant_id=client_id or "*",
+            ) as conn:
+                if client_id:
+                    q_calls = conn.execute(
+                        "SELECT * FROM call_sessions WHERE client_id = %s ORDER BY started_at DESC LIMIT 100",
+                        (client_id,),
+                    )
+                    q_leads = conn.execute(
+                        "SELECT * FROM qualified_leads WHERE client_id = %s ORDER BY created_at DESC LIMIT 100",
+                        (client_id,),
+                    )
+                    q_bookings = conn.execute(
+                        "SELECT * FROM site_visit_bookings WHERE client_id = %s ORDER BY scheduled_start ASC LIMIT 100",
+                        (client_id,),
+                    )
+                else:
+                    q_calls = conn.execute(
+                        "SELECT * FROM call_sessions ORDER BY started_at DESC LIMIT 100"
+                    )
+                    q_leads = conn.execute(
+                        "SELECT * FROM qualified_leads ORDER BY created_at DESC LIMIT 100"
+                    )
+                    q_bookings = conn.execute(
+                        "SELECT * FROM site_visit_bookings ORDER BY scheduled_start ASC LIMIT 100"
+                    )
+            return (
+                [self._row_to_call_session(r) for r in q_calls.fetchall()],
+                [self._row_to_lead(r) for r in q_leads.fetchall()],
+                [self._row_to_booking(r) for r in q_bookings.fetchall()],
+            )
+        return (
+            self.list_call_sessions(client_id=client_id),
+            self.list_leads(client_id=client_id),
+            self.list_bookings(client_id=client_id),
+        )
+
+    def get_overview_counts(self) -> dict[str, int]:
+        """Return aggregate call/lead/booking counts in a single DB round-trip."""
+        if self.is_postgres_enabled:
+            with pg_connection(
+                self._database_url,
+                row_factory=dict_row,
+                tenant_id="*",
+                read_only=True,
+            ) as conn, conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT
+                        (SELECT COUNT(*) FROM call_sessions) AS calls,
+                        (SELECT COUNT(*) FROM call_sessions WHERE status = 'active') AS active_calls,
+                        (SELECT COUNT(*) FROM qualified_leads) AS leads,
+                        (SELECT COUNT(*) FROM qualified_leads WHERE qualification_status = 'qualified') AS qualified_leads,
+                        (SELECT COUNT(*) FROM site_visit_bookings) AS bookings,
+                        (SELECT COUNT(*) FROM site_visit_bookings WHERE confirmation_status = 'confirmed') AS confirmed_bookings
+                    """
+                )
+                r = cur.fetchone() or {}
+                return {k: int(r.get(k) or 0) for k in (
+                    "calls",
+                    "active_calls",
+                    "leads",
+                    "qualified_leads",
+                    "bookings",
+                    "confirmed_bookings",
+                )}
+        calls = self.list_call_sessions()
+        leads = self.list_leads()
+        bookings = self.list_bookings()
+        return {
+            "calls": len(calls),
+            "active_calls": sum(1 for c in calls if c.status == "active"),
+            "leads": len(leads),
+            "qualified_leads": sum(1 for ld in leads if ld.qualification_status == "qualified"),
+            "bookings": len(bookings),
+            "confirmed_bookings": sum(1 for b in bookings if b.confirmation_status == "confirmed"),
+        }
+
     def list_call_sessions(
         self, client_id: str | None = None
     ) -> list[CallSessionRecord]:
         if self.is_postgres_enabled:
-            with (
-                pg_connection(
-                    self._database_url,
-                    row_factory=dict_row,
-                    tenant_id=client_id or "*",
-                ) as conn,
-                conn.cursor() as cur,
-            ):
+            with pg_pipeline(
+                self._database_url,
+                row_factory=dict_row,
+                tenant_id=client_id or "*",
+            ) as conn:
                 if client_id:
-                    cur.execute(
+                    q = conn.execute(
                         "SELECT * FROM call_sessions WHERE client_id = %s ORDER BY started_at DESC LIMIT 100",
                         (client_id,),
                     )
                 else:
-                    cur.execute(
+                    q = conn.execute(
                         "SELECT * FROM call_sessions ORDER BY started_at DESC LIMIT 100"
                     )
-                return [
-                    CallSessionRecord(
-                        id=str(r["id"]),
-                        client_id=r["client_id"],
-                        room_name=r["room_name"],
-                        caller_number=r["caller_number"],
-                        called_did=r["called_did"],
-                        telephony_provider=r["telephony_provider"],
-                        status=r["status"],
-                        started_at=r["started_at"],
-                        ended_at=r["ended_at"],
-                        metadata=r["metadata"] or {},
-                    )
-                    for r in cur.fetchall()
-                ]
+            return [self._row_to_call_session(r) for r in q.fetchall()]
         if self.is_sqlite_enabled:
             with self._sqlite_conn() as conn:
                 if client_id:
@@ -954,43 +1052,21 @@ class CallStorage:
 
     def list_leads(self, client_id: str | None = None) -> list[LeadRecord]:
         if self.is_postgres_enabled:
-            with (
-                pg_connection(
-                    self._database_url,
-                    row_factory=dict_row,
-                    tenant_id=client_id or "*",
-                ) as conn,
-                conn.cursor() as cur,
-            ):
+            with pg_pipeline(
+                self._database_url,
+                row_factory=dict_row,
+                tenant_id=client_id or "*",
+            ) as conn:
                 if client_id:
-                    cur.execute(
+                    q = conn.execute(
                         "SELECT * FROM qualified_leads WHERE client_id = %s ORDER BY created_at DESC LIMIT 100",
                         (client_id,),
                     )
                 else:
-                    cur.execute(
+                    q = conn.execute(
                         "SELECT * FROM qualified_leads ORDER BY created_at DESC LIMIT 100"
                     )
-                return [
-                    LeadRecord(
-                        id=str(r["id"]),
-                        client_id=r["client_id"],
-                        caller_name=r["caller_name"],
-                        caller_phone=r["caller_phone"],
-                        budget_min_inr=r["budget_min_inr"],
-                        budget_max_inr=r["budget_max_inr"],
-                        preferred_locations=list(r["preferred_locations"] or []),
-                        asset_category=r["asset_category"],
-                        acquisition_timeline=r["acquisition_timeline"],
-                        qualification_status=r["qualification_status"],
-                        qualification_notes=r["qualification_notes"],
-                        call_session_id=str(r["call_session_id"])
-                        if r["call_session_id"]
-                        else None,
-                        created_at=r["created_at"],
-                    )
-                    for r in cur.fetchall()
-                ]
+            return [self._row_to_lead(r) for r in q.fetchall()]
         if self.is_sqlite_enabled:
             with self._sqlite_conn() as conn:
                 if client_id:
@@ -1030,42 +1106,21 @@ class CallStorage:
         self, client_id: str | None = None
     ) -> list[SiteVisitBookingRecord]:
         if self.is_postgres_enabled:
-            with (
-                pg_connection(
-                    self._database_url,
-                    row_factory=dict_row,
-                    tenant_id=client_id or "*",
-                ) as conn,
-                conn.cursor() as cur,
-            ):
+            with pg_pipeline(
+                self._database_url,
+                row_factory=dict_row,
+                tenant_id=client_id or "*",
+            ) as conn:
                 if client_id:
-                    cur.execute(
+                    q = conn.execute(
                         "SELECT * FROM site_visit_bookings WHERE client_id = %s ORDER BY scheduled_start ASC LIMIT 100",
                         (client_id,),
                     )
                 else:
-                    cur.execute(
+                    q = conn.execute(
                         "SELECT * FROM site_visit_bookings ORDER BY scheduled_start ASC LIMIT 100"
                     )
-                return [
-                    SiteVisitBookingRecord(
-                        id=str(r["id"]),
-                        client_id=r["client_id"],
-                        project_name=r["project_name"],
-                        scheduled_start=r["scheduled_start"],
-                        scheduled_end=r["scheduled_end"],
-                        calendar_event_id=r["calendar_event_id"],
-                        lead_id=str(r["lead_id"]) if r["lead_id"] else None,
-                        call_session_id=str(r["call_session_id"])
-                        if r["call_session_id"]
-                        else None,
-                        confirmation_status=r["confirmation_status"],
-                        whatsapp_dispatched=r["whatsapp_dispatched"],
-                        sms_dispatched=r["sms_dispatched"],
-                        created_at=r["created_at"],
-                    )
-                    for r in cur.fetchall()
-                ]
+            return [self._row_to_booking(r) for r in q.fetchall()]
         if self.is_sqlite_enabled:
             with self._sqlite_conn() as conn:
                 if client_id:
@@ -1104,14 +1159,12 @@ class CallStorage:
 
     def get_transcript(self, call_session_id: str) -> list[TranscriptEntry]:
         if self.is_postgres_enabled:
-            with (
-                pg_connection(
-                    self._database_url,
-                    row_factory=dict_row,
-                    tenant_id="*",
-                ) as conn,
-                conn.cursor() as cur,
-            ):
+            with pg_connection(
+                self._database_url,
+                row_factory=dict_row,
+                tenant_id="*",
+                read_only=True,
+            ) as conn, conn.cursor() as cur:
                 cur.execute(
                     """
                     SELECT call_session_id::text, speaker, content, created_at, metadata
@@ -1177,14 +1230,12 @@ class CallStorage:
 
     def get_booking(self, booking_id: str) -> SiteVisitBookingRecord | None:
         if self.is_postgres_enabled:
-            with (
-                pg_connection(
-                    self._database_url,
-                    row_factory=dict_row,
-                    tenant_id="*",
-                ) as conn,
-                conn.cursor() as cur,
-            ):
+            with pg_connection(
+                self._database_url,
+                row_factory=dict_row,
+                tenant_id="*",
+                read_only=True,
+            ) as conn, conn.cursor() as cur:
                 cur.execute("SELECT * FROM site_visit_bookings WHERE id = %s::uuid", (booking_id,))
                 r = cur.fetchone()
                 return self._row_to_booking(r) if r else None
@@ -1455,16 +1506,17 @@ class CallStorage:
         if is_placeholder_value(phone):
             return None
 
+        all_calls, all_leads, all_bookings = self.list_dashboard_records(client_id=client_id)
         matching_sessions = [
             s
-            for s in self.list_call_sessions(client_id=client_id)
+            for s in all_calls
             if self._phone_matches(s.caller_number, phone)
         ]
         matching_session_ids = {s.id for s in matching_sessions}
 
         matching_leads = [
             lead
-            for lead in self.list_leads(client_id=client_id)
+            for lead in all_leads
             if self._phone_matches(lead.caller_phone, phone)
             or (lead.call_session_id and lead.call_session_id in matching_session_ids)
         ]
@@ -1485,7 +1537,7 @@ class CallStorage:
             (
                 bk
                 for bk in sorted(
-                    self.list_bookings(client_id=client_id),
+                    all_bookings,
                     key=lambda item: item.scheduled_start,
                 )
                 if bk.confirmation_status != "cancelled"
@@ -1510,21 +1562,22 @@ class CallStorage:
 
     def export_caller_data(self, client_id: str, phone: str) -> dict[str, Any]:
         """Export all stored call sessions, leads, bookings, and transcripts for one caller phone."""
+        all_calls, all_leads, all_bookings = self.list_dashboard_records(client_id=client_id)
         matching_calls = [
             c
-            for c in self.list_call_sessions(client_id=client_id)
+            for c in all_calls
             if self._phone_matches(c.caller_number, phone)
         ]
         matching_leads = [
             lead
-            for lead in self.list_leads(client_id=client_id)
+            for lead in all_leads
             if self._phone_matches(lead.caller_phone, phone)
         ]
         lead_ids = {lead.id for lead in matching_leads}
         call_ids = {c.id for c in matching_calls}
         matching_bookings = [
             bk
-            for bk in self.list_bookings(client_id=client_id)
+            for bk in all_bookings
             if bk.lead_id in lead_ids or bk.call_session_id in call_ids
         ]
         transcripts: dict[str, list[dict[str, Any]]] = {}

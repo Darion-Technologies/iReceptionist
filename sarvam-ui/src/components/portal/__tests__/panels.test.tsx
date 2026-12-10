@@ -5,6 +5,7 @@ import { DashboardShell } from '../../DashboardShell';
 import { RecoveryAndBiPanel } from '../RecoveryAndBiPanel';
 import { OrgSecurityPanel } from '../OrgSecurityPanel';
 import { AdminUnitEconomicsPanel } from '../AdminUnitEconomicsPanel';
+import { AdminFinancePanel } from '../AdminFinancePanel';
 import { KnowledgeEvalPanel } from '../KnowledgeEvalPanel';
 import * as apiModule from '../../../lib/api';
 import { operationsApi } from '../../../lib/operationsApi';
@@ -296,5 +297,130 @@ describe('Portal Phase 14-21 Panels', () => {
       expect(screen.getByText('owner@clinic.in')).toBeInTheDocument();
     });
     expect(screen.queryByText('Superadmin Console')).not.toBeInTheDocument();
+  });
+
+  it('keeps Superadmin Console hidden on Client Portal even when superadmin views a client dashboard', async () => {
+    vi.spyOn(apiModule, 'apiFetch').mockResolvedValue({
+      auth_mode: 'enforced',
+      authenticated: true,
+      oauth_configured: false,
+      user: {
+        id: 'sa-1',
+        email: 'admin@ireceptionist.in',
+        full_name: 'Platform Admin',
+        phone: '+919848000000',
+        phone_verified: true,
+        global_role: 'superadmin',
+        memberships: [],
+        default_client_id: null,
+      },
+    });
+
+    render(
+      <MemoryRouter>
+        <DashboardShell
+          roleLabel="Client Portal"
+          clientId="careplus_clinic"
+          workspaceName="CarePlus"
+          workspaceSub="Hyderabad"
+          breadcrumbSection="CarePlus / Schedule"
+          navItems={[{ id: 'schedule', label: 'Schedule', iconKey: 'calendar' }]}
+          activeNavId="schedule"
+          onSelectNav={vi.fn()}
+        >
+          <div>Workspace Content</div>
+        </DashboardShell>
+      </MemoryRouter>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('admin@ireceptionist.in')).toBeInTheDocument();
+    });
+    expect(screen.queryByText('Superadmin Console')).not.toBeInTheDocument();
+  });
+
+  it('renders API subscriptions, budget alerts, and finance ledger in AdminFinancePanel', async () => {
+    vi.spyOn(operationsApi, 'getAdminFinance').mockResolvedValue({
+      month: '2026-12',
+      summary: {
+        mrr_inr: 25998,
+        arr_inr: 311976,
+        collected_all_time_inr: 50000,
+        collected_month_inr: 15338,
+        pending_receivables_inr: 4999,
+        api_monthly_run_rate_inr: 8500,
+        total_api_credits_inr: 1200,
+        low_credit_alerts_count: 1,
+        month_recorded_spend_inr: 9200,
+        total_budget_inr: 10000,
+        budget_utilization_pct: 92,
+        over_budget_count: 0,
+        warn_budget_count: 1,
+        net_cashflow_month_inr: 6138,
+        net_operating_run_rate_inr: 17498,
+      },
+      api_subscriptions: [
+        {
+          id: 'sub-1',
+          vendor_name: 'Sarvam AI',
+          service_category: 'tts',
+          plan_name: 'Bulbul Pro',
+          billing_cycle: 'monthly',
+          currency: 'INR',
+          amount_original: 8500,
+          fx_rate_to_inr: 1,
+          monthly_equivalent_inr: 8500,
+          credit_balance_inr: 1200,
+          low_credit_threshold_inr: 2500,
+          next_renewal_date: '2027-01-01',
+          auto_renew: true,
+          status: 'active',
+          owner_email: 'ops@ireceptionist.in',
+          notes: '',
+          updated_at: '2026-12-09T00:00:00Z',
+          low_credit_alert: true,
+        },
+      ],
+      budgets: [
+        {
+          id: 'bud-1',
+          budget_month: '2026-12',
+          cost_category: 'tts',
+          budget_inr: 10000,
+          warn_threshold_pct: 80,
+          notes: 'Voice cap',
+          actual_spend_inr: 9200,
+          committed_api_mrr_inr: 8500,
+          remaining_inr: 800,
+          utilization_pct: 92,
+          status: 'warning',
+          updated_at: '2026-12-09T00:00:00Z',
+        },
+      ],
+      recent_costs: [
+        {
+          id: 'cost-1',
+          client_id: '*',
+          cost_category: 'tts',
+          provider_name: 'Sarvam AI',
+          amount_inr: 9200,
+          cost_source: 'invoice_reconciled',
+          period_start: '2026-12-01',
+          period_end: '2026-12-09',
+          external_reference: 'INV-SRV-09',
+        },
+      ],
+      invoices: [],
+    });
+
+    render(<AdminFinancePanel onNotify={vi.fn()} />);
+
+    await waitFor(() => {
+      expect(screen.getAllByText('Sarvam AI').length).toBeGreaterThanOrEqual(2);
+      expect(screen.getByText('Bulbul Pro · ops@ireceptionist.in')).toBeInTheDocument();
+      expect(screen.getByText('Low')).toBeInTheDocument();
+      expect(screen.getByText('warning (92%)')).toBeInTheDocument();
+      expect(screen.getByText('INV-SRV-09')).toBeInTheDocument();
+    });
   });
 });

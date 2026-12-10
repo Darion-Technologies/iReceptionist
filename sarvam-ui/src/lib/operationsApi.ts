@@ -128,6 +128,77 @@ export interface AdminUnitEconomicsResponse {
     period_start: string;
     period_end: string;
     external_reference: string;
+    notes?: string;
+    recorded_at?: string;
+  }>;
+}
+
+export interface ApiSubscriptionItem {
+  id: string;
+  vendor_name: string;
+  service_category: string;
+  plan_name: string;
+  billing_cycle: 'monthly' | 'annual' | 'usage_prepaid' | 'pay_as_you_go';
+  currency: 'INR' | 'USD';
+  amount_original: number;
+  fx_rate_to_inr: number;
+  monthly_equivalent_inr: number;
+  credit_balance_inr: number;
+  low_credit_threshold_inr: number;
+  next_renewal_date: string;
+  auto_renew: boolean;
+  status: 'active' | 'trial' | 'paused' | 'cancelled';
+  owner_email: string;
+  notes: string;
+  updated_at: string;
+  low_credit_alert: boolean;
+}
+
+export interface FinanceBudgetItem {
+  id: string;
+  budget_month: string;
+  cost_category: string;
+  budget_inr: number;
+  warn_threshold_pct: number;
+  notes: string;
+  actual_spend_inr: number;
+  committed_api_mrr_inr: number;
+  remaining_inr: number;
+  utilization_pct: number;
+  status: 'healthy' | 'warning' | 'over_budget';
+  updated_at: string;
+}
+
+export interface AdminFinanceResponse {
+  month: string;
+  summary: {
+    mrr_inr: number;
+    arr_inr: number;
+    collected_all_time_inr: number;
+    collected_month_inr: number;
+    pending_receivables_inr: number;
+    api_monthly_run_rate_inr: number;
+    total_api_credits_inr: number;
+    low_credit_alerts_count: number;
+    month_recorded_spend_inr: number;
+    total_budget_inr: number;
+    budget_utilization_pct: number | null;
+    over_budget_count: number;
+    warn_budget_count: number;
+    net_cashflow_month_inr: number;
+    net_operating_run_rate_inr: number;
+  };
+  api_subscriptions: ApiSubscriptionItem[];
+  budgets: FinanceBudgetItem[];
+  recent_costs: AdminUnitEconomicsResponse['recent_costs'];
+  invoices: Array<{
+    id: string;
+    invoice_number: string;
+    client_id: string;
+    total_inr: number;
+    status: string;
+    created_at: string;
+    pdf_url: string;
   }>;
 }
 
@@ -304,6 +375,93 @@ export const operationsApi = {
     apiFetch<SecurityAuditItem[]>(`/api/v1/clients/${encodeURIComponent(clientId)}/audit-logs`),
   getAdminUnitEconomics: () =>
     apiFetch<AdminUnitEconomicsResponse>('/api/v1/admin/unit-economics'),
+  getAdminFinance: (month?: string) =>
+    apiFetch<AdminFinanceResponse>(
+      month ? `/api/v1/admin/finance?month=${encodeURIComponent(month)}` : '/api/v1/admin/finance'
+    ),
+  createApiSubscription: (payload: {
+    vendor_name: string;
+    service_category: string;
+    plan_name: string;
+    billing_cycle: ApiSubscriptionItem['billing_cycle'];
+    currency: 'INR' | 'USD';
+    amount_original: number;
+    fx_rate_to_inr: number;
+    credit_balance_inr: number;
+    low_credit_threshold_inr: number;
+    next_renewal_date: string;
+    auto_renew: boolean;
+    status: ApiSubscriptionItem['status'];
+    owner_email: string;
+    notes: string;
+  }) =>
+    apiFetch<{ subscription: ApiSubscriptionItem }>('/api/v1/admin/api-subscriptions', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateApiSubscription: (
+    subId: string,
+    payload: {
+      vendor_name: string;
+      service_category: string;
+      plan_name: string;
+      billing_cycle: ApiSubscriptionItem['billing_cycle'];
+      currency: 'INR' | 'USD';
+      amount_original: number;
+      fx_rate_to_inr: number;
+      credit_balance_inr: number;
+      low_credit_threshold_inr: number;
+      next_renewal_date: string;
+      auto_renew: boolean;
+      status: ApiSubscriptionItem['status'];
+      owner_email: string;
+      notes: string;
+    }
+  ) =>
+    apiFetch<{ subscription: ApiSubscriptionItem }>(
+      `/api/v1/admin/api-subscriptions/${encodeURIComponent(subId)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      }
+    ),
+  deleteApiSubscription: (subId: string) =>
+    apiFetch<{ deleted: boolean }>(
+      `/api/v1/admin/api-subscriptions/${encodeURIComponent(subId)}`,
+      { method: 'DELETE' }
+    ),
+  upsertBudget: (payload: {
+    budget_month: string;
+    cost_category: string;
+    budget_inr: number;
+    warn_threshold_pct: number;
+    notes: string;
+  }) =>
+    apiFetch<{ budget: FinanceBudgetItem }>('/api/v1/admin/budgets', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  deleteBudget: (budgetId: string) =>
+    apiFetch<{ deleted: boolean }>(`/api/v1/admin/budgets/${encodeURIComponent(budgetId)}`, {
+      method: 'DELETE',
+    }),
+  deleteCost: (costId: string) =>
+    apiFetch<{ deleted: boolean }>(`/api/v1/admin/costs/${encodeURIComponent(costId)}`, {
+      method: 'DELETE',
+    }),
+  updateTenantSubscription: (
+    clientId: string,
+    payload: {
+      plan_code?: 'pilot' | 'starter' | 'growth' | 'enterprise';
+      billing_cycle?: 'monthly' | 'annual';
+      overage_policy?: 'auto_overage' | 'failover_cap';
+      status?: 'trialing' | 'active' | 'past_due' | 'paused' | 'cancelled';
+    }
+  ) =>
+    apiFetch(`/api/v1/clients/${encodeURIComponent(clientId)}/subscription`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
   recordCost: (payload: {
     client_id: string;
     cost_category: string;
