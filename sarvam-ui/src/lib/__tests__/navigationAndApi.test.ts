@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { apiFetch, safeHref } from '../api';
+import { resolveSafeCheckoutRedirectUrl } from '../cashfree';
 import { localDateIso, localTomorrowIso, sanitizeNextPath } from '../navigation';
 
 afterEach(() => {
@@ -45,6 +46,20 @@ describe('safeHref', () => {
     expect(safeHref('javascript:alert(1)')).toBe('#');
     expect(safeHref('data:text/html,<script>')).toBe('#');
     expect(safeHref(null)).toBe('#');
+  });
+});
+
+describe('resolveSafeCheckoutRedirectUrl', () => {
+  it('allows valid checkout bridge URLs and rejects unsafe schemes', () => {
+    expect(
+      resolveSafeCheckoutRedirectUrl(
+        'https://tech.darion.in/pay.html?session_id=abc&mode=production&client_id=c1'
+      )
+    ).toBe('https://tech.darion.in/pay.html?session_id=abc&mode=production&client_id=c1');
+    expect(resolveSafeCheckoutRedirectUrl('javascript:alert(1)')).toBeNull();
+    expect(resolveSafeCheckoutRedirectUrl('//evil.example/pay')).toBeNull();
+    expect(resolveSafeCheckoutRedirectUrl('')).toBeNull();
+    expect(resolveSafeCheckoutRedirectUrl(null)).toBeNull();
   });
 });
 

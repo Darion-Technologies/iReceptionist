@@ -7,7 +7,7 @@ import hashlib
 import hmac
 import html
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 from uuid import uuid4
 
 import httpx
@@ -40,6 +40,41 @@ def resolve_cashfree_base_url(settings: AppSettings) -> str:
 def is_cashfree_configured(settings: AppSettings) -> bool:
     """Return True when both Cashfree App ID and Secret Key are configured."""
     return bool(settings.cashfree_app_id.strip() and settings.cashfree_secret_key.strip())
+
+
+def build_cashfree_return_url(settings: AppSettings, client_id: str) -> str:
+    """Build Cashfree `return_url`, preferring `CASHFREE_RETURN_URL` bridge when configured."""
+    override = settings.cashfree_return_url.strip()
+    if override:
+        sep = "&" if "?" in override else "?"
+        return f"{override}{sep}client_id={quote(client_id, safe='')}&cf_order_id={{order_id}}"
+    public_base = settings.public_base_url.strip().rstrip("/")
+    if public_base:
+        return f"{public_base}/client/{quote(client_id, safe='')}?cf_order_id={{order_id}}"
+    return ""
+
+
+def build_cashfree_checkout_redirect_url(
+    settings: AppSettings,
+    *,
+    payment_session_id: str | None,
+    cashfree_env: str,
+    client_id: str,
+) -> str | None:
+    """Build external whitelisted checkout launcher URL when `CASHFREE_CHECKOUT_URL` is set."""
+    checkout_url = settings.cashfree_checkout_url.strip()
+    session = (payment_session_id or "").strip()
+    if not checkout_url or not session:
+        return None
+    sep = "&" if "?" in checkout_url else "?"
+    query = urlencode(
+        {
+            "session_id": session,
+            "mode": "production" if cashfree_env == "production" else "sandbox",
+            "client_id": client_id,
+        }
+    )
+    return f"{checkout_url}{sep}{query}"
 
 
 def is_direct_upi_configured(settings: AppSettings) -> bool:
@@ -153,9 +188,11 @@ async def create_cashfree_order(
 
     base_url = resolve_cashfree_base_url(settings)
     public_base = settings.public_base_url.strip().rstrip("/")
+    return_url = build_cashfree_return_url(settings, client_id)
     order_meta: dict[str, str] = {}
+    if return_url:
+        order_meta["return_url"] = return_url
     if public_base:
-        order_meta["return_url"] = f"{public_base}/client/{client_id}?cf_order_id={{order_id}}"
         order_meta["notify_url"] = f"{public_base}/api/v1/billing/webhooks/cashfree"
 
     payload: dict[str, Any] = {

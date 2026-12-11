@@ -33,7 +33,7 @@ import {
   TeamMember,
   TranscriptEntry,
 } from '../lib/api';
-import { openCashfreeCheckout } from '../lib/cashfree';
+import { openCashfreeCheckout, resolveSafeCheckoutRedirectUrl } from '../lib/cashfree';
 import { localTomorrowIso } from '../lib/navigation';
 import { operationsApi } from '../lib/operationsApi';
 
@@ -836,12 +836,19 @@ export function ClientPortalPage() {
         order_id?: string;
         payment_session_id?: string | null;
         cashfree_env?: 'sandbox' | 'production';
+        checkout_redirect_url?: string | null;
         invoice?: InvoiceItem | null;
         detail: string;
       }>(`/api/v1/clients/${encodeURIComponent(data.client.client_id)}/billing/checkout`, {
         method: 'POST',
         body: JSON.stringify({ plan_code: subPlan, billing_cycle: subCycle }),
       });
+      const redirectUrl =
+        res.mode === 'cashfree' ? resolveSafeCheckoutRedirectUrl(res.checkout_redirect_url) : null;
+      if (redirectUrl) {
+        window.location.assign(redirectUrl);
+        return;
+      }
       if (res.mode === 'cashfree' && res.payment_session_id && res.order_id) {
         const result = await openCashfreeCheckout({
           paymentSessionId: res.payment_session_id,

@@ -21,6 +21,8 @@ from ireceptionist.api.billing_routes import (
 )
 from ireceptionist.integrations.billing_storage import BillingStorage
 from ireceptionist.integrations.cashfree_client import (
+    build_cashfree_checkout_redirect_url,
+    build_cashfree_return_url,
     create_cashfree_order,
     verify_cashfree_signature,
 )
@@ -591,3 +593,167 @@ def test_non_gst_supplier_issues_zero_gst_bill_of_supply(tmp_path: Path) -> None
     assert "BILL OF SUPPLY" in receipt.text
     assert "Darion Technologies" in receipt.text
     assert "Pending Registration" not in receipt.text
+
+
+def test_cashfree_whitelisted_bridge_urls_and_return_redirect(tmp_path: Path, monkeypatch) -> None:
+    shutil.copytree("configs/clients", tmp_path / "clients")
+    get_auth_storage.cache_clear()
+    get_billing_storage.cache_clear()
+
+    default_settings = AppSettings(
+        _env_file=None,
+        public_base_url="https://ireceptionist.darion.in/",
+        cashfree_app_id="cf_app",
+        cashfree_secret_key="cf_secret",
+        cashfree_env="production",
+        database_url="",
+    )
+    assert (
+        build_cashfree_return_url(default_settings, "client_a")
+        == "https://ireceptionist.darion.in/client/client_a?cf_order_id={order_id}"
+    )
+    assert (
+        build_cashfree_checkout_redirect_url(
+            default_settings,
+            payment_session_id="session_123",
+            cashfree_env="production",
+            client_id="client_a",
+        )
+        is None
+    )
+
+    bridge_settings = AppSettings(
+        _env_file=None,
+        app_env="test",
+        auth_mode="enforced",
+        client_configs_dir=tmp_path / "clients",
+        public_base_url="https://ireceptionist.darion.in",
+        cashfree_app_id="cf_app_prod",
+        cashfree_secret_key="cfsk_prod_secret",
+        cashfree_env="production",
+        cashfree_checkout_url="https://tech.darion.in/pay.html",
+        cashfree_return_url="https://tech.darion.in/pay-return.html",
+        database_url="",
+    )
+    assert (
+        build_cashfree_return_url(bridge_settings, "client_a")
+        == "https://tech.darion.in/pay-return.html?client_id=client_a&cf_order_id={order_id}"
+    )
+    redirect_url = build_cashfree_checkout_redirect_url(
+        bridge_settings,
+        payment_session_id="session_prod_abc",
+        cashfree_env="production",
+        client_id="client_a",
+    )
+    assert redirect_url == (
+        "https://tech.darion.in/pay.html?session_id=session_prod_abc&mode=production&client_id=client_a"
+    )
+
+    captured_payload: dict[str, object] = {}
+
+    class _FakeResp:
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, object]:
+            return {
+                "order_id": "cf_bridge_001",
+                "cf_order_id": "11223344",
+                "payment_session_id": "session_bridge_001",
+                "order_status": "ACTIVE",
+            }
+
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args) -> None:
+            return None
+
+        async def post(self, url, headers=None, json=None):
+            captured_payload["url"] = url
+            captured_payload["json"] = json
+            return _FakeResp()
+
+    monkeypatch.setattr("ireceptionist.integrations.cashfree_client.httpx.AsyncClient", _FakeAsyncClient)
+
+    order_res = asyncio.run(
+        create_cashfree_order(
+            client_id="client_a",
+            plan_code="starter",
+            billing_cycle="monthly",
+            amount_inr=4999.0,
+            customer_email="billing@clienta.in",
+            customer_phone="+919848011223",
+            customer_name="Client A",
+            invoice_id="inv_1",
+            settings=bridge_settings,
+        )
+    )
+    assert order_res["payment_session_id"] == "session_bridge_001"
+    sent_json = captured_payload["json"]
+    assert isinstance(sent_json, dict)
+    assert sent_json["order_meta"]["return_url"] == (
+        "https://tech.darion.in/pay-return.html?client_id=client_a&cf_order_id={order_id}"
+    )
+    assert sent_json["order_meta"]["notify_url"] == (
+        "https://ireceptionist.darion.in/api/v1/billing/webhooks/cashfree"
+    )
+
+    app = create_app()
+    app.dependency_overrides[get_settings] = lambda: bridge_settings
+    client = TestClient(app)
+
+    # Return bridge route validates IDs and strictly redirects to PUBLIC_BASE_URL
+    good_ret = client.get(
+        "/billing/cashfree/return",
+        params={"client_id": "client_a", "cf_order_id": "cf_bridge_001"},
+        follow_redirects=False,
+    )
+    assert good_ret.status_code == 302
+    assert (
+        good_ret.headers["location"]
+        == "https://ireceptionist.darion.in/client/client_a?cf_order_id=cf_bridge_001"
+    )
+
+    bad_ret = client.get(
+        "/billing/cashfree/return",
+        params={"client_id": "https://evil.example", "cf_order_id": "bad/order"},
+        follow_redirects=False,
+    )
+    assert bad_ret.status_code == 302
+    assert bad_ret.headers["location"] == "https://ireceptionist.darion.in/client"
+
+    # Checkout API returns checkout_redirect_url when CASHFREE_CHECKOUT_URL is configured
+    signup = client.post(
+        "/api/v1/auth/signup",
+        json={
+            "full_name": "Bridge Realty",
+            "email": "pay@bridgerealty.in",
+            "phone": "+919848055667",
+            "password": "BridgePassword#2026",
+            "agency_name": "Bridge Realty",
+            "vertical": "real_estate",
+            "city": "Hyderabad",
+        },
+    )
+    assert signup.status_code == 201
+    cid = signup.json()["client_id"]
+    assert (
+        client.post(
+            "/api/v1/auth/mobile/verify-otp",
+            json={"otp": signup.json()["dev_otp_preview"]},
+        ).status_code
+        == 200
+    )
+    chk = client.post(
+        f"/api/v1/clients/{cid}/billing/checkout",
+        json={"plan_code": "starter", "billing_cycle": "monthly"},
+    )
+    assert chk.status_code == 200
+    assert chk.json()["checkout_redirect_url"] == (
+        f"https://tech.darion.in/pay.html?session_id=session_bridge_001&mode=production&client_id={cid}"
+    )

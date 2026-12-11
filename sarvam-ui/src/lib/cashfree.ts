@@ -1,5 +1,7 @@
 /** Cashfree JS v3 SDK loader and singleton initializer. */
 
+import { safeHref } from './api';
+
 export type CashfreeMode = 'sandbox' | 'production';
 
 export interface CashfreeCheckoutResult {
@@ -110,4 +112,10 @@ export async function openCashfreeCheckout(params: {
     paymentSessionId: params.paymentSessionId,
     redirectTarget: params.redirectTarget ?? '_modal',
   });
+}
+
+export function resolveSafeCheckoutRedirectUrl(rawUrl?: string | null): string | null {
+  if (!rawUrl || !rawUrl.trim()) return null;
+  const sanitized = safeHref(rawUrl);
+  return sanitized === '#' ? null : sanitized;
 }

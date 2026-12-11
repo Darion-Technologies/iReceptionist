@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import time
 from dataclasses import asdict
 from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Literal
+from urllib.parse import quote
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, RedirectResponse
 from pydantic import BaseModel, Field
 
 from ireceptionist.api.auth_routes import (
@@ -49,6 +51,7 @@ from ireceptionist.integrations.billing_storage import (
     SubscriptionStatus,
 )
 from ireceptionist.integrations.cashfree_client import (
+    build_cashfree_checkout_redirect_url,
     build_upi_payment_uri,
     create_cashfree_order,
     fetch_cashfree_order,
@@ -603,11 +606,45 @@ async def start_billing_checkout(
         billing_cycle=payload.billing_cycle,
         gst_rate=gst_rate,
     )
+    checkout_redirect_url = (
+        build_cashfree_checkout_redirect_url(
+            settings,
+            payment_session_id=checkout.get("payment_session_id"),
+            cashfree_env=str(checkout.get("cashfree_env") or "sandbox"),
+            client_id=client_id,
+        )
+        if checkout.get("mode") == "cashfree"
+        else None
+    )
     return {
         **checkout,
+        "checkout_redirect_url": checkout_redirect_url,
         "invoice": _serialize_invoice(inv),
         "summary": billing.get_client_usage_summary(client_id),
     }
+
+
+_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
+
+
+@router.get("/billing/cashfree/return", include_in_schema=False)
+def cashfree_return_bridge(
+    settings: SettingsDep,
+    client_id: str = Query(default="", max_length=80),
+    cf_order_id: str = Query(default="", max_length=80),
+) -> RedirectResponse:
+    """Bounce Cashfree `return_url` safely back to the primary portal without open redirects."""
+    public_base = settings.public_base_url.strip().rstrip("/")
+    clean_client = client_id.strip() if _SAFE_ID_RE.match(client_id.strip()) else ""
+    clean_order = cf_order_id.strip() if _SAFE_ID_RE.match(cf_order_id.strip()) else ""
+    if clean_client:
+        path = f"/client/{quote(clean_client, safe='')}"
+        if clean_order:
+            path = f"{path}?cf_order_id={quote(clean_order, safe='')}"
+    else:
+        path = "/client"
+    target = f"{public_base}{path}" if public_base else path
+    return RedirectResponse(url=target, status_code=302)
 
 
 @router.post("/api/v1/clients/{client_id}/billing/cashfree/verify")

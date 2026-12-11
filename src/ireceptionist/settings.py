@@ -101,6 +101,8 @@ class AppSettings(BaseSettings):
     cashfree_secret_key: str = ""
     cashfree_env: str = "sandbox"
     cashfree_api_version: str = "2026-01-01"
+    cashfree_checkout_url: str = ""
+    cashfree_return_url: str = ""
     supplier_legal_name: str = "Darion Group Technologies Pvt Ltd"
     supplier_gstin: str = ""
     supplier_state_code: str = "36"
