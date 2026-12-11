@@ -139,7 +139,7 @@ export function RecoveryAndBiPanel({ clientId, onNotify }: Props) {
             type="button"
             disabled={busy}
             onClick={handleRunDue}
-            className="h-8 px-3.5 rounded-lg bg-sr-indigo-600 hover:bg-sr-indigo-500 text-white text-xs font-medium cursor-pointer disabled:opacity-60"
+            className="h-8 px-3.5 rounded-lg bg-sr-indigo-700 hover:bg-sr-indigo-800 text-white text-xs font-medium cursor-pointer disabled:opacity-60"
           >
             Run Due Workflows
           </button>
@@ -316,7 +316,7 @@ export function RecoveryAndBiPanel({ clientId, onNotify }: Props) {
                           type="button"
                           disabled={busy}
                           onClick={() => handleVerifyOutcome(o)}
-                          className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] cursor-pointer"
+                          className="px-2.5 py-1 rounded bg-emerald-700 hover:bg-emerald-800 text-white text-[11px] cursor-pointer"
                         >
                           Mark Verified
                         </button>
@@ -367,7 +367,7 @@ export function RecoveryAndBiPanel({ clientId, onNotify }: Props) {
                         <button
                           type="button"
                           onClick={() => handleWfAction(w.id, 'approve')}
-                          className="px-2 py-1 rounded bg-sr-indigo-600 text-white text-[11px] cursor-pointer"
+                          className="px-2 py-1 rounded bg-sr-indigo-700 hover:bg-sr-indigo-800 text-white text-[11px] cursor-pointer"
                         >
                           Approve
                         </button>

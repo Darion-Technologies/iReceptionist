@@ -162,7 +162,9 @@ def test_cashfree_checkout_webhook_and_gst_invoice(tmp_path: Path) -> None:
     )
 
     # Valid Cashfree webhook marks invoice PAID and keeps subscription ACTIVE
-    ts = "1733830000000"
+    import time
+
+    ts = str(int(time.time() * 1000))
     good_sig = _cf_sign(secret_key, ts, charged_payload)
     good_wh = anon.post(
         "/api/v1/billing/webhooks/cashfree",
@@ -191,7 +193,7 @@ def test_cashfree_checkout_webhook_and_gst_invoice(tmp_path: Path) -> None:
             },
         }
     ).encode("utf-8")
-    halted_ts = "1733830005000"
+    halted_ts = str(int(time.time() * 1000) + 5000)
     halted_sig = _cf_sign(secret_key, halted_ts, halted_payload)
     assert (
         anon.post(

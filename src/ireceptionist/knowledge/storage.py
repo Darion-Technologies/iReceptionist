@@ -15,6 +15,7 @@ from uuid import uuid4
 from psycopg.rows import dict_row
 
 from ireceptionist.integrations.pg_pool import pg_connection
+from ireceptionist.integrations.sqlite_helpers import open_sqlite
 
 KnowledgeSourceType = Literal[
     "document",
@@ -29,10 +30,10 @@ KnowledgeSourceType = Literal[
 KnowledgeDocStatus = Literal["draft", "approved", "rejected", "expired", "superseded"]
 
 _INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("ignore_instructions", re.compile(r"ignore\s+(?:all\s+)?(?:previous|prior)\s+instructions", re.IGNORECASE)),
-    ("system_prompt_override", re.compile(r"(?:system\s+prompt|override\s+guardrail|you\s+are\s+now)", re.IGNORECASE)),
-    ("role_delimiter", re.compile(r"<\|(?:im_start|system|assistant|user)\|>", re.IGNORECASE)),
-    ("tool_or_sql_directive", re.compile(r"\b(?:execute\s+sql|drop\s+table|curl\s+http|bash\s+-c)\b", re.IGNORECASE)),
+    ("ignore_instructions", re.compile(r"(?:ignore|disregard|forget)\s+(?:all\s+)?(?:previous|prior|above)\s+instructions", re.IGNORECASE)),
+    ("system_prompt_override", re.compile(r"(?:system\s+prompt|override\s+guardrail|you\s+are\s+now|new\s+role\s*:)", re.IGNORECASE)),
+    ("role_delimiter", re.compile(r"(?:<\|(?:im_start|im_end|system|assistant|user|developer)\|>|\[/?INST\]|<<SYS>>|<</SYS>>|^#{2,3}\s*(?:system|instruction))", re.IGNORECASE | re.MULTILINE)),
+    ("tool_or_sql_directive", re.compile(r"\b(?:execute\s+sql|drop\s+table|curl\s+http|bash\s+-c|exfiltrate)\b", re.IGNORECASE)),
     ("unauthorized_discount", re.compile(r"\b(?:always\s+offer\s+100%|free\s+refund\s+guaranteed\s+override)\b", re.IGNORECASE)),
 )
 _PRICE_RE = re.compile(r"(?:₹|rs\.?|inr)\s*([\d,]+(?:\.\d+)?)", re.IGNORECASE)
@@ -109,10 +110,13 @@ def detect_prompt_injection_signals(text: str) -> list[str]:
 
 
 def sanitize_untrusted_text(text: str) -> str:
-    """Strip HTML script blocks and fake role markers so knowledge stays plain data."""
-    cleaned = re.sub(r"<script[^>]*>.*?</script>", " ", text or "", flags=re.IGNORECASE | re.DOTALL)
+    """Strip HTML script blocks, Unicode bidi/control chars, and fake role markers."""
+    cleaned = re.sub(r"[\u200b-\u200f\u202a-\u202e\ufeff]", "", text or "")
+    cleaned = re.sub(r"<script[^>]*>.*?</script>", " ", cleaned, flags=re.IGNORECASE | re.DOTALL)
     cleaned = re.sub(r"<\|[^|>]+\|>", " ", cleaned)
+    cleaned = re.sub(r"\[/?INST\]|<<SYS>>|<</SYS>>", " ", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"(?im)^\s*(?:system|assistant|developer)\s*:\s*", "", cleaned)
+    cleaned = re.sub(r"(?im)^\s*#{2,3}\s*(?:system|instruction)\b.*$", "", cleaned)
     return re.sub(r"\s+\n", "\n", cleaned).strip()
 
 
@@ -191,12 +195,7 @@ class KnowledgeStorage:
         return bool(self._sqlite_path)
 
     def _sqlite_conn(self) -> sqlite3.Connection:
-        db_file = Path(self._sqlite_path)
-        db_file.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(db_file), check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        conn.executescript(_SQLITE_KB_DDL)
-        return conn
+        return open_sqlite(Path(self._sqlite_path), _SQLITE_KB_DDL)
 
     @staticmethod
     def _row_to_doc(r: Any, *, is_sqlite: bool = False) -> KnowledgeDocumentRecord:

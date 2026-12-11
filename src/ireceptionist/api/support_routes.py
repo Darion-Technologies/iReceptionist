@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict
-from functools import lru_cache
-from typing import Annotated, Any
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
@@ -15,35 +14,21 @@ from ireceptionist.api.auth_routes import (
     require_client_access,
     require_superadmin,
 )
-from ireceptionist.api.billing_routes import BillingStorageDep
+from ireceptionist.api.deps import BillingStorageDep
+from ireceptionist.api.deps import (
+    SupportStorageDep as SupportStorageDep,  # noqa: PLC0414
+)
+from ireceptionist.api.deps import (
+    get_support_storage as get_support_storage,  # noqa: PLC0414
+)
 from ireceptionist.config import ClientConfigNotFoundError, load_client_config
 from ireceptionist.integrations.support_storage import (
     SLA_BY_PLAN,
-    SupportStorage,
     SupportTicketRecord,
     TicketCategory,
     TicketPriority,
     TicketStatus,
 )
-from ireceptionist.settings import (
-    AppSettings,
-    get_settings,
-    resolve_runtime_storage_args,
-)
-
-
-@lru_cache(maxsize=4)
-def _cached_support_storage(database_url: str, sqlite_path: str) -> SupportStorage:
-    return SupportStorage(database_url=database_url, sqlite_path=sqlite_path)
-
-
-def get_support_storage(settings: Annotated[AppSettings, Depends(get_settings)]) -> SupportStorage:
-    db_url, sqlite_path = resolve_runtime_storage_args(settings)
-    return _cached_support_storage(db_url, sqlite_path)
-
-
-get_support_storage.cache_clear = _cached_support_storage.cache_clear  # type: ignore[attr-defined]
-SupportStorageDep = Annotated[SupportStorage, Depends(get_support_storage)]
 
 
 def _serialize_ticket(t: SupportTicketRecord) -> dict[str, Any]:

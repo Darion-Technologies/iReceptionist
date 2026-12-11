@@ -9,6 +9,7 @@ import {
   createEmptyClientConfig,
   EnrichedBooking,
 } from '../lib/api';
+import { localTomorrowIso } from '../lib/navigation';
 
 export function PublicBookingPage() {
   const { clientId = '' } = useParams();
@@ -16,7 +17,7 @@ export function PublicBookingPage() {
   const [isFallback, setIsFallback] = useState(false);
 
   const [selectedProject, setSelectedProject] = useState('');
-  const [dateStr, setDateStr] = useState(() => new Date(Date.now() + 86400000).toISOString().slice(0, 10));
+  const [dateStr, setDateStr] = useState(() => localTomorrowIso());
   const [slotsData, setSlotsData] = useState<ClientSlotsResponse | null>(null);
   const [slotsError, setSlotsError] = useState<string | null>(null);
   const [selectedSlot, setSelectedSlot] = useState('');
@@ -25,6 +26,7 @@ export function PublicBookingPage() {
   const [notes, setNotes] = useState('');
   const [bookedResult, setBookedResult] = useState<Partial<EnrichedBooking> | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
     (async () => {
@@ -68,7 +70,9 @@ export function PublicBookingPage() {
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (submitting) return;
     setErrorMsg(null);
+    setSubmitting(true);
     const scheduledStart = `${dateStr}T${selectedSlot}:00`;
 
     try {
@@ -92,6 +96,8 @@ export function PublicBookingPage() {
           : 'Unable to reserve slot. Please check your connection and try again.'
       );
       await loadSlots(dateStr);
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -247,7 +253,7 @@ export function PublicBookingPage() {
                         !slot.available
                           ? 'bg-[#f4f5f8] border-[#e4e6ef] text-tx-tertiary line-through cursor-not-allowed'
                           : selectedSlot === slot.time_hhmm
-                          ? 'bg-sr-indigo-600 text-white border-sr-indigo-600 cursor-pointer'
+                          ? 'bg-sr-indigo-700 text-white border-sr-indigo-700 cursor-pointer'
                           : 'bg-white border-[#dcdfe9] text-tx hover:bg-[#fafbfe] cursor-pointer'
                       }`}
                     >
@@ -295,10 +301,14 @@ export function PublicBookingPage() {
 
             <button
               type="submit"
-              disabled={!selectedSlot || Boolean(slotsError)}
-              className="w-full h-10 rounded-lg bg-sr-indigo-600 hover:bg-sr-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-medium cursor-pointer transition-colors"
+              disabled={submitting || !selectedSlot || Boolean(slotsError)}
+              className="w-full h-10 rounded-lg bg-sr-indigo-700 hover:bg-sr-indigo-800 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-medium cursor-pointer transition-colors"
             >
-              {selectedSlot ? `Confirm ${selectedSlot} IST Visit` : 'Select an available slot'}
+              {submitting
+                ? 'Confirming visit…'
+                : selectedSlot
+                ? `Confirm ${selectedSlot} IST Visit`
+                : 'Select an available slot'}
             </button>
           </form>
         </div>

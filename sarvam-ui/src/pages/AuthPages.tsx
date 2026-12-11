@@ -1,7 +1,10 @@
 import React, { useEffect, useState } from 'react';
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { PortalShell } from '../components/PortalShell';
-import { apiFetch, AuthMeResponse, VerticalType } from '../lib/api';
+import { ErrorBanner } from '../components/ui/StateViews';
+import { useAuth } from '../context/AuthContext';
+import { apiFetch, VerticalType } from '../lib/api';
+import { sanitizeNextPath } from '../lib/navigation';
 
 function GoogleGIcon() {
   return (
@@ -16,8 +19,9 @@ function GoogleGIcon() {
 
 export function LoginPage() {
   const navigate = useNavigate();
+  const { refreshAuth } = useAuth();
   const [searchParams] = useSearchParams();
-  const nextPath = searchParams.get('next') || '';
+  const nextPath = sanitizeNextPath(searchParams.get('next'), '');
   const urlError = searchParams.get('auth_error');
 
   const [email, setEmail] = useState('');
@@ -34,7 +38,8 @@ export function LoginPage() {
         method: 'POST',
         body: JSON.stringify({ email, password }),
       });
-      navigate(nextPath && nextPath.startsWith('/') ? nextPath : res.redirect_to);
+      await refreshAuth();
+      navigate(nextPath || sanitizeNextPath(res.redirect_to, '/client'));
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to sign in.');
     } finally {
@@ -45,7 +50,7 @@ export function LoginPage() {
   const handleGoogleLogin = async () => {
     setErrorMsg(null);
     try {
-      const target = nextPath && nextPath.startsWith('/') ? nextPath : '/client';
+      const target = nextPath || '/client';
       const res = await apiFetch<{ auth_url: string | null; detail?: string }>(
         `/api/v1/auth/google/start?mode=json&next_path=${encodeURIComponent(target)}`
       );
@@ -127,7 +132,7 @@ export function LoginPage() {
           <button
             type="submit"
             disabled={submitting}
-            className="w-full h-10 rounded-xl bg-sr-indigo-600 hover:bg-sr-indigo-500 disabled:opacity-60 text-white text-xs font-semibold cursor-pointer transition-colors"
+            className="w-full h-10 rounded-xl bg-sr-indigo-700 hover:bg-sr-indigo-800 disabled:opacity-60 text-white text-xs font-semibold cursor-pointer transition-colors"
           >
             {submitting ? 'Signing in…' : 'Sign In'}
           </button>
@@ -146,6 +151,7 @@ export function LoginPage() {
 
 export function SignupPage() {
   const navigate = useNavigate();
+  const { refreshAuth } = useAuth();
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
   const [phone, setPhone] = useState('+91');
@@ -184,7 +190,8 @@ export function SignupPage() {
           city,
         }),
       });
-      navigate(res.redirect_to, {
+      await refreshAuth();
+      navigate(sanitizeNextPath(res.redirect_to, '/verify-mobile'), {
         state: {
           devOtpPreview: res.dev_otp_preview || '',
           otpError:
@@ -327,7 +334,7 @@ export function SignupPage() {
           <button
             type="submit"
             disabled={submitting}
-            className="w-full h-10 rounded-xl bg-sr-indigo-600 hover:bg-sr-indigo-500 disabled:opacity-60 text-white text-xs font-semibold cursor-pointer transition-colors"
+            className="w-full h-10 rounded-xl bg-sr-indigo-700 hover:bg-sr-indigo-800 disabled:opacity-60 text-white text-xs font-semibold cursor-pointer transition-colors"
           >
             {submitting ? 'Creating workspace…' : 'Create Account & Start Setup →'}
           </button>
@@ -347,6 +354,7 @@ export function SignupPage() {
 export function InviteAcceptPage() {
   const { token = '' } = useParams();
   const navigate = useNavigate();
+  const { refreshAuth } = useAuth();
   const [inviteInfo, setInviteInfo] = useState<{
     agency_name: string;
     email: string;
@@ -356,6 +364,7 @@ export function InviteAcceptPage() {
   const [phone, setPhone] = useState('+91');
   const [password, setPassword] = useState('');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
     apiFetch<{ agency_name: string; email: string; role: string }>(
@@ -375,6 +384,7 @@ export function InviteAcceptPage() {
       setErrorMsg('A valid 10 to 15 digit mobile number is required.');
       return;
     }
+    setSubmitting(true);
     try {
       const res = await apiFetch<{
         redirect_to: string;
@@ -388,7 +398,8 @@ export function InviteAcceptPage() {
           body: JSON.stringify({ full_name: fullName, phone, password }),
         }
       );
-      navigate(res.redirect_to, {
+      await refreshAuth();
+      navigate(sanitizeNextPath(res.redirect_to, '/client'), {
         state: {
           devOtpPreview: res.dev_otp_preview || '',
           otpError:
@@ -399,6 +410,8 @@ export function InviteAcceptPage() {
       });
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not accept invite.');
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -453,9 +466,10 @@ export function InviteAcceptPage() {
             </div>
             <button
               type="submit"
-              className="w-full h-10 rounded-xl bg-sr-indigo-600 hover:bg-sr-indigo-500 text-white font-semibold cursor-pointer"
+              disabled={submitting}
+              className="w-full h-10 rounded-xl bg-sr-indigo-700 hover:bg-sr-indigo-800 disabled:opacity-60 text-white font-semibold cursor-pointer"
             >
-              Accept &amp; Open Portal
+              {submitting ? 'Accepting…' : 'Accept & Open Portal'}
             </button>
           </form>
         )}
@@ -466,30 +480,32 @@ export function InviteAcceptPage() {
 
 export function AccountPage() {
   const navigate = useNavigate();
-  const [me, setMe] = useState<AuthMeResponse | null>(null);
+  const location = useLocation();
+  const { authMe: me, loading: authLoading, refreshAuth } = useAuth();
   const [fullName, setFullName] = useState('');
   const [phone, setPhone] = useState('');
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [notice, setNotice] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [actionBusy, setActionBusy] = useState(false);
 
   useEffect(() => {
-    apiFetch<AuthMeResponse>('/api/v1/auth/me')
-      .then((res) => {
-        setMe(res);
-        if (res.user) {
-          setFullName(res.user.full_name);
-          setPhone(res.user.phone);
-        } else if (res.auth_mode === 'enforced') {
-          navigate('/login?next=/account');
-        }
-      })
-      .catch(() => {});
-  }, [navigate]);
+    if (authLoading || !me) return;
+    if (me.user) {
+      setFullName(me.user.full_name);
+      setPhone(me.user.phone);
+    } else if (me.auth_mode === 'enforced') {
+      navigate(`/login?next=${encodeURIComponent(`${location.pathname}${location.search}`)}`);
+    }
+  }, [authLoading, me, location.pathname, location.search, navigate]);
 
   const handleSaveProfile = async (e: React.FormEvent) => {
     e.preventDefault();
     setNotice(null);
+    setErrorMsg(null);
+    setSaving(true);
     try {
       await apiFetch('/api/v1/auth/account', {
         method: 'PATCH',
@@ -501,20 +517,41 @@ export function AccountPage() {
       });
       setCurrentPassword('');
       setNewPassword('');
+      await refreshAuth();
       setNotice('Account details updated.');
     } catch (err) {
-      setNotice(err instanceof Error ? err.message : 'Unable to save changes.');
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to save changes.');
+    } finally {
+      setSaving(false);
     }
   };
 
   const handleRevokeOthers = async () => {
-    await apiFetch('/api/v1/auth/sessions/revoke-others', { method: 'POST' });
-    setNotice('Signed out all other active devices.');
+    setNotice(null);
+    setErrorMsg(null);
+    setActionBusy(true);
+    try {
+      await apiFetch('/api/v1/auth/sessions/revoke-others', { method: 'POST' });
+      setNotice('Signed out all other active devices.');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to revoke other sessions.');
+    } finally {
+      setActionBusy(false);
+    }
   };
 
   const handleLogout = async () => {
-    await apiFetch('/api/v1/auth/logout', { method: 'POST' });
-    navigate('/login');
+    setErrorMsg(null);
+    setActionBusy(true);
+    try {
+      await apiFetch('/api/v1/auth/logout', { method: 'POST' });
+      await refreshAuth();
+      navigate('/login');
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to sign out.');
+    } finally {
+      setActionBusy(false);
+    }
   };
 
   return (
@@ -533,7 +570,7 @@ export function AccountPage() {
         ) : (
           <Link
             to="/login"
-            className="h-9 px-4 rounded-xl bg-sr-indigo-600 text-white flex items-center text-xs font-medium"
+            className="h-9 px-4 rounded-xl bg-sr-indigo-700 hover:bg-sr-indigo-800 text-white flex items-center text-xs font-medium"
           >
             Sign In
           </Link>
@@ -546,7 +583,7 @@ export function AccountPage() {
             You are browsing in open preview mode. Sign in or create a business account to manage team seats and security settings.
           </p>
           <div className="flex justify-center gap-2">
-            <Link to="/login" className="px-4 py-2 rounded-lg bg-sr-indigo-600 text-white font-medium">
+            <Link to="/login" className="px-4 py-2 rounded-lg bg-sr-indigo-700 hover:bg-sr-indigo-800 text-white font-medium">
               Sign In
             </Link>
             <Link to="/signup" className="px-4 py-2 rounded-lg border border-[#dcdfe9] text-tx font-medium">
@@ -556,6 +593,7 @@ export function AccountPage() {
         </div>
       ) : (
         <div className="max-w-2xl mx-auto space-y-4">
+          {errorMsg && <ErrorBanner message={errorMsg} onDismiss={() => setErrorMsg(null)} />}
           {notice && (
             <div className="rounded-xl border border-sr-indigo-200 bg-sr-indigo-50 px-4 py-2.5 text-xs text-sr-indigo-900">
               {notice}
@@ -610,24 +648,27 @@ export function AccountPage() {
               <div className="flex gap-2">
                 <button
                   type="button"
+                  disabled={actionBusy || saving}
                   onClick={handleRevokeOthers}
-                  className="h-9 px-3.5 rounded-lg border border-[#dcdfe9] hover:bg-[#f4f5f8] text-tx-secondary cursor-pointer"
+                  className="h-9 px-3.5 rounded-lg border border-[#dcdfe9] hover:bg-[#f4f5f8] disabled:opacity-60 text-tx-secondary cursor-pointer"
                 >
                   Revoke Other Devices
                 </button>
                 <button
                   type="button"
+                  disabled={actionBusy || saving}
                   onClick={handleLogout}
-                  className="h-9 px-3.5 rounded-lg border border-red-200 text-red-700 hover:bg-red-50 cursor-pointer"
+                  className="h-9 px-3.5 rounded-lg border border-red-200 text-red-700 hover:bg-red-50 disabled:opacity-60 cursor-pointer"
                 >
                   Sign Out
                 </button>
               </div>
               <button
                 type="submit"
-                className="h-9 px-4 rounded-lg bg-sr-indigo-600 hover:bg-sr-indigo-500 text-white font-medium cursor-pointer"
+                disabled={saving || actionBusy}
+                className="h-9 px-4 rounded-lg bg-sr-indigo-700 hover:bg-sr-indigo-800 disabled:opacity-60 text-white font-medium cursor-pointer"
               >
-                Save Changes
+                {saving ? 'Saving…' : 'Save Changes'}
               </button>
             </div>
           </form>
@@ -640,17 +681,21 @@ export function AccountPage() {
 export function ForgotPasswordPage() {
   const [email, setEmail] = useState('');
   const [sentMsg, setSentMsg] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setSubmitting(true);
+    setErrorMsg(null);
     try {
       const res = await apiFetch<{ message: string }>('/api/v1/auth/forgot-password', {
         method: 'POST',
         body: JSON.stringify({ email }),
       });
       setSentMsg(res.message);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to send password reset instructions.');
     } finally {
       setSubmitting(false);
     }
@@ -672,6 +717,7 @@ export function ForgotPasswordPage() {
           </div>
         ) : (
           <form onSubmit={handleSubmit} className="space-y-4">
+            {errorMsg && <ErrorBanner message={errorMsg} onDismiss={() => setErrorMsg(null)} />}
             <div>
               <label className="block font-medium text-tx mb-1">Work Email</label>
               <input
@@ -686,7 +732,7 @@ export function ForgotPasswordPage() {
             <button
               type="submit"
               disabled={submitting}
-              className="w-full h-10 rounded-xl bg-sr-indigo-600 hover:bg-sr-indigo-500 disabled:opacity-60 text-white font-semibold cursor-pointer"
+              className="w-full h-10 rounded-xl bg-sr-indigo-700 hover:bg-sr-indigo-800 disabled:opacity-60 text-white font-semibold cursor-pointer"
             >
               {submitting ? 'Sending link…' : 'Send Reset Instructions'}
             </button>
@@ -755,7 +801,7 @@ export function ResetPasswordPage() {
           <button
             type="submit"
             disabled={submitting || !token}
-            className="w-full h-10 rounded-xl bg-sr-indigo-600 hover:bg-sr-indigo-500 disabled:opacity-60 text-white font-semibold cursor-pointer"
+            className="w-full h-10 rounded-xl bg-sr-indigo-700 hover:bg-sr-indigo-800 disabled:opacity-60 text-white font-semibold cursor-pointer"
           >
             {submitting ? 'Updating password…' : 'Update Password & Sign In'}
           </button>
@@ -768,8 +814,9 @@ export function ResetPasswordPage() {
 export function VerifyMobilePage() {
   const navigate = useNavigate();
   const location = useLocation();
+  const { authMe, loading: authLoading, error: authError, refreshAuth } = useAuth();
   const [searchParams] = useSearchParams();
-  const nextPath = searchParams.get('next') || '';
+  const nextPath = sanitizeNextPath(searchParams.get('next'), '');
   const initialPreview =
     ((location.state as { devOtpPreview?: string } | null)?.devOtpPreview ?? '').trim();
   const initialOtpError =
@@ -784,25 +831,27 @@ export function VerifyMobilePage() {
   const [verifying, setVerifying] = useState(false);
 
   useEffect(() => {
-    apiFetch<AuthMeResponse>('/api/v1/auth/me')
-      .then((me) => {
-        if (!me.authenticated || !me.user) {
-          navigate('/login?next=/verify-mobile');
-          return;
-        }
-        setPhone(me.user.phone || '+91');
-        if (me.user.phone_verified || me.user.global_role === 'superadmin') {
-          navigate(
-            me.user.global_role === 'superadmin'
-              ? '/admin'
-              : me.user.default_client_id
-              ? `/client/${me.user.default_client_id}`
-              : '/onboarding'
-          );
-        }
-      })
-      .catch(() => navigate('/login'));
-  }, [navigate]);
+    if (authLoading) return;
+    if (authError || !authMe) {
+      navigate('/login');
+      return;
+    }
+    if (!authMe.authenticated || !authMe.user) {
+      navigate(`/login?next=${encodeURIComponent(`${location.pathname}${location.search}`)}`);
+      return;
+    }
+    setPhone(authMe.user.phone || '+91');
+    if (authMe.user.phone_verified || authMe.user.global_role === 'superadmin') {
+      navigate(
+        nextPath ||
+          (authMe.user.global_role === 'superadmin'
+            ? '/admin'
+            : authMe.user.default_client_id
+            ? `/client/${authMe.user.default_client_id}`
+            : '/onboarding')
+      );
+    }
+  }, [authLoading, authError, authMe, location.pathname, location.search, navigate, nextPath]);
 
   const handleSendOtp = async () => {
     const digits = phone.replace(/\D+/g, '');
@@ -852,7 +901,8 @@ export function VerifyMobilePage() {
         '/api/v1/auth/mobile/verify-otp',
         { method: 'POST', body: JSON.stringify({ otp }) }
       );
-      navigate(nextPath && nextPath.startsWith('/') ? nextPath : res.redirect_to);
+      await refreshAuth();
+      navigate(nextPath || sanitizeNextPath(res.redirect_to, '/client'));
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Invalid verification code.');
     } finally {
@@ -929,7 +979,7 @@ export function VerifyMobilePage() {
           <button
             type="submit"
             disabled={verifying}
-            className="w-full h-10 rounded-xl bg-sr-indigo-600 hover:bg-sr-indigo-500 disabled:opacity-60 text-white font-semibold cursor-pointer"
+            className="w-full h-10 rounded-xl bg-sr-indigo-700 hover:bg-sr-indigo-800 disabled:opacity-60 text-white font-semibold cursor-pointer"
           >
             {verifying ? 'Verifying…' : 'Verify Mobile & Continue'}
           </button>
@@ -986,7 +1036,7 @@ export function VerifyEmailPage() {
         <div className="flex items-center justify-end gap-3 pt-1">
           <Link
             to="/client"
-            className="h-9 px-4 inline-flex items-center justify-center rounded-lg bg-sr-indigo-600 hover:bg-sr-indigo-500 text-white font-semibold"
+            className="h-9 px-4 inline-flex items-center justify-center rounded-lg bg-sr-indigo-700 hover:bg-sr-indigo-800 text-white font-semibold"
           >
             Continue to Portal
           </Link>

@@ -64,7 +64,7 @@ export function ResearchSection() {
 
       <div className="items-start gap-8 md:gap-10 lg:gap-12 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 w-full">
         {BLOG_POSTS.map((post, idx) => (
-          <a
+          <SmartLink
             key={post.title}
             href={post.href}
             className="group flex h-full flex-col gap-4 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-sr-indigo-600"
@@ -95,13 +95,13 @@ export function ResearchSection() {
                 {post.title}
               </h3>
             </div>
-          </a>
+          </SmartLink>
         ))}
       </div>
 
-      <a href="/demo">
+      <SmartLink href="/demo">
         <GlowButton variant="secondary">Talk to Kavya Live</GlowButton>
-      </a>
+      </SmartLink>
     </section>
   );
 }

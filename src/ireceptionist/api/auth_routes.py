@@ -12,7 +12,6 @@ import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.message import EmailMessage
-from functools import lru_cache
 from typing import Annotated, Any, Literal
 from urllib.parse import urlencode
 
@@ -20,6 +19,15 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel, Field
 
+from ireceptionist.api.deps import (
+    AuthStorageDep as AuthStorageDep,  # noqa: PLC0414
+)
+from ireceptionist.api.deps import (
+    SettingsDep as SettingsDep,  # noqa: PLC0414
+)
+from ireceptionist.api.deps import (
+    get_auth_storage as get_auth_storage,  # noqa: PLC0414
+)
 from ireceptionist.api.rate_limit import get_client_ip, shared_rate_limiter
 from ireceptionist.config import (
     ClientConfig,
@@ -51,13 +59,8 @@ from ireceptionist.integrations.google_oauth import (
     verify_signed_state_with_pkce,
 )
 from ireceptionist.integrations.messaging import MessagingDispatcher
-from ireceptionist.settings import (
-    AppSettings,
-    get_settings,
-    resolve_runtime_storage_args,
-)
+from ireceptionist.settings import AppSettings, get_settings  # noqa: F401
 
-SettingsDep = Annotated[AppSettings, Depends(get_settings)]
 logger = logging.getLogger(__name__)
 
 _BOOKING_VERTICAL_DEFAULTS: dict[str, dict[str, Any]] = {
@@ -92,25 +95,6 @@ _BOOKING_VERTICAL_DEFAULTS: dict[str, dict[str, Any]] = {
         "faq_a": "Yes, both in-office and video consultations can be booked directly.",
     },
 }
-
-
-@lru_cache(maxsize=4)
-def _cached_auth_storage(database_url: str, sqlite_path: str) -> AuthStorage:
-    return AuthStorage(database_url=database_url, sqlite_path=sqlite_path)
-
-
-def get_auth_storage(settings: SettingsDep) -> AuthStorage:
-    db_url, sqlite_path = resolve_runtime_storage_args(settings)
-    store = _cached_auth_storage(db_url, sqlite_path)
-    if settings.bootstrap_superadmin_email and settings.bootstrap_superadmin_password:
-        store.ensure_bootstrap_superadmin(
-            settings.bootstrap_superadmin_email, settings.bootstrap_superadmin_password
-        )
-    return store
-
-
-get_auth_storage.cache_clear = _cached_auth_storage.cache_clear  # type: ignore[attr-defined]
-AuthStorageDep = Annotated[AuthStorage, Depends(get_auth_storage)]
 
 
 @dataclass
@@ -224,6 +208,17 @@ def require_superadmin(
     if ctx.user.global_role != "superadmin":
         raise HTTPException(status_code=403, detail="Superadmin access required.")
     return ctx
+
+
+def require_tenant_or_superadmin(
+    client_id: str | None,
+    settings: AppSettings,
+    ctx: SessionCtxDep,
+) -> None:
+    if client_id:
+        require_client_access(client_id, settings, ctx)
+    else:
+        require_superadmin(settings, ctx)
 
 
 def require_client_access(
@@ -881,6 +876,8 @@ def verify_mobile_otp_route(
 @router.patch("/api/v1/auth/account")
 def update_account(
     payload: AccountUpdateRequest,
+    request: Request,
+    response: Response,
     settings: SettingsDep,
     auth_store: AuthStorageDep,
     ctx: SessionCtxDep,
@@ -893,6 +890,13 @@ def update_account(
         ):
             raise HTTPException(status_code=400, detail="Current password is incorrect.")
         auth_store.update_password(ctx.user.id, payload.new_password)
+        auth_store.revoke_all_user_sessions(ctx.user.id)
+        new_token, _ = auth_store.create_session(
+            user_id=ctx.user.id,
+            ttl_hours=settings.auth_session_ttl_hours,
+            user_agent=request.headers.get("User-Agent", ""),
+        )
+        _set_session_cookie(response, new_token, settings)
     updated = auth_store.update_user_profile(
         ctx.user.id, full_name=payload.full_name, phone=payload.phone
     )
@@ -1083,6 +1087,9 @@ async def google_sso_callback(
         auth_store.upsert_membership(user_id=user.id, client_id=slug, role="client_owner")
         target = f"/onboarding?client_id={slug}"
     else:
+        if not info.get("email_verified"):
+            qs = urlencode({"auth_error": "Google email must be verified to sign in to an existing account."})
+            return RedirectResponse(url=f"/login?{qs}", status_code=302)
         if info.get("sub"):
             auth_store.link_google_sub(user.id, info["sub"])
         memberships = auth_store.list_memberships_for_user(user.id)
@@ -1136,6 +1143,23 @@ def update_client_member_role(
     ctx: SessionCtxDep,
 ) -> dict[str, Any]:
     _require_client_admin(client_id, settings, ctx)
+    members = auth_store.list_members_for_client(client_id)
+    target = next((m for m in members if m["id"] == membership_id), None)
+    if target is None:
+        raise HTTPException(status_code=404, detail="Team membership not found.")
+    if settings.auth_mode.lower() == "enforced" and ctx.user and ctx.user.global_role != "superadmin":
+        caller_role = next((m.role for m in ctx.memberships if m.client_id == client_id), None)
+        if (payload.role == "client_owner" or target["role"] == "client_owner") and caller_role != "client_owner":
+            raise HTTPException(
+                status_code=403,
+                detail="Only workspace owners can grant or modify owner memberships.",
+            )
+    if (
+        target["role"] == "client_owner"
+        and payload.role != "client_owner"
+        and sum(1 for m in members if m["role"] == "client_owner") <= 1
+    ):
+        raise HTTPException(status_code=409, detail="Cannot demote the last workspace owner.")
     updated = auth_store.update_member_role(client_id, membership_id, payload.role)
     if updated is None:
         raise HTTPException(status_code=404, detail="Team membership not found.")
@@ -1299,6 +1323,7 @@ async def accept_team_invite(
     response: Response,
     settings: SettingsDep,
     auth_store: AuthStorageDep,
+    ctx: SessionCtxDep,
 ) -> dict[str, Any]:
     invite = auth_store.get_invite(token)
     if (
@@ -1318,11 +1343,22 @@ async def accept_team_invite(
             full_name=payload.full_name,
             phone=norm_phone,
         )
-    auth_store.mark_email_verified(user.id)
+        auth_store.mark_email_verified(user.id)
+    else:
+        signed_in_as_invitee = ctx.user is not None and ctx.user.id == user.id
+        if not signed_in_as_invitee and (
+            not user.password_hash or not verify_password(payload.password, user.password_hash)
+        ):
+            raise HTTPException(
+                    status_code=401,
+                    detail="An account already exists for this email. Enter your existing password or sign in first to accept.",
+                )
+
+    if not auth_store.mark_invite_accepted(token):
+        raise HTTPException(status_code=409, detail="Invite link has already been accepted or revoked.")
     membership = auth_store.upsert_membership(
         user_id=user.id, client_id=invite.client_id, role=invite.role
     )
-    auth_store.mark_invite_accepted(token)
     auth_store.log_security_event(
         event_type="team.invite_accepted",
         client_id=invite.client_id,

@@ -1,7 +1,10 @@
 import React, { useEffect, useState } from 'react';
-import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { PortalShell } from '../components/PortalShell';
-import { apiFetch, AuthMeResponse, ClientConfig, VerticalType } from '../lib/api';
+import { ErrorBanner } from '../components/ui/StateViews';
+import { useAuth } from '../context/AuthContext';
+import { apiFetch, ClientConfig, VerticalType } from '../lib/api';
+import { sanitizeNextPath } from '../lib/navigation';
 
 const STEP_TITLES = [
   'Business & Hours',
@@ -13,6 +16,8 @@ const STEP_TITLES = [
 
 export function OnboardingWizardPage() {
   const navigate = useNavigate();
+  const location = useLocation();
+  const { authMe, loading: authLoading } = useAuth();
   const [searchParams] = useSearchParams();
   const [clientId, setClientId] = useState(searchParams.get('client_id') || '');
   const [step, setStep] = useState(0);
@@ -49,54 +54,54 @@ export function OnboardingWizardPage() {
   const [smsEnabled, setSmsEnabled] = useState(true);
 
   useEffect(() => {
-    apiFetch<AuthMeResponse>('/api/v1/auth/me')
-      .then((me) => {
-        if (me.auth_mode === 'enforced' && !me.authenticated) {
-          navigate('/login?next=/onboarding');
-          return;
+    if (authLoading || !authMe) return;
+    const nextEncoded = encodeURIComponent(`${location.pathname}${location.search}`);
+    if (authMe.auth_mode === 'enforced' && !authMe.authenticated) {
+      navigate(`/login?next=${nextEncoded}`);
+      return;
+    }
+    if (authMe.user && authMe.user.global_role !== 'superadmin' && !authMe.user.phone_verified) {
+      navigate(`/verify-mobile?next=${nextEncoded}`);
+      return;
+    }
+    const targetId = searchParams.get('client_id') || authMe.user?.default_client_id || '';
+    if (!targetId) {
+      setErrorMsg('No workspace found yet. Please create an account to initialize your workspace.');
+      return;
+    }
+    setClientId(targetId);
+    apiFetch<ClientConfig>(`/api/v1/clients/${encodeURIComponent(targetId)}/config`)
+      .then((cfg) => {
+        setAgencyName(cfg.agency.name);
+        setCity(cfg.agency.city);
+        setVertical(cfg.vertical);
+        setWeekdays(cfg.agency.operating_hours.weekdays);
+        setWeekends(cfg.agency.operating_hours.weekends);
+        setRmName(cfg.agency.failover_agent_name);
+        setRmPhone(cfg.agency.failover_agent_phone);
+        setLanguage(cfg.voice_pipeline.stt_language);
+        setVoice(cfg.voice_pipeline.tts_voice);
+        setMinBudget(cfg.qualification.min_budget_inr);
+        setLocalitiesCsv(cfg.qualification.target_localities.join(', '));
+        setDurationMins(cfg.integrations.visit_duration_minutes);
+        setStartHour(cfg.integrations.slot_window_start_hour);
+        setEndHour(cfg.integrations.slot_window_end_hour);
+        setWhatsappEnabled(cfg.integrations.whatsapp_enabled);
+        setSmsEnabled(cfg.integrations.sms_enabled);
+        if (cfg.inventory[0]) {
+          setItemName(cfg.inventory[0].name);
+          setItemLocality(cfg.inventory[0].locality);
+          setItemPrice(cfg.inventory[0].price_band_inr);
         }
-        if (me.user && me.user.global_role !== 'superadmin' && !me.user.phone_verified) {
-          navigate('/verify-mobile?next=/onboarding');
-          return;
+        if (cfg.faqs[0]) {
+          setFaqQuestion(cfg.faqs[0].question);
+          setFaqAnswer(cfg.faqs[0].answer);
         }
-        const targetId = searchParams.get('client_id') || me.user?.default_client_id || '';
-        if (!targetId) {
-          setErrorMsg('No workspace found yet. Please create an account to initialize your workspace.');
-          return;
-        }
-        setClientId(targetId);
-        return apiFetch<ClientConfig>(`/api/v1/clients/${encodeURIComponent(targetId)}/config`)
-          .then((cfg) => {
-            setAgencyName(cfg.agency.name);
-            setCity(cfg.agency.city);
-            setVertical(cfg.vertical);
-            setWeekdays(cfg.agency.operating_hours.weekdays);
-            setWeekends(cfg.agency.operating_hours.weekends);
-            setRmName(cfg.agency.failover_agent_name);
-            setRmPhone(cfg.agency.failover_agent_phone);
-            setLanguage(cfg.voice_pipeline.stt_language);
-            setVoice(cfg.voice_pipeline.tts_voice);
-            setMinBudget(cfg.qualification.min_budget_inr);
-            setLocalitiesCsv(cfg.qualification.target_localities.join(', '));
-            setDurationMins(cfg.integrations.visit_duration_minutes);
-            setStartHour(cfg.integrations.slot_window_start_hour);
-            setEndHour(cfg.integrations.slot_window_end_hour);
-            setWhatsappEnabled(cfg.integrations.whatsapp_enabled);
-            setSmsEnabled(cfg.integrations.sms_enabled);
-            if (cfg.inventory[0]) {
-              setItemName(cfg.inventory[0].name);
-              setItemLocality(cfg.inventory[0].locality);
-              setItemPrice(cfg.inventory[0].price_band_inr);
-            }
-            if (cfg.faqs[0]) {
-              setFaqQuestion(cfg.faqs[0].question);
-              setFaqAnswer(cfg.faqs[0].answer);
-            }
-          })
-          .catch(() => {});
       })
-      .catch(() => {});
-  }, [navigate, searchParams]);
+      .catch((err) => {
+        setErrorMsg(err instanceof Error ? err.message : 'Unable to load workspace settings.');
+      });
+  }, [authLoading, authMe, location.pathname, location.search, navigate, searchParams]);
 
   const handleComplete = async () => {
     setSaving(true);
@@ -146,7 +151,7 @@ export function OnboardingWizardPage() {
           body: JSON.stringify(payload),
         }
       );
-      navigate(res.redirect_to);
+      navigate(sanitizeNextPath(res.redirect_to, `/client/${encodeURIComponent(clientId)}`));
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to save workspace setup.');
     } finally {
@@ -163,7 +168,7 @@ export function OnboardingWizardPage() {
         <div className="flex flex-wrap items-center gap-2">
           <Link
             to={clientId ? `/agent-builder/${encodeURIComponent(clientId)}` : '/agent-builder'}
-            className="h-9 px-4 rounded-xl bg-sr-indigo-600 hover:bg-sr-indigo-500 flex items-center text-xs font-medium text-white"
+            className="h-9 px-4 rounded-xl bg-sr-indigo-700 hover:bg-sr-indigo-800 flex items-center text-xs font-medium text-white"
           >
             Prompt-to-Agent Studio →
           </Link>
@@ -212,11 +217,7 @@ export function OnboardingWizardPage() {
           ))}
         </div>
 
-        {errorMsg && (
-          <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-700">
-            {errorMsg}
-          </div>
-        )}
+        {errorMsg && <ErrorBanner message={errorMsg} onDismiss={() => setErrorMsg(null)} />}
 
         <div className="rounded-2xl border border-[#e4e6ef] bg-white p-6 space-y-4 text-xs">
           {step === 0 && (
@@ -369,7 +370,7 @@ export function OnboardingWizardPage() {
               <button
                 type="button"
                 onClick={() => setStep((s) => Math.min(STEP_TITLES.length - 1, s + 1))}
-                className="h-9 px-4 rounded-lg bg-sr-indigo-600 hover:bg-sr-indigo-500 text-white font-medium cursor-pointer"
+                className="h-9 px-4 rounded-lg bg-sr-indigo-700 hover:bg-sr-indigo-800 text-white font-medium cursor-pointer"
               >
                 Continue →
               </button>
@@ -378,7 +379,7 @@ export function OnboardingWizardPage() {
                 type="button"
                 disabled={saving}
                 onClick={handleComplete}
-                className="h-9 px-5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-semibold cursor-pointer"
+                className="h-9 px-5 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white font-semibold cursor-pointer"
               >
                 {saving ? 'Saving Workspace…' : 'Launch Receptionist & Open Portal →'}
               </button>

@@ -987,20 +987,30 @@ class AuthStorage:
                 return self._row_to_invite(r, is_sqlite=True) if r else None
         return self._invites.get(token)
 
-    def mark_invite_accepted(self, token: str) -> None:
+    def mark_invite_accepted(self, token: str) -> bool:
         now = datetime.now(UTC)
         if self.is_postgres_enabled:
             with pg_connection(self._database_url, tenant_id="*") as conn, conn.cursor() as cur:
-                cur.execute("UPDATE team_invites SET accepted_at = %s WHERE token = %s", (now, token))
+                cur.execute(
+                    "UPDATE team_invites SET accepted_at = %s WHERE token = %s AND accepted_at IS NULL AND revoked_at IS NULL",
+                    (now, token),
+                )
+                updated = (cur.rowcount or 0) > 0
                 conn.commit()
-            return
+                return updated
         if self.is_sqlite_enabled:
             with self._sqlite_conn() as conn:
-                conn.execute("UPDATE team_invites SET accepted_at = ? WHERE token = ?", (now.isoformat(), token))
+                cur = conn.execute(
+                    "UPDATE team_invites SET accepted_at = ? WHERE token = ? AND accepted_at IS NULL AND revoked_at IS NULL",
+                    (now.isoformat(), token),
+                )
                 conn.commit()
-            return
-        if token in self._invites:
-            self._invites[token].accepted_at = now
+                return (cur.rowcount or 0) > 0
+        inv = self._invites.get(token)
+        if inv is None or inv.accepted_at is not None or inv.revoked_at is not None:
+            return False
+        inv.accepted_at = now
+        return True
 
     def ensure_bootstrap_superadmin(self, email: str, password: str) -> UserRecord | None:
         if not email.strip() or not password:

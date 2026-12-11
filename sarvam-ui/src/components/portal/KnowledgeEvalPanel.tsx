@@ -4,6 +4,7 @@ import {
   KnowledgeDocumentItem,
   operationsApi,
 } from '../../lib/operationsApi';
+import { ErrorBanner } from '../ui/StateViews';
 
 interface Props {
   clientId: string;
@@ -20,14 +21,22 @@ export function KnowledgeEvalPanel({ clientId, onNotify }: Props) {
   const [editTitle, setEditTitle] = useState('');
   const [editContent, setEditContent] = useState('');
   const [busy, setBusy] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const loadAll = useCallback(async () => {
-    const [dRes, eRes] = await Promise.all([
-      operationsApi.listKnowledgeDocs(clientId).catch(() => []),
-      operationsApi.listEvaluations(clientId).catch(() => []),
-    ]);
-    setDocs(dRes);
-    setEvals(eRes);
+    setLoadError(null);
+    try {
+      const [dRes, eRes] = await Promise.all([
+        operationsApi.listKnowledgeDocs(clientId),
+        operationsApi.listEvaluations(clientId),
+      ]);
+      setDocs(dRes);
+      setEvals(eRes);
+    } catch (err) {
+      setLoadError(
+        err instanceof Error ? err.message : 'Unable to load knowledge base and evaluations.'
+      );
+    }
   }, [clientId]);
 
   useEffect(() => {
@@ -123,6 +132,7 @@ export function KnowledgeEvalPanel({ clientId, onNotify }: Props) {
 
   return (
     <div className="space-y-6">
+      {loadError && <ErrorBanner message={loadError} onRetry={loadAll} />}
       {/* Phase 10 Evidence-First Knowledge */}
       <div className="rounded-xl border border-[#e4e6ef] bg-white p-5 space-y-4">
         <div>
@@ -167,7 +177,7 @@ export function KnowledgeEvalPanel({ clientId, onNotify }: Props) {
           <button
             type="submit"
             disabled={busy}
-            className="h-8 px-3.5 rounded-lg bg-sr-indigo-600 text-white font-medium cursor-pointer disabled:opacity-60"
+            className="h-8 px-3.5 rounded-lg bg-sr-indigo-700 hover:bg-sr-indigo-800 text-white font-medium cursor-pointer disabled:opacity-60"
           >
             Save Draft Version
           </button>
@@ -201,7 +211,7 @@ export function KnowledgeEvalPanel({ clientId, onNotify }: Props) {
                         type="button"
                         disabled={busy}
                         onClick={() => handleApprove(d.id)}
-                        className="px-2.5 py-1 rounded bg-emerald-600 text-white text-[11px] cursor-pointer"
+                        className="px-2.5 py-1 rounded bg-emerald-700 hover:bg-emerald-800 text-white text-[11px] cursor-pointer"
                       >
                         Approve
                       </button>
@@ -251,7 +261,7 @@ export function KnowledgeEvalPanel({ clientId, onNotify }: Props) {
                         <button
                           type="button"
                           onClick={() => handleSaveDocEdit(editingDocId)}
-                          className="h-7 px-3 rounded bg-sr-indigo-600 text-white text-[11px] cursor-pointer"
+                          className="h-7 px-3 rounded bg-sr-indigo-700 hover:bg-sr-indigo-800 text-white text-[11px] cursor-pointer"
                         >
                           Save Changes
                         </button>
@@ -294,7 +304,7 @@ export function KnowledgeEvalPanel({ clientId, onNotify }: Props) {
             type="button"
             disabled={busy}
             onClick={handleRunEval}
-            className="h-8 px-3.5 rounded-lg bg-sr-indigo-600 hover:bg-sr-indigo-500 text-white text-xs font-medium cursor-pointer disabled:opacity-60"
+            className="h-8 px-3.5 rounded-lg bg-sr-indigo-700 hover:bg-sr-indigo-800 text-white text-xs font-medium cursor-pointer disabled:opacity-60"
           >
             Run Synthetic Twin Eval
           </button>

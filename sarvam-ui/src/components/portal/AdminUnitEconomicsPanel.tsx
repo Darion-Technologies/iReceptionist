@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
+import { localDateIso } from '../../lib/navigation';
 import {
   AdminUnitEconomicsResponse,
   operationsApi,
@@ -48,7 +49,7 @@ export function AdminUnitEconomicsPanel({ mode, onNotify }: Props) {
 
   const handleRecordCost = async (e: React.FormEvent) => {
     e.preventDefault();
-    const today = new Date().toISOString().slice(0, 10);
+    const today = localDateIso();
     try {
       await operationsApi.recordCost({
         client_id: costClient.trim() || '*',
@@ -98,7 +99,7 @@ export function AdminUnitEconomicsPanel({ mode, onNotify }: Props) {
           <button
             type="button"
             onClick={handleGlobalSweep}
-            className="h-8 px-3.5 rounded-lg bg-sr-indigo-600 hover:bg-sr-indigo-500 text-white text-xs font-medium cursor-pointer"
+            className="h-8 px-3.5 rounded-lg bg-sr-indigo-700 hover:bg-sr-indigo-800 text-white text-xs font-medium cursor-pointer"
           >
             Run Global Recovery Sweep
           </button>
@@ -241,7 +242,7 @@ export function AdminUnitEconomicsPanel({ mode, onNotify }: Props) {
               />
               <button
                 type="submit"
-                className="h-8 px-3 rounded-lg bg-sr-indigo-600 text-white font-medium cursor-pointer"
+                className="h-8 px-3 rounded-lg bg-sr-indigo-700 hover:bg-sr-indigo-800 text-white font-medium cursor-pointer"
               >
                 Record Cost
               </button>

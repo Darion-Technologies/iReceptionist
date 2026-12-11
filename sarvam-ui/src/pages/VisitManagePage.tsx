@@ -7,8 +7,10 @@ import {
   CalendarSlotItem,
   ClientSlotsResponse,
   formatSlotTime,
+  safeHref,
   SingleBookingDetailResponse,
 } from '../lib/api';
+import { localTomorrowIso } from '../lib/navigation';
 
 function downloadIcsInvite(detail: SingleBookingDetailResponse) {
   const b = detail.booking;
@@ -46,14 +48,13 @@ export function VisitManagePage() {
   const [detail, setDetail] = useState<SingleBookingDetailResponse | null>(null);
   const [isFallback, setIsFallback] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
   // Reschedule state
   const [reschedOpen, setReschedOpen] = useState(false);
-  const [reschedDate, setReschedDate] = useState(() =>
-    new Date(Date.now() + 86400000).toISOString().slice(0, 10)
-  );
+  const [reschedDate, setReschedDate] = useState(() => localTomorrowIso());
   const [slots, setSlots] = useState<CalendarSlotItem[]>([]);
   const [selectedSlot, setSelectedSlot] = useState('11:30');
 
@@ -115,7 +116,9 @@ export function VisitManagePage() {
 
   const handleReschedule = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!detail) return;
+    if (!detail || busy) return;
+    setBusy(true);
+    setErrorMsg(null);
     const newIso = `${reschedDate}T${selectedSlot}:00`;
     try {
       await apiFetch(
@@ -130,11 +133,15 @@ export function VisitManagePage() {
       setToast(`Rescheduled to ${reschedDate} at ${selectedSlot}. Calendar updated.`);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to reschedule slot.');
+    } finally {
+      setBusy(false);
     }
   };
 
   const handleCancel = async () => {
-    if (!detail) return;
+    if (!detail || busy) return;
+    setBusy(true);
+    setErrorMsg(null);
     try {
       await apiFetch(
         `/api/v1/bookings/${encodeURIComponent(detail.booking.id)}${authQuerySuffix()}`,
@@ -147,6 +154,8 @@ export function VisitManagePage() {
       setToast('Visit cancelled and removed from Google Calendar.');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Cancel failed.');
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -194,9 +203,10 @@ export function VisitManagePage() {
           />
           <button
             type="submit"
-            className="w-full h-10 rounded-xl bg-sr-indigo-600 hover:bg-sr-indigo-500 text-white font-semibold cursor-pointer"
+            disabled={loading}
+            className="w-full h-10 rounded-xl bg-sr-indigo-700 hover:bg-sr-indigo-800 disabled:opacity-60 text-white font-semibold cursor-pointer"
           >
-            Unlock Visit Itinerary
+            {loading ? 'Verifying…' : 'Unlock Visit Itinerary'}
           </button>
         </form>
       )}
@@ -234,9 +244,9 @@ export function VisitManagePage() {
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
-                {b.calendar_link && (
+                {b.calendar_link && safeHref(b.calendar_link) !== '#' && (
                   <a
-                    href={b.calendar_link}
+                    href={safeHref(b.calendar_link)}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="h-9 px-3.5 rounded-lg border border-[#dcdfe9] hover:bg-[#f4f5f8] text-xs font-medium text-tx inline-flex items-center"
@@ -296,10 +306,11 @@ export function VisitManagePage() {
                 </GlowButton>
                 <button
                   type="button"
+                  disabled={busy}
                   onClick={handleCancel}
-                  className="h-9 px-4 rounded-full border border-red-200 text-red-700 hover:bg-red-50 text-xs font-medium cursor-pointer"
+                  className="h-9 px-4 rounded-full border border-red-200 text-red-700 hover:bg-red-50 disabled:opacity-60 text-xs font-medium cursor-pointer"
                 >
-                  Cancel Visit
+                  {busy ? 'Cancelling…' : 'Cancel Visit'}
                 </button>
               </div>
             )}
@@ -337,7 +348,7 @@ export function VisitManagePage() {
                           !s.available
                             ? 'bg-[#f4f5f8] text-tx-tertiary border-[#e4e6ef] line-through cursor-not-allowed'
                             : selectedSlot === s.time_hhmm
-                            ? 'bg-sr-indigo-600 text-white border-sr-indigo-600 cursor-pointer'
+                            ? 'bg-sr-indigo-700 text-white border-sr-indigo-700 cursor-pointer'
                             : 'bg-white border-[#dcdfe9] text-tx hover:bg-[#fafbfe] cursor-pointer'
                         }`}
                       >
@@ -351,7 +362,7 @@ export function VisitManagePage() {
                         onClick={() => setSelectedSlot(hhmm)}
                         className={`py-2 rounded-lg border text-xs font-medium cursor-pointer ${
                           selectedSlot === hhmm
-                            ? 'bg-sr-indigo-600 text-white border-sr-indigo-600'
+                            ? 'bg-sr-indigo-700 text-white border-sr-indigo-700'
                             : 'bg-white border-[#dcdfe9] text-tx'
                         }`}
                       >
@@ -360,9 +371,13 @@ export function VisitManagePage() {
                     ))}
               </div>
 
-              <GlowButton type="submit" variant="primary" className="w-full !text-xs !min-h-[40px]">
-                Confirm Reschedule to {reschedDate} at {selectedSlot}
-              </GlowButton>
+              <button
+                type="submit"
+                disabled={busy}
+                className="w-full h-10 rounded-full bg-sr-slate hover:opacity-90 disabled:opacity-60 text-white text-xs font-medium cursor-pointer"
+              >
+                {busy ? 'Rescheduling…' : `Confirm Reschedule to ${reschedDate} at ${selectedSlot}`}
+              </button>
             </form>
           )}
         </div>

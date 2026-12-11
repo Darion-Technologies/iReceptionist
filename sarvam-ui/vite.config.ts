@@ -9,6 +9,15 @@ export default defineConfig({
     globals: true,
     setupFiles: './src/testSetup.ts',
   },
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          'vendor-react': ['react', 'react-dom', 'react-router-dom'],
+        },
+      },
+    },
+  },
   server: {
     proxy: {
       '/api': 'http://127.0.0.1:8000',

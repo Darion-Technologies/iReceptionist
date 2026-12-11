@@ -34,25 +34,56 @@ function loadCashfreeSdk(): Promise<void> {
   }
   if (!sdkLoadPromise) {
     sdkLoadPromise = new Promise<void>((resolve, reject) => {
+      const fail = (message: string) => {
+        sdkLoadPromise = null;
+        reject(new Error(message));
+      };
+
       const existing = document.querySelector<HTMLScriptElement>(
         `script[src="${CASHFREE_SDK_URL}"]`
       );
       if (existing) {
-        existing.addEventListener('load', () => resolve(), { once: true });
-        existing.addEventListener(
-          'error',
-          () => reject(new Error('Unable to load Cashfree Checkout SDK.')),
-          { once: true }
-        );
-        return;
+        if (existing.dataset.cashfreeLoaded === 'true') {
+          if (typeof window.Cashfree === 'function') {
+            resolve();
+          } else {
+            fail('Cashfree Checkout SDK loaded without initializing.');
+          }
+          return;
+        }
+        if (existing.dataset.cashfreeError === 'true') {
+          existing.remove();
+        } else {
+          existing.addEventListener(
+            'load',
+            () => {
+              existing.dataset.cashfreeLoaded = 'true';
+              resolve();
+            },
+            { once: true }
+          );
+          existing.addEventListener(
+            'error',
+            () => {
+              existing.dataset.cashfreeError = 'true';
+              fail('Unable to load Cashfree Checkout SDK.');
+            },
+            { once: true }
+          );
+          return;
+        }
       }
+
       const script = document.createElement('script');
       script.src = CASHFREE_SDK_URL;
       script.async = true;
-      script.onload = () => resolve();
+      script.onload = () => {
+        script.dataset.cashfreeLoaded = 'true';
+        resolve();
+      };
       script.onerror = () => {
-        sdkLoadPromise = null;
-        reject(new Error('Unable to load Cashfree Checkout SDK.'));
+        script.dataset.cashfreeError = 'true';
+        fail('Unable to load Cashfree Checkout SDK.');
       };
       document.head.appendChild(script);
     });

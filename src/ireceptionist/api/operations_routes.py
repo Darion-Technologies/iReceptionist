@@ -17,14 +17,15 @@ from ireceptionist.api.auth_routes import (
     require_superadmin,
 )
 from ireceptionist.api.deps import (
+    BillingStorageDep,
     OperationsStorageDep,
     StorageDep,
+    SupportStorageDep,
 )
 from ireceptionist.api.deps import (
     get_operations_storage as get_operations_storage,  # noqa: PLC0414
 )
 from ireceptionist.api.rate_limit import get_client_ip
-from ireceptionist.api.support_routes import SupportStorageDep
 from ireceptionist.config import (
     ClientConfigNotFoundError,
     list_client_configs,
@@ -50,7 +51,6 @@ from ireceptionist.operations.policies import (
     EvidenceSource,
     OutcomeStage,
 )
-from ireceptionist.settings import resolve_runtime_storage_args
 
 router = APIRouter()
 
@@ -372,6 +372,7 @@ def get_client_business_intelligence(
     storage: StorageDep,
     support: SupportStorageDep,
     ops: OperationsStorageDep,
+    billing: BillingStorageDep,
     ctx: SessionCtxDep,
 ) -> dict[str, Any]:
     """Phase 21: Evidence-backed business outcome metrics and actionable management briefing."""
@@ -387,12 +388,7 @@ def get_client_business_intelligence(
     tickets = support.list_tickets(client_id=client_id, limit=200)
     opps = ops.list_opportunities(client_id, limit=200)
     funnel = ops.compute_conversion_funnel(client_id)
-
-    db_url, sqlite_path = resolve_runtime_storage_args(settings)
-    from ireceptionist.integrations.billing_storage import BillingStorage
-
-    billing_store = BillingStorage(database_url=db_url, sqlite_path=sqlite_path)
-    usage = billing_store.get_client_usage_summary(client_id)["usage"]
+    usage = billing.get_client_usage_summary(client_id)["usage"]
 
     missed_calls = [c for c in calls if c.status.lower() in {"missed", "failed", "busy", "no_answer"}]
     answered_calls = len(calls) - len(missed_calls)

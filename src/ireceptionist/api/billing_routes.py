@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 from dataclasses import asdict
 from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal
-from functools import lru_cache
-from typing import Annotated, Any, Literal
+from typing import Any, Literal
 
+import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
@@ -21,7 +22,13 @@ from ireceptionist.api.auth_routes import (
     require_client_access,
     require_superadmin,
 )
+from ireceptionist.api.deps import (
+    BillingStorageDep as BillingStorageDep,  # noqa: PLC0414
+)
 from ireceptionist.api.deps import OperationsStorageDep, StorageDep
+from ireceptionist.api.deps import (
+    get_billing_storage as get_billing_storage,  # noqa: PLC0414
+)
 from ireceptionist.config import (
     ClientConfigNotFoundError,
     list_client_configs,
@@ -54,25 +61,7 @@ from ireceptionist.integrations.cashfree_client import (
     verify_cashfree_signature,
 )
 from ireceptionist.integrations.messaging import MessagingDispatcher
-from ireceptionist.settings import (
-    AppSettings,
-    get_settings,
-    resolve_runtime_storage_args,
-)
-
-
-@lru_cache(maxsize=4)
-def _cached_billing_storage(database_url: str, sqlite_path: str) -> BillingStorage:
-    return BillingStorage(database_url=database_url, sqlite_path=sqlite_path)
-
-
-def get_billing_storage(settings: Annotated[AppSettings, Depends(get_settings)]) -> BillingStorage:
-    db_url, sqlite_path = resolve_runtime_storage_args(settings)
-    return _cached_billing_storage(db_url, sqlite_path)
-
-
-get_billing_storage.cache_clear = _cached_billing_storage.cache_clear  # type: ignore[attr-defined]
-BillingStorageDep = Annotated[BillingStorage, Depends(get_billing_storage)]
+from ireceptionist.settings import AppSettings, get_settings  # noqa: F401
 
 
 class SubscriptionUpdateRequest(BaseModel):
@@ -481,9 +470,6 @@ def _activate_paid_cashfree_order(
     existing_inv = (
         billing.get_invoice_by_cashfree_order_id(order_id) if order_id else None
     )
-    if existing_inv is None:
-        existing_invs = billing.list_invoices(client_id=client_id, limit=5)
-        existing_inv = next((i for i in existing_invs if i.status == "issued"), None)
 
     raw_plan = (existing_inv.plan_code if existing_inv else "") or fallback_plan_code
     raw_cycle = (existing_inv.billing_cycle if existing_inv else "") or fallback_billing_cycle
@@ -592,7 +578,10 @@ async def start_billing_checkout(
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
-    is_sandbox = checkout["mode"] == "sandbox"
+    is_sandbox = (
+        checkout["mode"] == "sandbox"
+        and settings.app_env.lower() in ("test", "development")
+    )
     if is_sandbox:
         sub = billing.update_subscription(
             client_id,
@@ -864,6 +853,13 @@ async def cashfree_webhook(
             secret_key=secret,
         ):
             raise HTTPException(status_code=401, detail="Invalid Cashfree webhook signature.")
+        try:
+            ts_num = float(ts.strip())
+            ts_sec = ts_num / 1000.0 if ts_num > 1e12 else ts_num
+        except ValueError as exc:
+            raise HTTPException(status_code=401, detail="Invalid Cashfree webhook timestamp.") from exc
+        if abs(time.time() - ts_sec) > 300:
+            raise HTTPException(status_code=401, detail="Stale Cashfree webhook timestamp.")
 
     try:
         event_data = json.loads(body_bytes.decode("utf-8") or "{}")
@@ -890,14 +886,9 @@ async def cashfree_webhook(
     if not target_client:
         return {"received": True, "ignored": True, "reason": "unknown_tenant"}
 
-    idem_header = request.headers.get("x-idempotency-key", "").strip()
     payment_id = str(payment_entity.get("cf_payment_id") or payment_entity.get("payment_id") or "")
     body_digest = hashlib.sha256(body_bytes).hexdigest()[:24]
-    wh_key = (
-        f"cf:{idem_header}"
-        if idem_header
-        else f"cf:{event_type}:{order_id or sub_id}:{payment_id or body_digest}"
-    )
+    wh_key = f"cf:{event_type}:{order_id or sub_id}:{payment_id or body_digest}"
     if not billing.record_webhook_event_once(
         provider="cashfree", idempotency_key=wh_key, event_name=event_type
     ):
@@ -922,7 +913,13 @@ async def cashfree_webhook(
             }
         verified_payment_ref = payment_id or (f"cf_order:{order_id}" if order_id else "")
         if event_type == "PAYMENT_SUCCESS_WEBHOOK" and order_id and is_cashfree_configured(settings):
-            order_info = await fetch_cashfree_order(order_id=order_id, settings=settings)
+            try:
+                order_info = await fetch_cashfree_order(order_id=order_id, settings=settings)
+            except httpx.HTTPError as exc:
+                raise HTTPException(
+                    status_code=502,
+                    detail="Failed to verify order status with Cashfree.",
+                ) from exc
             if str(order_info.get("order_status") or "").upper() != "PAID":
                 return {
                     "received": True,
@@ -931,6 +928,29 @@ async def cashfree_webhook(
                     "ignored": True,
                     "reason": "order_not_paid",
                 }
+            remote_tags = order_info.get("order_tags") or {}
+            remote_client = str(remote_tags.get("client_id") or "")
+            if remote_client and remote_client != target_client:
+                return {
+                    "received": True,
+                    "event": event_type,
+                    "client_id": target_client,
+                    "ignored": True,
+                    "reason": "tenant_mismatch",
+                }
+            if inv is not None and order_info.get("order_amount") is not None:
+                try:
+                    paid_amount = float(order_info["order_amount"])
+                except (TypeError, ValueError):
+                    paid_amount = -1.0
+                if abs(paid_amount - float(inv.total_inr)) > 0.01:
+                    return {
+                        "received": True,
+                        "event": event_type,
+                        "client_id": target_client,
+                        "ignored": True,
+                        "reason": "amount_mismatch",
+                    }
             verified_payment_ref = str(order_info.get("cf_payment_id") or verified_payment_ref)
 
         _activate_paid_cashfree_order(

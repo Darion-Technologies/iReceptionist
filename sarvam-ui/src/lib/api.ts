@@ -50,6 +50,7 @@ export interface ClientConfig {
   integrations: {
     google_calendar_id: string;
     google_credentials_file?: string;
+    telephony_did?: string;
     visit_duration_minutes: number;
     slot_window_start_hour: number;
     slot_window_end_hour: number;
@@ -455,13 +456,17 @@ export interface AdminSupportResponse {
 }
 
 export async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
+  const headers = new Headers(init?.headers);
+  if (!headers.has('Content-Type') && !(init?.body instanceof FormData)) {
+    headers.set('Content-Type', 'application/json');
+  }
   const res = await fetch(url, {
     credentials: 'same-origin',
-    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
     ...init,
+    headers,
   });
   if (!res.ok) {
-    const raw = await res.text();
+    const raw = typeof res.text === 'function' ? await res.text() : '';
     let friendly = raw || `HTTP ${res.status}`;
     try {
       const parsed = JSON.parse(raw);
@@ -478,7 +483,42 @@ export async function apiFetch<T>(url: string, init?: RequestInit): Promise<T> {
     }
     throw new Error(friendly);
   }
+  if (res.status === 204 || res.status === 205) {
+    return undefined as T;
+  }
+  if (typeof res.text === 'function') {
+    const raw = await res.text();
+    if (!raw || !raw.trim()) {
+      return undefined as T;
+    }
+    return JSON.parse(raw) as T;
+  }
   return (await res.json()) as T;
+}
+
+/**
+ * Restricts dynamic href attributes to safe protocols (/, https:, http:, upi:).
+ */
+export function safeHref(url: string | null | undefined, fallback = '#'): string {
+  const trimmed = (url ?? '').trim();
+  if (!trimmed || /[\x00-\x1f\x7f]/.test(trimmed)) return fallback;
+  if (trimmed.startsWith('/')) {
+    if (trimmed.startsWith('//') || trimmed.startsWith('/\\')) return fallback;
+    return trimmed;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (
+      parsed.protocol === 'https:' ||
+      parsed.protocol === 'http:' ||
+      parsed.protocol === 'upi:'
+    ) {
+      return trimmed;
+    }
+  } catch {
+    return fallback;
+  }
+  return fallback;
 }
 
 export function formatSlotTime(iso: string, timeZone = 'Asia/Kolkata'): string {

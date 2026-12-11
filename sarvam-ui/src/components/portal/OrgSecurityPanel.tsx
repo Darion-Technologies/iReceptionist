@@ -6,6 +6,7 @@ import {
   operationsApi,
   SecurityAuditItem,
 } from '../../lib/operationsApi';
+import { ErrorBanner } from '../ui/StateViews';
 
 interface Props {
   clientId: string;
@@ -25,18 +26,27 @@ export function OrgSecurityPanel({ clientId, onNotify }: Props) {
   const [deptName, setDeptName] = useState('');
   const [deptBranchId, setDeptBranchId] = useState('');
   const [deptPhone, setDeptPhone] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const loadOrgSecurity = useCallback(async () => {
-    const [bRes, dRes, iRes, aRes] = await Promise.all([
-      operationsApi.listBranches(clientId).catch(() => []),
-      operationsApi.listDepartments(clientId).catch(() => []),
-      operationsApi.listInvites(clientId).catch(() => []),
-      operationsApi.listClientAuditLogs(clientId).catch(() => []),
-    ]);
-    setBranches(bRes);
-    setDepartments(dRes);
-    setInvites(iRes);
-    setAuditLogs(aRes);
+    setLoadError(null);
+    try {
+      const [bRes, dRes, iRes, aRes] = await Promise.all([
+        operationsApi.listBranches(clientId),
+        operationsApi.listDepartments(clientId),
+        operationsApi.listInvites(clientId),
+        operationsApi.listClientAuditLogs(clientId),
+      ]);
+      setBranches(bRes);
+      setDepartments(dRes);
+      setInvites(iRes);
+      setAuditLogs(aRes);
+    } catch (err) {
+      setLoadError(
+        err instanceof Error ? err.message : 'Unable to load organization & security settings.'
+      );
+    }
   }, [clientId]);
 
   useEffect(() => {
@@ -45,6 +55,8 @@ export function OrgSecurityPanel({ clientId, onNotify }: Props) {
 
   const handleAddBranch = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (busy) return;
+    setBusy(true);
     try {
       await operationsApi.createBranch(clientId, {
         name: branchName,
@@ -58,11 +70,15 @@ export function OrgSecurityPanel({ clientId, onNotify }: Props) {
       await loadOrgSecurity();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Unable to create branch.');
+    } finally {
+      setBusy(false);
     }
   };
 
   const handleAddDepartment = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (busy) return;
+    setBusy(true);
     try {
       await operationsApi.createDepartment(clientId, {
         name: deptName,
@@ -75,41 +91,56 @@ export function OrgSecurityPanel({ clientId, onNotify }: Props) {
       await loadOrgSecurity();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Unable to create department.');
+    } finally {
+      setBusy(false);
     }
   };
 
   const handleRevokeInvite = async (token: string) => {
+    if (busy) return;
+    setBusy(true);
     try {
       await operationsApi.revokeInvite(clientId, token);
       onNotify('Invite revoked.');
       await loadOrgSecurity();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Unable to revoke invite.');
+    } finally {
+      setBusy(false);
     }
   };
 
   const handleDeleteBranch = async (branchId: string) => {
+    if (busy) return;
+    setBusy(true);
     try {
       await operationsApi.deleteBranch(clientId, branchId);
       onNotify('Branch deleted.');
       await loadOrgSecurity();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Unable to delete branch.');
+    } finally {
+      setBusy(false);
     }
   };
 
   const handleDeleteDepartment = async (deptId: string) => {
+    if (busy) return;
+    setBusy(true);
     try {
       await operationsApi.deleteDepartment(clientId, deptId);
       onNotify('Department deleted.');
       await loadOrgSecurity();
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Unable to delete department.');
+    } finally {
+      setBusy(false);
     }
   };
 
   return (
     <div className="space-y-6">
+      {loadError && <ErrorBanner message={loadError} onRetry={loadOrgSecurity} />}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
         {/* Branches */}
         <div className="rounded-xl border border-[#e4e6ef] bg-white p-5 space-y-4">
@@ -140,7 +171,8 @@ export function OrgSecurityPanel({ clientId, onNotify }: Props) {
               />
               <button
                 type="submit"
-                className="h-8 px-3 rounded-lg bg-sr-indigo-600 text-white font-medium cursor-pointer shrink-0"
+                disabled={busy}
+                className="h-8 px-3 rounded-lg bg-sr-indigo-700 hover:bg-sr-indigo-800 disabled:opacity-60 text-white font-medium cursor-pointer shrink-0"
               >
                 Add
               </button>
@@ -200,7 +232,8 @@ export function OrgSecurityPanel({ clientId, onNotify }: Props) {
               />
               <button
                 type="submit"
-                className="h-8 px-3 rounded-lg bg-sr-indigo-600 text-white font-medium cursor-pointer shrink-0"
+                disabled={busy}
+                className="h-8 px-3 rounded-lg bg-sr-indigo-700 hover:bg-sr-indigo-800 disabled:opacity-60 text-white font-medium cursor-pointer shrink-0"
               >
                 Add
               </button>

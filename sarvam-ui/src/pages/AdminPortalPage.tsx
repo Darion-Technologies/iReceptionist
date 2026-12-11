@@ -2,31 +2,35 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { DashboardNavItem, DashboardShell } from '../components/DashboardShell';
 import { AdminFinancePanel } from '../components/portal/AdminFinancePanel';
+import { AdminIntegrationsPanel } from '../components/portal/AdminIntegrationsPanel';
 import { AdminUnitEconomicsPanel } from '../components/portal/AdminUnitEconomicsPanel';
+import { Modal } from '../components/ui/Modal';
+import { ErrorBanner } from '../components/ui/StateViews';
 import { operationsApi } from '../lib/operationsApi';
 import {
   AdminOverviewResponse,
   AdminSupportResponse,
   AdminUsageOverview,
   apiFetch,
-  AuthMeResponse,
   ClientConfig,
   createEmptyAdminOverview,
   EnrichedBooking,
   formatSlotTime,
+  safeHref,
 } from '../lib/api';
 
 export function AdminPortalPage() {
   const [overview, setOverview] = useState<AdminOverviewResponse>(createEmptyAdminOverview);
   const [adminUsage, setAdminUsage] = useState<AdminUsageOverview | null>(null);
   const [adminSupport, setAdminSupport] = useState<AdminSupportResponse | null>(null);
-  const [activeNav, setActiveNav] = useState<'overview' | 'clients' | 'config' | 'schedules' | 'usage' | 'finance' | 'economics' | 'support' | 'audit'>('overview');
+  const [activeNav, setActiveNav] = useState<'overview' | 'clients' | 'integrations' | 'config' | 'schedules' | 'usage' | 'finance' | 'economics' | 'support' | 'audit'>('overview');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedClientId, setSelectedClientId] = useState('');
   const [configJson, setConfigJson] = useState('');
   const [globalBookings, setGlobalBookings] = useState<EnrichedBooking[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const [busyAction, setBusyAction] = useState(false);
 
   // New Client Modal
   const [newOpen, setNewOpen] = useState(false);
@@ -87,6 +91,8 @@ export function AdminPortalPage() {
   };
 
   const handleSetActive = async (clientId: string) => {
+    if (busyAction) return;
+    setBusyAction(true);
     try {
       await apiFetch('/api/v1/admin/active-client', {
         method: 'POST',
@@ -96,10 +102,14 @@ export function AdminPortalPage() {
       notify(`Switched active helpline tenant to ${clientId}.`);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Switch failed.');
+    } finally {
+      setBusyAction(false);
     }
   };
 
   const handleSaveConfig = async () => {
+    if (busyAction) return;
+    setBusyAction(true);
     try {
       const parsed = JSON.parse(configJson);
       await apiFetch(`/api/v1/clients/${encodeURIComponent(selectedClientId)}/config`, {
@@ -110,11 +120,15 @@ export function AdminPortalPage() {
       notify(`Saved configuration for ${selectedClientId}.`);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Invalid JSON syntax.');
+    } finally {
+      setBusyAction(false);
     }
   };
 
   const handleCreateClient = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (busyAction) return;
+    setBusyAction(true);
     const payload = {
       client_id: newId.trim(),
       vertical: newVertical,
@@ -137,30 +151,40 @@ export function AdminPortalPage() {
       notify(`Created tenant ${payload.client_id}.`);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Failed to create client.');
+    } finally {
+      setBusyAction(false);
     }
   };
 
   const handleDeleteTenant = async (clientId: string) => {
+    if (busyAction) return;
     if (!window.confirm(`Delete tenant workspace "${clientId}" permanently from PostgreSQL?`)) {
       return;
     }
+    setBusyAction(true);
     try {
       await apiFetch(`/api/v1/clients/${encodeURIComponent(clientId)}`, { method: 'DELETE' });
       notify(`Deleted tenant ${clientId}.`);
       await loadOverview();
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Unable to delete tenant.');
+    } finally {
+      setBusyAction(false);
     }
   };
 
   const handleDeleteBooking = async (bookingId: string) => {
+    if (busyAction) return;
     if (!window.confirm('Delete this booking record permanently?')) return;
+    setBusyAction(true);
     try {
       await apiFetch(`/api/v1/bookings/${encodeURIComponent(bookingId)}`, { method: 'DELETE' });
       notify('Booking deleted.');
       await loadOverview();
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Unable to delete booking.');
+    } finally {
+      setBusyAction(false);
     }
   };
 
@@ -187,6 +211,7 @@ export function AdminPortalPage() {
   const navItems: DashboardNavItem[] = [
     { id: 'overview', label: 'Operations Overview', iconKey: 'studio' },
     { id: 'clients', label: 'Tenants Directory', iconKey: 'building', badge: overview.clients.length },
+    { id: 'integrations', label: 'API Integrations', iconKey: 'plug' },
     { id: 'config', label: 'Config Studio', iconKey: 'code' },
     { id: 'schedules', label: 'Global Schedules', iconKey: 'calendar', badge: globalBookings.length },
     { id: 'usage', label: 'Plans & Usage', iconKey: 'pricing', badge: adminUsage ? `₹${Math.round(adminUsage.totals.mrr_inr / 1000)}k` : undefined },
@@ -216,20 +241,13 @@ export function AdminPortalPage() {
         <button
           type="button"
           onClick={() => setNewOpen(true)}
-          className="h-8 px-3.5 rounded-lg bg-sr-indigo-600 hover:bg-sr-indigo-500 text-white text-xs font-medium cursor-pointer transition-colors"
+          className="h-8 px-3.5 rounded-lg bg-sr-indigo-700 hover:bg-sr-indigo-800 text-white text-xs font-medium cursor-pointer transition-colors"
         >
           + Onboard Tenant
         </button>
       }
     >
-      {loadError && (
-        <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-2.5 text-xs text-red-900 flex items-center justify-between">
-          <span>API / Database error: {loadError}</span>
-          <button type="button" onClick={loadOverview} className="underline cursor-pointer">
-            Retry
-          </button>
-        </div>
-      )}
+      {loadError && <ErrorBanner message={`API / Database error: ${loadError}`} onRetry={loadOverview} />}
 
       {toast && (
         <div className="rounded-xl border border-sr-indigo-200 bg-sr-indigo-50 px-4 py-2.5 text-xs text-sr-indigo-900 flex items-center justify-between">
@@ -282,6 +300,7 @@ export function AdminPortalPage() {
                 Manage Tenants →
               </button>
             </div>
+            <div className="overflow-x-auto">
             <table className="w-full text-left border-collapse text-xs">
               <thead>
                 <tr className="border-b border-[#e4e6ef] text-[10.5px] font-matter-semi-mono uppercase text-tx-tertiary bg-[#fafbfe]">
@@ -298,7 +317,7 @@ export function AdminPortalPage() {
                       <div className="flex items-center gap-2">
                         <span className="font-medium text-tx">{c.name}</span>
                         {c.is_active && (
-                          <span className="text-[10px] font-matter-semi-mono uppercase px-1.5 py-0.5 rounded bg-sr-indigo-600 text-white">
+                          <span className="text-[10px] font-matter-semi-mono uppercase px-1.5 py-0.5 rounded bg-sr-indigo-700 text-white">
                             Active
                           </span>
                         )}
@@ -331,15 +350,25 @@ export function AdminPortalPage() {
                 ))}
               </tbody>
             </table>
+            </div>
           </div>
 
           <div className="xl:col-span-5 space-y-4">
             <div className="rounded-xl border border-[#e4e6ef] bg-white p-4 space-y-3">
               <div className="flex items-center justify-between border-b border-[#eef0f6] pb-2.5">
                 <h2 className="font-matter font-semibold text-sm text-tx">Telephony &amp; SIP Routing</h2>
-                <span className="font-matter-semi-mono text-[10px] uppercase px-2 py-0.5 rounded bg-emerald-50 text-emerald-700">
-                  {overview.telephony.provider}
-                </span>
+                <div className="flex items-center gap-2">
+                  <span className="font-matter-semi-mono text-[10px] uppercase px-2 py-0.5 rounded bg-emerald-50 text-emerald-700">
+                    {overview.telephony.provider}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setActiveNav('integrations')}
+                    className="text-[11px] text-sr-indigo-700 hover:underline cursor-pointer"
+                  >
+                    Configure →
+                  </button>
+                </div>
               </div>
               <dl className="space-y-2 text-xs">
                 <div className="flex justify-between gap-2">
@@ -435,8 +464,9 @@ export function AdminPortalPage() {
                       {!c.is_active && (
                         <button
                           type="button"
+                          disabled={busyAction}
                           onClick={() => handleSetActive(c.client_id)}
-                          className="px-2.5 py-1 rounded bg-sr-slate text-white text-[11px] cursor-pointer"
+                          className="px-2.5 py-1 rounded bg-sr-slate disabled:opacity-60 text-white text-[11px] cursor-pointer"
                         >
                           Set Active
                         </button>
@@ -459,8 +489,9 @@ export function AdminPortalPage() {
                       </button>
                       <button
                         type="button"
+                        disabled={busyAction}
                         onClick={() => handleDeleteTenant(c.client_id)}
-                        className="px-2.5 py-1 rounded border border-red-200 hover:bg-red-50 text-[11px] text-red-700 cursor-pointer"
+                        className="px-2.5 py-1 rounded border border-red-200 hover:bg-red-50 disabled:opacity-60 text-[11px] text-red-700 cursor-pointer"
                       >
                         Delete
                       </button>
@@ -512,10 +543,11 @@ export function AdminPortalPage() {
               </div>
               <button
                 type="button"
+                disabled={busyAction}
                 onClick={handleSaveConfig}
-                className="h-8 px-3.5 rounded-lg bg-sr-indigo-600 hover:bg-sr-indigo-500 text-white text-xs font-medium cursor-pointer"
+                className="h-8 px-3.5 rounded-lg bg-sr-indigo-700 hover:bg-sr-indigo-800 disabled:opacity-60 text-white text-xs font-medium cursor-pointer"
               >
-                Save Config
+                {busyAction ? 'Saving…' : 'Save Config'}
               </button>
             </div>
             <textarea
@@ -572,8 +604,9 @@ export function AdminPortalPage() {
                       </Link>
                       <button
                         type="button"
+                        disabled={busyAction}
                         onClick={() => handleDeleteBooking(b.id)}
-                        className="px-2 py-1 rounded border border-red-200 hover:bg-red-50 text-[11px] text-red-700 cursor-pointer"
+                        className="px-2 py-1 rounded border border-red-200 hover:bg-red-50 disabled:opacity-60 text-[11px] text-red-700 cursor-pointer"
                       >
                         Delete
                       </button>
@@ -705,15 +738,24 @@ export function AdminPortalPage() {
               <h2 className="font-matter font-semibold text-sm text-tx">GST Tax Invoices &amp; Collections</h2>
               <button
                 type="button"
+                disabled={busyAction}
                 onClick={async () => {
-                  const res = await apiFetch<{ checked_tenants: number; dunning_actions: unknown[]; quota_alerts_emitted: number }>(
-                    '/api/v1/admin/billing/run-sweep',
-                    { method: 'POST', body: JSON.stringify({}) }
-                  );
-                  await loadOverview();
-                  notify(`Swept ${res.checked_tenants} tenant(s): ${res.quota_alerts_emitted} quota alert(s), ${res.dunning_actions.length} dunning action(s).`);
+                  if (busyAction) return;
+                  setBusyAction(true);
+                  try {
+                    const res = await apiFetch<{ checked_tenants: number; dunning_actions: unknown[]; quota_alerts_emitted: number }>(
+                      '/api/v1/admin/billing/run-sweep',
+                      { method: 'POST', body: JSON.stringify({}) }
+                    );
+                    await loadOverview();
+                    notify(`Swept ${res.checked_tenants} tenant(s): ${res.quota_alerts_emitted} quota alert(s), ${res.dunning_actions.length} dunning action(s).`);
+                  } catch (err) {
+                    notify(err instanceof Error ? err.message : 'Billing sweep failed.');
+                  } finally {
+                    setBusyAction(false);
+                  }
                 }}
-                className="h-8 px-3 rounded-lg border border-[#dcdfe9] bg-white hover:bg-[#f4f5f8] text-xs font-medium text-tx cursor-pointer"
+                className="h-8 px-3 rounded-lg border border-[#dcdfe9] bg-white hover:bg-[#f4f5f8] disabled:opacity-60 text-xs font-medium text-tx cursor-pointer"
               >
                 Run Billing &amp; Dunning Sweep
               </button>
@@ -767,7 +809,7 @@ export function AdminPortalPage() {
                         </td>
                         <td className="py-2.5 px-4 text-right whitespace-nowrap space-x-1.5">
                           <a
-                            href={inv.pdf_url}
+                            href={safeHref(inv.pdf_url)}
                             target="_blank"
                             rel="noopener noreferrer"
                             className="px-2 py-1 rounded border border-[#dcdfe9] hover:bg-[#f4f5f8] text-[11px] text-tx"
@@ -775,7 +817,7 @@ export function AdminPortalPage() {
                             Receipt ↗
                           </a>
                           <a
-                            href={`${inv.pdf_url}?format=pdf`}
+                            href={safeHref(`${inv.pdf_url}?format=pdf`)}
                             className="px-2 py-1 rounded border border-[#dcdfe9] hover:bg-[#f4f5f8] text-[11px] text-tx"
                           >
                             PDF ↓
@@ -783,12 +825,21 @@ export function AdminPortalPage() {
                           {inv.status !== 'paid' && (
                             <button
                               type="button"
+                              disabled={busyAction}
                               onClick={async () => {
-                                await apiFetch(`/api/v1/admin/billing/mark-paid/${inv.id}`, { method: 'POST' });
-                                await loadOverview();
-                                notify(`Marked ${inv.invoice_number} paid.`);
+                                if (busyAction) return;
+                                setBusyAction(true);
+                                try {
+                                  await apiFetch(`/api/v1/admin/billing/mark-paid/${inv.id}`, { method: 'POST' });
+                                  await loadOverview();
+                                  notify(`Marked ${inv.invoice_number} paid.`);
+                                } catch (err) {
+                                  notify(err instanceof Error ? err.message : 'Unable to mark invoice paid.');
+                                } finally {
+                                  setBusyAction(false);
+                                }
                               }}
-                              className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] cursor-pointer"
+                              className="px-2 py-1 rounded bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white text-[11px] cursor-pointer"
                             >
                               Mark Paid
                             </button>
@@ -858,15 +909,24 @@ export function AdminPortalPage() {
                         {t.status === 'open' && (
                           <button
                             type="button"
+                            disabled={busyAction}
                             onClick={async () => {
-                              await apiFetch(`/api/v1/admin/support/tickets/${t.id}`, {
-                                method: 'PATCH',
-                                body: JSON.stringify({ status: 'in_progress' }),
-                              });
-                              await loadOverview();
-                              notify(`Started work on "${t.subject}".`);
+                              if (busyAction) return;
+                              setBusyAction(true);
+                              try {
+                                await apiFetch(`/api/v1/admin/support/tickets/${t.id}`, {
+                                  method: 'PATCH',
+                                  body: JSON.stringify({ status: 'in_progress' }),
+                                });
+                                await loadOverview();
+                                notify(`Started work on "${t.subject}".`);
+                              } catch (err) {
+                                notify(err instanceof Error ? err.message : 'Unable to update ticket.');
+                              } finally {
+                                setBusyAction(false);
+                              }
                             }}
-                            className="px-2 py-1 rounded border border-[#dcdfe9] hover:bg-[#f4f5f8] text-[11px] cursor-pointer"
+                            className="px-2 py-1 rounded border border-[#dcdfe9] hover:bg-[#f4f5f8] disabled:opacity-60 text-[11px] cursor-pointer"
                           >
                             Start Work
                           </button>
@@ -874,15 +934,24 @@ export function AdminPortalPage() {
                         {t.status !== 'resolved' && (
                           <button
                             type="button"
+                            disabled={busyAction}
                             onClick={async () => {
-                              await apiFetch(`/api/v1/admin/support/tickets/${t.id}`, {
-                                method: 'PATCH',
-                                body: JSON.stringify({ status: 'resolved' }),
-                              });
-                              await loadOverview();
-                              notify(`Resolved ticket "${t.subject}".`);
+                              if (busyAction) return;
+                              setBusyAction(true);
+                              try {
+                                await apiFetch(`/api/v1/admin/support/tickets/${t.id}`, {
+                                  method: 'PATCH',
+                                  body: JSON.stringify({ status: 'resolved' }),
+                                });
+                                await loadOverview();
+                                notify(`Resolved ticket "${t.subject}".`);
+                              } catch (err) {
+                                notify(err instanceof Error ? err.message : 'Unable to resolve ticket.');
+                              } finally {
+                                setBusyAction(false);
+                              }
                             }}
-                            className="px-2 py-1 rounded bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] cursor-pointer"
+                            className="px-2 py-1 rounded bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white text-[11px] cursor-pointer"
                           >
                             Resolve
                           </button>
@@ -897,6 +966,15 @@ export function AdminPortalPage() {
         </div>
       )}
 
+      {activeNav === 'integrations' && (
+        <AdminIntegrationsPanel
+          clients={overview.clients}
+          activeClientId={overview.active_client_id}
+          onNotify={notify}
+          onRefreshOverview={loadOverview}
+        />
+      )}
+
       {activeNav === 'finance' && <AdminFinancePanel onNotify={notify} />}
 
       {(activeNav === 'economics' || activeNav === 'audit') && (
@@ -904,102 +982,92 @@ export function AdminPortalPage() {
       )}
 
       {/* Onboard New Client Modal */}
-      {newOpen && (
-        <div
-          className="fixed inset-0 z-50 bg-black/40 backdrop-blur-xs flex items-center justify-center p-4"
-          onClick={() => setNewOpen(false)}
-        >
-          <form
-            onSubmit={handleCreateClient}
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-md rounded-xl bg-white border border-[#dcdfe9] shadow-2xl p-5 space-y-3.5"
-          >
-            <div className="flex items-center justify-between pb-2 border-b border-[#eef0f6]">
-              <h3 className="font-matter font-semibold text-base text-tx">Onboard New Tenant</h3>
-              <button type="button" onClick={() => setNewOpen(false)} className="text-tx-tertiary cursor-pointer">
-                ✕
-              </button>
-            </div>
+      <Modal
+        open={newOpen}
+        onClose={() => setNewOpen(false)}
+        title="Onboard New Tenant"
+      >
+        <form onSubmit={handleCreateClient} className="space-y-3.5">
+          <div>
+            <label className="block text-xs text-tx-secondary mb-1">Client ID (slug)</label>
+            <input
+              type="text"
+              required
+              pattern="[a-z0-9_-]{2,64}"
+              value={newId}
+              onChange={(e) => setNewId(e.target.value)}
+              placeholder="careplus_dental_hyd"
+              className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9] text-xs"
+            />
+          </div>
+          <div>
+            <label className="block text-xs text-tx-secondary mb-1">Vertical</label>
+            <select
+              value={newVertical}
+              onChange={(e) => setNewVertical(e.target.value as 'real_estate' | 'clinic' | 'service_firm')}
+              className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9] bg-white text-xs"
+            >
+              <option value="real_estate">real_estate</option>
+              <option value="clinic">clinic</option>
+              <option value="service_firm">service_firm</option>
+            </select>
+          </div>
+          <div className="grid grid-cols-2 gap-3">
             <div>
-              <label className="block text-xs text-tx-secondary mb-1">Client ID (slug)</label>
+              <label className="block text-xs text-tx-secondary mb-1">Organization Name</label>
               <input
                 type="text"
                 required
-                pattern="[a-z0-9_-]{2,64}"
-                value={newId}
-                onChange={(e) => setNewId(e.target.value)}
-                placeholder="careplus_dental_hyd"
+                value={newName}
+                onChange={(e) => setNewName(e.target.value)}
+                placeholder="CarePlus Dental"
                 className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9] text-xs"
               />
             </div>
             <div>
-              <label className="block text-xs text-tx-secondary mb-1">Vertical</label>
-              <select
-                value={newVertical}
-                onChange={(e) => setNewVertical(e.target.value as 'real_estate' | 'clinic' | 'service_firm')}
-                className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9] bg-white text-xs"
-              >
-                <option value="real_estate">real_estate</option>
-                <option value="clinic">clinic</option>
-                <option value="service_firm">service_firm</option>
-              </select>
+              <label className="block text-xs text-tx-secondary mb-1">City</label>
+              <input
+                type="text"
+                required
+                value={newCity}
+                onChange={(e) => setNewCity(e.target.value)}
+                className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9] text-xs"
+              />
             </div>
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="block text-xs text-tx-secondary mb-1">Organization Name</label>
-                <input
-                  type="text"
-                  required
-                  value={newName}
-                  onChange={(e) => setNewName(e.target.value)}
-                  placeholder="CarePlus Dental"
-                  className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9] text-xs"
-                />
-              </div>
-              <div>
-                <label className="block text-xs text-tx-secondary mb-1">City</label>
-                <input
-                  type="text"
-                  required
-                  value={newCity}
-                  onChange={(e) => setNewCity(e.target.value)}
-                  className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9] text-xs"
-                />
-              </div>
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="block text-xs text-tx-secondary mb-1">Escalation Contact</label>
+              <input
+                type="text"
+                required
+                value={newRmName}
+                onChange={(e) => setNewRmName(e.target.value)}
+                placeholder="Dr. Ananya Rao"
+                className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9] text-xs"
+              />
             </div>
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="block text-xs text-tx-secondary mb-1">Escalation Contact</label>
-                <input
-                  type="text"
-                  required
-                  value={newRmName}
-                  onChange={(e) => setNewRmName(e.target.value)}
-                  placeholder="Dr. Ananya Rao"
-                  className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9] text-xs"
-                />
-              </div>
-              <div>
-                <label className="block text-xs text-tx-secondary mb-1">Phone (E.164)</label>
-                <input
-                  type="tel"
-                  required
-                  value={newRmPhone}
-                  onChange={(e) => setNewRmPhone(e.target.value)}
-                  className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9] text-xs"
-                />
-              </div>
+            <div>
+              <label className="block text-xs text-tx-secondary mb-1">Phone (E.164)</label>
+              <input
+                type="tel"
+                required
+                value={newRmPhone}
+                onChange={(e) => setNewRmPhone(e.target.value)}
+                className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9] text-xs"
+              />
             </div>
+          </div>
 
-            <button
-              type="submit"
-              className="w-full h-9 rounded-lg bg-sr-indigo-600 hover:bg-sr-indigo-500 text-white text-xs font-medium cursor-pointer"
-            >
-              Create Tenant Profile
-            </button>
-          </form>
-        </div>
-      )}
+          <button
+            type="submit"
+            disabled={busyAction}
+            className="w-full h-9 rounded-lg bg-sr-indigo-700 hover:bg-sr-indigo-800 disabled:opacity-60 text-white text-xs font-medium cursor-pointer"
+          >
+            {busyAction ? 'Creating…' : 'Create Tenant Profile'}
+          </button>
+        </form>
+      </Modal>
     </DashboardShell>
   );
 }

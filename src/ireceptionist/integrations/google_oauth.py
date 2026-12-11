@@ -195,8 +195,8 @@ async def exchange_login_code(
     redirect_uri: str,
     settings: AppSettings,
     code_verifier: str = "",
-) -> dict[str, str]:
-    """Exchange Google SSO code for user email, name, and stable subject ID."""
+) -> dict[str, Any]:
+    """Exchange Google SSO code for user email, name, verification status, and subject ID."""
     form_data = {
         "code": code,
         "client_id": settings.google_oauth_client_id.strip(),
@@ -220,6 +220,7 @@ async def exchange_login_code(
             "email": str(info.get("email", "")).strip().lower(),
             "name": str(info.get("name", "")).strip(),
             "sub": str(info.get("id", "")).strip(),
+            "email_verified": bool(info.get("verified_email", False)),
         }
 
 

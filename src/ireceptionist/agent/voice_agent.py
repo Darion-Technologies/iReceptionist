@@ -42,9 +42,9 @@ from ireceptionist.integrations import CalendarService, CallStorage, MessagingDi
 from ireceptionist.integrations.billing_storage import BillingStorage
 from ireceptionist.integrations.pg_pool import get_pg_pool
 from ireceptionist.knowledge import KnowledgeStorage
+from ireceptionist.observability import configure_logging
 from ireceptionist.settings import get_settings, resolve_runtime_storage_args
 
-load_dotenv()
 logger = logging.getLogger(__name__)
 
 
@@ -276,7 +276,7 @@ async def entrypoint(ctx: agents.JobContext) -> None:
     except (UnknownDIDError, DuplicateDIDError, ClientConfigNotFoundError) as exc:
         logger.error("Rejecting call in room %s due to tenant routing failure: %s", ctx.room.name, exc)
         try:
-            ctx.delete_room()
+            await ctx.delete_room()
         except Exception:
             logger.debug("Skipping room cleanup after routing rejection", exc_info=True)
         return
@@ -557,22 +557,25 @@ async def entrypoint(ctx: agents.JobContext) -> None:
             duration_sec = await asyncio.to_thread(
                 storage.complete_call_session, call_record.id
             )
-            try:
-                await asyncio.to_thread(
-                    billing.record_call_duration,
-                    client_id=config.client_id,
-                    call_session_id=call_record.id,
-                    duration_seconds=max(1, duration_sec),
-                )
-                from ireceptionist.api.billing_routes import maybe_dispatch_quota_alert
+            if job_meta.get("source") != "web_demo":
+                try:
+                    await asyncio.to_thread(
+                        billing.record_call_duration,
+                        client_id=config.client_id,
+                        call_session_id=call_record.id,
+                        duration_seconds=max(1, duration_sec),
+                    )
+                    from ireceptionist.api.billing_routes import (
+                        maybe_dispatch_quota_alert,
+                    )
 
-                await maybe_dispatch_quota_alert(config.client_id, settings, billing)
-            except Exception:
-                logger.exception("Failed to record call usage for session %s", call_record.id)
+                    await maybe_dispatch_quota_alert(config.client_id, settings, billing)
+                except Exception:
+                    logger.exception("Failed to record call usage for session %s", call_record.id)
             if state.hangup_requested:
                 await asyncio.sleep(0.45)
                 try:
-                    ctx.delete_room()
+                    await ctx.delete_room()
                 except Exception:
                     logger.debug("Skipping room deletion after hangup", exc_info=True)
             logger.info("Closed call session %s for room %s", call_record.id, ctx.room.name)
@@ -648,7 +651,9 @@ async def entrypoint(ctx: agents.JobContext) -> None:
 
 
 if __name__ == "__main__":
+    load_dotenv()
     _worker_settings = get_settings()
+    configure_logging(_worker_settings.log_level)
     agents.cli.run_app(
         agents.WorkerOptions(
             entrypoint_fnc=entrypoint,

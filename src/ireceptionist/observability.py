@@ -14,10 +14,13 @@ correlation_id_ctx: ContextVar[str] = ContextVar("correlation_id", default="-")
 _DSN_PASSWORD_RE = re.compile(r"(postgres(?:ql)?://[^:\s/@]+:)([^@\s]+)(@)", re.IGNORECASE)
 _AUTH_HEADER_RE = re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._\-=+/]{6,}", re.IGNORECASE)
 _SECRET_KV_RE = re.compile(
-    r"(?i)\b((?:api[-_]?key|auth[-_]?token|secret|password|cashfree[-_]?secret[-_]?key|razorpay[-_]?key[-_]?secret|"
-    r"livekit[-_]?api[-_]?secret|google[-_]?client[-_]?secret|database[-_]?url)\s*[:=]\s*[\"']?)"
+    r"(?i)\b((?:api[-_]?key|auth[-_]?token|authkey|secret|password|cashfree[-_]?secret[-_]?key|"
+    r"razorpay[-_]?key[-_]?secret|livekit[-_]?api[-_]?secret|google[-_]?client[-_]?secret|"
+    r"database[-_]?url|api[-_]?subscription[-_]?key|x[-_]?client[-_]?secret|plivo[-_]?auth[-_]?token|"
+    r"exotel[-_]?api[-_]?token|msg91[-_]?auth[-_]?key|token)\s*[:=]\s*[\"']?)"
     r"([^\s,\"';&]+)"
 )
+_QUERY_TOKEN_RE = re.compile(r"(?i)([?&](?:token|authkey|api_key|secret)=)([^&\s]+)")
 
 
 def redact_sensitive_text(text: str) -> str:
@@ -27,6 +30,7 @@ def redact_sensitive_text(text: str) -> str:
     sanitized = _DSN_PASSWORD_RE.sub(r"\1***\3", text)
     sanitized = _AUTH_HEADER_RE.sub(r"\1 ***", sanitized)
     sanitized = _SECRET_KV_RE.sub(r"\1***", sanitized)
+    sanitized = _QUERY_TOKEN_RE.sub(r"\1***", sanitized)
     return sanitized
 
 

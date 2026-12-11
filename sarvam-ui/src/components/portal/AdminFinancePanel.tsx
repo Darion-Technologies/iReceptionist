@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { localDateIso, localMonthIso } from '../../lib/navigation';
 import {
   AdminFinanceResponse,
   ApiSubscriptionItem,
@@ -50,7 +51,7 @@ const COST_CATEGORIES = [
 ] as const;
 
 export function AdminFinancePanel({ onNotify }: Props) {
-  const [month, setMonth] = useState(() => new Date().toISOString().slice(0, 7));
+  const [month, setMonth] = useState(() => localMonthIso());
   const [data, setData] = useState<AdminFinanceResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -214,7 +215,7 @@ export function AdminFinancePanel({ onNotify }: Props) {
 
   const handleRecordCost = async (e: React.FormEvent) => {
     e.preventDefault();
-    const today = new Date().toISOString().slice(0, 10);
+    const today = localDateIso();
     const periodDate = today.startsWith(month) ? today : `${month}-01`;
     try {
       await operationsApi.recordCost({
@@ -543,7 +544,7 @@ export function AdminFinancePanel({ onNotify }: Props) {
           </label>
           <button
             type="submit"
-            className="h-8 px-3 rounded-lg bg-sr-indigo-600 hover:bg-sr-indigo-500 text-white font-medium cursor-pointer"
+            className="h-8 px-3 rounded-lg bg-sr-indigo-700 hover:bg-sr-indigo-800 text-white font-medium cursor-pointer"
           >
             {editingSubId ? 'Update API Sub' : '+ Add API Sub'}
           </button>
@@ -680,7 +681,7 @@ export function AdminFinancePanel({ onNotify }: Props) {
           />
           <button
             type="submit"
-            className="h-8 px-3 rounded-lg bg-sr-indigo-600 hover:bg-sr-indigo-500 text-white font-medium cursor-pointer"
+            className="h-8 px-3 rounded-lg bg-sr-indigo-700 hover:bg-sr-indigo-800 text-white font-medium cursor-pointer"
           >
             Set / Update Budget
           </button>
@@ -805,7 +806,7 @@ export function AdminFinancePanel({ onNotify }: Props) {
           />
           <button
             type="submit"
-            className="h-8 px-3 rounded-lg bg-sr-indigo-600 hover:bg-sr-indigo-500 text-white font-medium cursor-pointer"
+            className="h-8 px-3 rounded-lg bg-sr-indigo-700 hover:bg-sr-indigo-800 text-white font-medium cursor-pointer"
           >
             + Record Expense
           </button>

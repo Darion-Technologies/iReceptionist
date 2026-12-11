@@ -18,14 +18,15 @@ from psycopg_pool import ConnectionPool, PoolTimeout
 _POOLS: dict[str, ConnectionPool] = {}
 _POOLS_LOCK = Lock()
 _CONN_LAST_USED: dict[int, float] = {}
+_CONN_LOCK = Lock()
 _CHECK_IDLE_AFTER_SECONDS = 45.0
+_LOCAL_HOSTS = {"", "localhost", "127.0.0.1", "::1", "postgres", "db"}
 
 
 def _pool_kwargs_for_dsn(dsn: str) -> dict[str, Any]:
     """Configure psycopg connection kwargs safely for direct Postgres and Supabase poolers."""
     parsed = urlparse(dsn)
     host = (parsed.hostname or "").lower()
-    is_supabase = host.endswith((".supabase.co", ".supabase.com"))
     kwargs: dict[str, Any] = {
         "connect_timeout": 10,
         # Disable auto-prepared statements so Supavisor/PgBouncer transaction pooling works cleanly
@@ -35,7 +36,7 @@ def _pool_kwargs_for_dsn(dsn: str) -> dict[str, Any]:
         "keepalives_interval": 10,
         "keepalives_count": 3,
     }
-    if is_supabase and "sslmode=" not in dsn.lower():
+    if host not in _LOCAL_HOSTS and "sslmode=" not in dsn.lower():
         kwargs["sslmode"] = "require"
     return kwargs
 
@@ -44,16 +45,19 @@ def _configure_connection(conn: psycopg.Connection[Any]) -> None:
     """Apply default session statement timeout once per physical connection."""
     conn.execute("SET statement_timeout = 10000")
     conn.commit()
-    _CONN_LAST_USED[id(conn)] = time.monotonic()
+    with _CONN_LOCK:
+        _CONN_LAST_USED[id(conn)] = time.monotonic()
 
 
 def _check_if_stale(conn: psycopg.Connection[Any]) -> None:
     """Skip health-check round-trips on recently active pooled connections."""
-    last_used = _CONN_LAST_USED.get(id(conn))
+    with _CONN_LOCK:
+        last_used = _CONN_LAST_USED.get(id(conn))
     if last_used is not None and (time.monotonic() - last_used) < _CHECK_IDLE_AFTER_SECONDS:
         return
     ConnectionPool.check_connection(conn)
-    _CONN_LAST_USED[id(conn)] = time.monotonic()
+    with _CONN_LOCK:
+        _CONN_LAST_USED[id(conn)] = time.monotonic()
 
 
 def get_pg_pool(database_url: str) -> ConnectionPool:
@@ -186,19 +190,6 @@ def pg_connection(
     pool = get_pg_pool(database_url)
     effective_tenant = tenant_id.strip() if tenant_id and tenant_id.strip() else "*"
     with pool.connection() as conn:
-        if read_only and effective_tenant == "*":
-            prev_autocommit = conn.autocommit
-            conn.autocommit = True
-            conn.row_factory = row_factory or tuple_row
-            try:
-                yield conn
-            finally:
-                conn.row_factory = tuple_row
-                if not conn.closed and conn.autocommit != prev_autocommit:
-                    conn.autocommit = prev_autocommit
-                _CONN_LAST_USED[id(conn)] = time.monotonic()
-            return
-
         prev_autocommit = conn.autocommit
         conn.autocommit = True
         conn.row_factory = row_factory or tuple_row
@@ -251,7 +242,11 @@ def pg_connection(
             conn.row_factory = tuple_row
             if not conn.closed and conn.autocommit != prev_autocommit:
                 conn.autocommit = prev_autocommit
-            _CONN_LAST_USED[id(conn)] = time.monotonic()
+            with _CONN_LOCK:
+                if conn.closed:
+                    _CONN_LAST_USED.pop(id(conn), None)
+                else:
+                    _CONN_LAST_USED[id(conn)] = time.monotonic()
 
 
 @contextmanager
@@ -289,7 +284,11 @@ def pg_pipeline(
             conn.row_factory = tuple_row
             if not conn.closed and conn.autocommit != prev_autocommit:
                 conn.autocommit = prev_autocommit
-            _CONN_LAST_USED[id(conn)] = time.monotonic()
+            with _CONN_LOCK:
+                if conn.closed:
+                    _CONN_LAST_USED.pop(id(conn), None)
+                else:
+                    _CONN_LAST_USED[id(conn)] = time.monotonic()
 
 
 def check_pg_health(database_url: str) -> bool:
@@ -312,4 +311,5 @@ def close_all_pg_pools() -> None:
             if not pool.closed:
                 pool.close()
         _POOLS.clear()
+    with _CONN_LOCK:
         _CONN_LAST_USED.clear()

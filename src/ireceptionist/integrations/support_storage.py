@@ -12,6 +12,7 @@ from uuid import uuid4
 from psycopg.rows import dict_row
 
 from ireceptionist.integrations.pg_pool import pg_connection, pg_pipeline
+from ireceptionist.integrations.sqlite_helpers import open_sqlite
 
 TicketCategory = Literal["outage", "voice_tuning", "calendar_sync", "billing", "telephony", "other"]
 TicketPriority = Literal["p1", "p2", "p3"]
@@ -103,12 +104,7 @@ class SupportStorage:
         return bool(self._sqlite_path)
 
     def _sqlite_conn(self) -> sqlite3.Connection:
-        db_file = Path(self._sqlite_path)
-        db_file.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(db_file), check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        conn.executescript(_SQLITE_SUPPORT_DDL)
-        return conn
+        return open_sqlite(Path(self._sqlite_path), _SQLITE_SUPPORT_DDL)
 
     @staticmethod
     def _row_to_ticket(r: Any, *, is_sqlite: bool = False) -> SupportTicketRecord:

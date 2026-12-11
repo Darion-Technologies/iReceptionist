@@ -48,13 +48,13 @@ export function BrandWordmark({ className = '' }: { className?: string }) {
         aria-hidden="true"
         className="shrink-0"
       >
-        <rect x="2.5" y="9" width="2.6" height="6" rx="1.3" fill="#131313" />
-        <rect x="7" y="5" width="2.6" height="14" rx="1.3" fill="#5162f6" />
-        <rect x="11.5" y="2.5" width="2.6" height="19" rx="1.3" fill="#131313" />
-        <rect x="16" y="6.5" width="2.6" height="11" rx="1.3" fill="#5162f6" />
-        <rect x="20.5" y="9.5" width="2.2" height="5" rx="1.1" fill="#131313" />
+        <rect x="2.5" y="9" width="2.6" height="6" rx="1.3" fill="var(--color-brand-mark)" />
+        <rect x="7" y="5" width="2.6" height="14" rx="1.3" fill="var(--color-brand-accent)" />
+        <rect x="11.5" y="2.5" width="2.6" height="19" rx="1.3" fill="var(--color-brand-mark)" />
+        <rect x="16" y="6.5" width="2.6" height="11" rx="1.3" fill="var(--color-brand-accent)" />
+        <rect x="20.5" y="9.5" width="2.2" height="5" rx="1.1" fill="var(--color-brand-mark)" />
       </svg>
-      <span className="font-matter font-semibold text-[18px] tracking-[-0.04em] text-[#0b0b0d] leading-none">
+      <span className="font-matter font-semibold text-[18px] tracking-[-0.04em] text-brand-wordmark leading-none">
         ireceptionist
       </span>
     </span>
@@ -134,7 +134,7 @@ export function GlowButton({
         onClick={onClick}
         onMouseMove={handleMouseMove}
         className={`group relative inline-flex items-center justify-center cursor-pointer font-season-mix font-medium overflow-hidden rounded-full touch-manipulation min-h-[44px] text-white active:scale-[0.97] active:duration-150 transition-all duration-300 ease-[cubic-bezier(0.2,0,0,1)] px-6 py-3.5 text-base ${className}`}
-        style={{ background: 'linear-gradient(to bottom, #3a3f5c 0%, #1e2033 100%)' }}
+        style={{ background: 'linear-gradient(to bottom, var(--color-blur-start) 0%, var(--color-blur-end) 100%)' }}
       >
         <span
           ref={glowRef}
@@ -154,9 +154,9 @@ export function GlowButton({
       <button
         type={type}
         onClick={onClick}
-        className={`group relative inline-flex items-center justify-center cursor-pointer font-season-mix font-medium rounded-full touch-manipulation overflow-hidden min-h-[44px] text-[#1e2033] active:scale-[0.97] active:duration-150 transition-all duration-300 ease-[cubic-bezier(0.2,0,0,1)] px-6 py-3.5 text-base hover:brightness-98 ${className}`}
+        className={`group relative inline-flex items-center justify-center cursor-pointer font-season-mix font-medium rounded-full touch-manipulation overflow-hidden min-h-[44px] text-blur-end active:scale-[0.97] active:duration-150 transition-all duration-300 ease-[cubic-bezier(0.2,0,0,1)] px-6 py-3.5 text-base hover:brightness-98 ${className}`}
         style={{
-          background: 'linear-gradient(to bottom, #ffffff 0%, #f0f1f5 100%)',
+          background: 'linear-gradient(to bottom, var(--color-sr-white) 0%, var(--color-st-secondary) 100%)',
           boxShadow: 'inset 0 0 0 1px rgba(30,32,51,0.14)',
         }}
       >

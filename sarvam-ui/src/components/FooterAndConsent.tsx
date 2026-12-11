@@ -131,7 +131,7 @@ export function CookieConsent() {
           <button
             type="button"
             onClick={() => setDismissed(true)}
-            className="ml-auto px-4 py-2 text-xs font-medium rounded-full bg-sr-indigo-600 text-white hover:bg-sr-indigo-500 transition-colors cursor-pointer"
+            className="ml-auto px-4 py-2 text-xs font-medium rounded-full bg-sr-indigo-700 text-white hover:bg-sr-indigo-800 transition-colors cursor-pointer"
           >
             Accept all
           </button>
@@ -211,7 +211,7 @@ export function CookieConsent() {
                   setManageOpen(false);
                   setDismissed(true);
                 }}
-                className="px-4 py-2 text-xs font-medium rounded-full bg-sr-indigo-600 text-white hover:bg-sr-indigo-500 cursor-pointer"
+                className="px-4 py-2 text-xs font-medium rounded-full bg-sr-indigo-700 text-white hover:bg-sr-indigo-800 cursor-pointer"
               >
                 Save preferences
               </button>

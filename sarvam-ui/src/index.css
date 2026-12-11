@@ -45,6 +45,7 @@
   --font-matter-mono: "Matter Mono", ui-monospace, monospace;
   --font-matter-semi-mono: "Matter Semi Mono", ui-monospace, monospace;
   --font-season-mix: "Season Mix", Georgia, serif;
+  --font-display: "Season Mix", Georgia, serif;
 
   --color-tx: #1f1f1f;
   --color-tx-secondary: #3d3d3d;
@@ -60,6 +61,18 @@
 
   --color-st: #e6e6e6;
   --color-st-secondary: #f0f0f0;
+
+  --color-portal-bg: #f4f5f8;
+  --color-portal-surface: #fafbfe;
+  --color-portal-border: #e4e6ef;
+  --color-portal-border-strong: #dcdfe9;
+  --color-portal-subtle: #eef0f6;
+
+  --color-brand-wordmark: #0b0b0d;
+  --color-brand-mark: #131313;
+  --color-brand-accent: #5162f6;
+  --color-blur-start: #3a3f5c;
+  --color-blur-end: #1e2033;
 
   --color-sr-indigo-50: #fafcff;
   --color-sr-indigo-100: #e8effc;

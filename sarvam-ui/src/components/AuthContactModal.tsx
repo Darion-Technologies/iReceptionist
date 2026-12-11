@@ -1,7 +1,8 @@
-import { useState, FormEvent } from 'react';
+import { useState, FormEvent, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { DEMO_INVENTORY } from '../data/sarvamData';
 import { apiFetch } from '../lib/api';
+import { localTomorrowIso } from '../lib/navigation';
 import { BrandWordmark } from './SarvamPrimitives';
 
 interface AuthContactModalProps {
@@ -20,6 +21,17 @@ export function AuthContactModal({ mode, onClose }: AuthContactModalProps) {
   const [callerName, setCallerName] = useState('');
   const [callerPhone, setCallerPhone] = useState('+91');
 
+  useEffect(() => {
+    if (!mode) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [mode, onClose]);
+
   if (!mode) return null;
 
   const isLogin = mode === 'login';
@@ -34,7 +46,7 @@ export function AuthContactModal({ mode, onClose }: AuthContactModalProps) {
       return;
     }
 
-    const tomorrow = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
+    const tomorrow = localTomorrowIso();
     const scheduledStart = `${tomorrow}T11:00:00`;
     setSubmitting(true);
     try {
@@ -157,7 +169,7 @@ export function AuthContactModal({ mode, onClose }: AuthContactModalProps) {
                   <div className="grid grid-cols-2 gap-2.5 pt-1">
                     <button
                       type="submit"
-                      className="h-11 rounded-full bg-sr-indigo-600 hover:bg-sr-indigo-500 text-white text-sm font-medium transition-colors cursor-pointer"
+                      className="h-11 rounded-full bg-sr-indigo-700 hover:bg-sr-indigo-800 text-white text-sm font-medium transition-colors cursor-pointer"
                     >
                       Client Portal
                     </button>
@@ -245,7 +257,7 @@ export function AuthContactModal({ mode, onClose }: AuthContactModalProps) {
                   <button
                     type="submit"
                     disabled={submitting}
-                    className="w-full h-11 rounded-full bg-sr-indigo-600 hover:bg-sr-indigo-500 disabled:opacity-60 text-white text-sm font-medium transition-colors cursor-pointer"
+                    className="w-full h-11 rounded-full bg-sr-indigo-700 hover:bg-sr-indigo-800 disabled:opacity-60 text-white text-sm font-medium transition-colors cursor-pointer"
                   >
                     {submitting ? 'Scheduling…' : 'Confirm 11:00 AM IST Slot'}
                   </button>

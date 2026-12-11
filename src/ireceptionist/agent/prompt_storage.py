@@ -11,6 +11,7 @@ from psycopg.rows import dict_row
 
 from ireceptionist.agent.prompt_builder import PromptToAgentRunRecord
 from ireceptionist.integrations.pg_pool import pg_connection
+from ireceptionist.integrations.sqlite_helpers import open_sqlite
 
 _SQLITE_PROMPT_RUNS_DDL = """
 PRAGMA journal_mode=WAL;
@@ -50,12 +51,7 @@ class PromptBuilderStorage:
         return bool(self._sqlite_path)
 
     def _sqlite_conn(self) -> sqlite3.Connection:
-        db_file = Path(self._sqlite_path)
-        db_file.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(db_file), check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        conn.executescript(_SQLITE_PROMPT_RUNS_DDL)
-        return conn
+        return open_sqlite(Path(self._sqlite_path), _SQLITE_PROMPT_RUNS_DDL)
 
     @staticmethod
     def _row_to_record(r: Any, *, is_sqlite: bool = False) -> PromptToAgentRunRecord:

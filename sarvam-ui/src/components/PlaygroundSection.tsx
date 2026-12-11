@@ -6,7 +6,7 @@ import {
   TTS_SCENES,
   VOICE_AGENTS,
 } from '../data/sarvamData';
-import { GlowButton, NavMenuIcon } from './SarvamPrimitives';
+import { GlowButton, NavMenuIcon, SmartLink } from './SarvamPrimitives';
 
 type TabId = 'cowork' | 'voice-agents' | 'tts' | 'stt' | 'vision';
 
@@ -236,12 +236,12 @@ function ReceptionistFlowPanel() {
                 <p className="font-matter font-semibold text-sm text-tx">{task.outputTitle}</p>
                 <p className="font-matter text-xs text-tx-secondary">{task.outputStatus}</p>
               </div>
-              <a
+              <SmartLink
                 href="/signup"
                 className="px-3.5 py-1.5 rounded-full bg-sr-slate text-white font-matter text-xs font-medium hover:opacity-90 transition-opacity"
               >
                 Create Workspace
-              </a>
+              </SmartLink>
             </div>
           </div>
         </div>
@@ -539,12 +539,12 @@ function SlotBookingPanel() {
           free/busy windows with zero double-booking.
         </p>
         <div className="flex flex-wrap gap-3 pt-2">
-          <a href="/signup">
+          <SmartLink href="/signup">
             <GlowButton variant="primary">Create Business Account</GlowButton>
-          </a>
-          <a href="/login">
+          </SmartLink>
+          <SmartLink href="/login">
             <GlowButton variant="secondary">Sign in</GlowButton>
-          </a>
+          </SmartLink>
         </div>
       </div>
 

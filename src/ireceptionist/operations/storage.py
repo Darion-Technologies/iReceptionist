@@ -13,6 +13,7 @@ from uuid import uuid4
 from psycopg.rows import dict_row
 
 from ireceptionist.integrations.pg_pool import pg_connection, pg_pipeline
+from ireceptionist.integrations.sqlite_helpers import open_sqlite
 from ireceptionist.operations.policies import RECOVERY_CONFIRMING_STAGES
 
 _SQLITE_OPS_DDL = """
@@ -172,12 +173,7 @@ class OperationsStorage:
         return bool(self._sqlite_path)
 
     def _sqlite_conn(self) -> sqlite3.Connection:
-        db_file = Path(self._sqlite_path)
-        db_file.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(db_file), check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        conn.executescript(_SQLITE_OPS_DDL)
-        return conn
+        return open_sqlite(Path(self._sqlite_path), _SQLITE_OPS_DDL)
 
     @staticmethod
     def _row_to_opp(r: Any, *, is_sqlite: bool = False) -> OpportunityRecord:
@@ -832,25 +828,44 @@ class OperationsStorage:
                 pg_connection(self._database_url, row_factory=dict_row, tenant_id=client_id or "*") as conn,
                 conn.cursor() as cur,
             ):
-                filter_sql = "AND client_id = %s" if client_id else ""
-                cur.execute(
-                    f"""
-                    WITH due AS (
-                        SELECT id FROM workflow_runs
-                        WHERE state = 'scheduled' AND scheduled_for <= %s {filter_sql}
-                        ORDER BY scheduled_for ASC
-                        FOR UPDATE SKIP LOCKED
-                        LIMIT %s
+                if client_id:
+                    cur.execute(
+                        """
+                        WITH due AS (
+                            SELECT id FROM workflow_runs
+                            WHERE state = 'scheduled' AND scheduled_for <= %s AND client_id = %s
+                            ORDER BY scheduled_for ASC
+                            FOR UPDATE SKIP LOCKED
+                            LIMIT %s
+                        )
+                        UPDATE workflow_runs w
+                        SET state = 'running',
+                            updated_at = %s
+                        FROM due
+                        WHERE w.id = due.id
+                        RETURNING w.*
+                        """,
+                        (now, client_id, limit, now),
                     )
-                    UPDATE workflow_runs w
-                    SET state = 'running',
-                        updated_at = %s
-                    FROM due
-                    WHERE w.id = due.id
-                    RETURNING w.*
-                    """,
-                    (now, client_id, limit, now) if client_id else (now, limit, now),
-                )
+                else:
+                    cur.execute(
+                        """
+                        WITH due AS (
+                            SELECT id FROM workflow_runs
+                            WHERE state = 'scheduled' AND scheduled_for <= %s
+                            ORDER BY scheduled_for ASC
+                            FOR UPDATE SKIP LOCKED
+                            LIMIT %s
+                        )
+                        UPDATE workflow_runs w
+                        SET state = 'running',
+                            updated_at = %s
+                        FROM due
+                        WHERE w.id = due.id
+                        RETURNING w.*
+                        """,
+                        (now, limit, now),
+                    )
                 rows = cur.fetchall()
                 conn.commit()
                 return [self._row_to_wf(r) for r in rows]

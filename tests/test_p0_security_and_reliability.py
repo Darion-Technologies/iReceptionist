@@ -307,7 +307,9 @@ def test_rbac_authoritative_call_duration_and_webhook_dedup(tmp_path: Path) -> N
             },
         }
     ).encode("utf-8")
-    ts = "1733830000000"
+    import time
+
+    ts = str(int(time.time() * 1000))
     sig = base64.b64encode(
         hmac.new(cf_secret.encode("utf-8"), ts.encode("utf-8") + wh_body, hashlib.sha256).digest()
     ).decode("utf-8")

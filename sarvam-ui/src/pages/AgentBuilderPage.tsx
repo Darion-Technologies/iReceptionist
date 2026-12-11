@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
-import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { PortalShell } from '../components/PortalShell';
-import { apiFetch, AuthMeResponse, formatInr } from '../lib/api';
+import { useAuth } from '../context/AuthContext';
+import { formatInr } from '../lib/api';
 import {
   agentBuilderApi,
   PromptToAgentRunRecord,
@@ -46,9 +47,10 @@ export function AgentBuilderPage() {
   const { clientId: routeClientId } = useParams();
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
+  const location = useLocation();
+  const { authMe, loading: authLoading } = useAuth();
 
   const initialClientId = routeClientId || searchParams.get('client_id') || '';
-  const [authMe, setAuthMe] = useState<AuthMeResponse | null>(null);
   const [targetClientId, setTargetClientId] = useState<string>(initialClientId);
   const [prompt, setPrompt] = useState(SAMPLE_PROMPTS[0].prompt);
   const [autoExecute, setAutoExecute] = useState(true);
@@ -69,28 +71,23 @@ export function AgentBuilderPage() {
   };
 
   useEffect(() => {
-    apiFetch<AuthMeResponse>('/api/v1/auth/me')
-      .then((me) => {
-        setAuthMe(me);
-        if (me.auth_mode === 'enforced' && !me.authenticated) {
-          navigate('/login?next=/agent-builder');
-          return;
-        }
-        if (
-          me.auth_mode === 'enforced' &&
-          me.user &&
-          me.user.global_role !== 'superadmin' &&
-          !me.user.phone_verified
-        ) {
-          navigate('/verify-mobile?next=/agent-builder');
-          return;
-        }
-        loadHistory(initialClientId || undefined);
-      })
-      .catch(() => {
-        loadHistory(initialClientId || undefined);
-      });
-  }, [initialClientId, navigate]);
+    if (authLoading) return;
+    const nextEncoded = encodeURIComponent(`${location.pathname}${location.search}`);
+    if (authMe?.auth_mode === 'enforced' && !authMe.authenticated) {
+      navigate(`/login?next=${nextEncoded}`);
+      return;
+    }
+    if (
+      authMe?.auth_mode === 'enforced' &&
+      authMe.user &&
+      authMe.user.global_role !== 'superadmin' &&
+      !authMe.user.phone_verified
+    ) {
+      navigate(`/verify-mobile?next=${nextEncoded}`);
+      return;
+    }
+    void loadHistory(initialClientId || undefined);
+  }, [authLoading, authMe, initialClientId, location.pathname, location.search, navigate]);
 
   useEffect(() => {
     if (!running) {
@@ -160,7 +157,7 @@ export function AgentBuilderPage() {
           {activeRun?.links?.portal && (
             <Link
               to={activeRun.links.portal}
-              className="h-9 px-3.5 rounded-xl bg-sr-indigo-600 hover:bg-sr-indigo-500 text-white flex items-center text-xs font-medium"
+              className="h-9 px-3.5 rounded-xl bg-sr-indigo-700 hover:bg-sr-indigo-800 text-white flex items-center text-xs font-medium"
             >
               Open Launched Portal →
             </Link>
@@ -260,7 +257,7 @@ export function AgentBuilderPage() {
             <button
               type="submit"
               disabled={running}
-              className="w-full h-10 rounded-xl bg-sr-indigo-600 hover:bg-sr-indigo-500 disabled:opacity-60 text-white font-semibold text-xs cursor-pointer transition-colors"
+              className="w-full h-10 rounded-xl bg-sr-indigo-700 hover:bg-sr-indigo-800 disabled:opacity-60 text-white font-semibold text-xs cursor-pointer transition-colors"
             >
               {running
                 ? 'Autonomous Agent Architect Running…'
@@ -342,7 +339,7 @@ export function AgentBuilderPage() {
                       type="button"
                       disabled={running}
                       onClick={handleExecutePlanned}
-                      className="h-8 px-3 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-semibold cursor-pointer"
+                      className="h-8 px-3 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-semibold cursor-pointer"
                     >
                       Execute Plan Autonomously →
                     </button>
@@ -465,7 +462,7 @@ export function AgentBuilderPage() {
                   {activeRun.links.voice_demo && (
                     <Link
                       to={activeRun.links.voice_demo}
-                      className="h-9 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold flex items-center"
+                      className="h-9 px-4 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white font-semibold flex items-center"
                     >
                       Test Live Voice Agent →
                     </Link>
@@ -473,7 +470,7 @@ export function AgentBuilderPage() {
                   {activeRun.links.portal && (
                     <Link
                       to={activeRun.links.portal}
-                      className="h-9 px-4 rounded-xl bg-sr-indigo-600 hover:bg-sr-indigo-500 text-white font-medium flex items-center"
+                      className="h-9 px-4 rounded-xl bg-sr-indigo-700 hover:bg-sr-indigo-800 text-white font-medium flex items-center"
                     >
                       Open Client Portal →
                     </Link>

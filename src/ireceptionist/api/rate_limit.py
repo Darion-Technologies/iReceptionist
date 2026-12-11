@@ -118,9 +118,10 @@ shared_rate_limiter = SlidingWindowRateLimiter()
 
 
 def get_client_ip(request: Request, *, trust_proxy_headers: bool = False) -> str:
-    """Extract client IP, reading X-Forwarded-For only when behind a trusted proxy."""
+    """Extract client IP, reading the rightmost X-Forwarded-For hop behind a trusted proxy."""
     if trust_proxy_headers:
-        xff = request.headers.get("X-Forwarded-For", "").split(",")[0].strip()
-        if xff:
-            return xff
+        raw_xff = request.headers.get("X-Forwarded-For", "")
+        hops = [h.strip() for h in raw_xff.split(",") if h.strip()]
+        if hops:
+            return hops[-1]
     return request.client.host if request.client else "unknown"

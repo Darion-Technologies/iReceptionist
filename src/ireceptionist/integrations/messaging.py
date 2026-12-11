@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import ipaddress
 import logging
+import re
+import socket
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
+from urllib.parse import urlparse
 
 import httpx
 
@@ -14,6 +18,40 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 MessagingProvider = Literal["dry_run", "twilio", "gupshup", "plivo", "msg91", "webhook"]
 _MSG91_BASE_URL = "https://control.msg91.com/api/v5"
+_BLOCKED_WEBHOOK_HOSTS = {"localhost", "metadata.google.internal"}
+
+
+def validate_outbound_webhook_url(url: str) -> str:
+    """Validate an outbound tenant webhook URL against SSRF targets."""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    parsed = urlparse(raw)
+    if parsed.scheme.lower() != "https":
+        raise ValueError("Notification webhook URL must use https://.")
+    host = (parsed.hostname or "").strip().lower()
+    if not host or host in _BLOCKED_WEBHOOK_HOSTS or host.endswith((".local", ".internal")):
+        raise ValueError("Notification webhook URL host is not permitted.")
+    try:
+        ip_obj = ipaddress.ip_address(host)
+        ips = [ip_obj]
+    except ValueError:
+        try:
+            addr_info = socket.getaddrinfo(host, parsed.port or 443, type=socket.SOCK_STREAM)
+            ips = [ipaddress.ip_address(item[4][0]) for item in addr_info]
+        except OSError:
+            ips = []
+    for ip_val in ips:
+        if (
+            ip_val.is_private
+            or ip_val.is_loopback
+            or ip_val.is_link_local
+            or ip_val.is_multicast
+            or ip_val.is_reserved
+            or ip_val.is_unspecified
+        ):
+            raise ValueError("Notification webhook URL cannot target private or internal IP addresses.")
+    return raw
 
 
 def _msg91_mobile(phone: str) -> str:
@@ -528,9 +566,10 @@ class MessagingDispatcher:
                 )
 
         if webhook_url:
-            async with httpx.AsyncClient(timeout=self._timeout) as client:
+            safe_webhook_url = validate_outbound_webhook_url(webhook_url)
+            async with httpx.AsyncClient(timeout=self._timeout, follow_redirects=False) as client:
                 resp = await client.post(
-                    webhook_url,
+                    safe_webhook_url,
                     json={
                         "event": "site_visit.confirmed",
                         "agency_name": agency_name,
@@ -628,7 +667,8 @@ class MessagingDispatcher:
             self.sent_messages.append(
                 {"channel": channel, "recipient": recipient, "message": message}
             )
-            logger.info("[DRY-RUN %s] -> %s: %s", channel.upper(), recipient, message)
+            redacted = re.sub(r"\b\d{4,8}\b", "<REDACTED_OTP>", message)
+            logger.info("[DRY-RUN %s] -> %s: %s", channel.upper(), recipient, redacted)
             return True
 
         try:

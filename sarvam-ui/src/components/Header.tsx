@@ -104,9 +104,9 @@ export function Header(_props: HeaderProps) {
               </div>
 
               <div className="relative flex justify-between items-center mx-auto w-10/12 2xl:max-w-width-mx py-3.5">
-                <a href="#" className="flex flex-1 items-center" onClick={() => setActiveMenu(null)}>
+                <SmartLink href="/" className="flex flex-1 items-center" onClick={() => setActiveMenu(null)}>
                   <BrandWordmark />
-                </a>
+                </SmartLink>
 
                 <nav className="flex items-center gap-0 shrink-0" aria-label="Main navigation">
                   {NAV_MENUS.map((menu) => {
@@ -248,7 +248,7 @@ export function Header(_props: HeaderProps) {
                       }`}
                     >
                       {currentMenu.cards.map((card) => (
-                        <a
+                        <SmartLink
                           key={card.title}
                           href={card.href}
                           target={card.external ? '_blank' : undefined}
@@ -274,7 +274,7 @@ export function Header(_props: HeaderProps) {
                               ↗
                             </span>
                           </div>
-                        </a>
+                        </SmartLink>
                       ))}
                     </div>
                   </div>
@@ -293,9 +293,9 @@ export function Header(_props: HeaderProps) {
                 }`}
               />
               <div className="relative flex justify-between items-center mx-auto w-[88%] py-3">
-                <a href="#" className="flex items-center" onClick={() => setMobileOpen(false)}>
+                <SmartLink href="/" className="flex items-center" onClick={() => setMobileOpen(false)}>
                   <BrandWordmark />
-                </a>
+                </SmartLink>
                 <div className="flex items-center gap-3">
                   <SmartLink href="/login" onClick={() => setMobileOpen(false)}>
                     <GlowButton variant="secondary" className="!px-4 !py-1.5 !text-sm !min-h-[36px]">
@@ -326,7 +326,7 @@ export function Header(_props: HeaderProps) {
                     </p>
                     <div className="grid grid-cols-1 gap-2">
                       {menu.primaryItems.map((item) => (
-                        <a
+                        <SmartLink
                           key={item.label}
                           href={item.href}
                           target={item.external ? '_blank' : undefined}
@@ -336,7 +336,7 @@ export function Header(_props: HeaderProps) {
                         >
                           <NavMenuIcon iconKey={item.iconKey} className={item.colorClass} />
                           <span className="font-matter font-medium text-sm">{item.label}</span>
-                        </a>
+                        </SmartLink>
                       ))}
                     </div>
                   </div>

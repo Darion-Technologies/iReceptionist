@@ -161,7 +161,7 @@ export function PricingPage() {
             </div>
             <Link
               to="/signup"
-              className="w-full h-10 rounded-xl bg-sr-indigo-600 hover:bg-sr-indigo-500 text-white text-xs font-medium flex items-center justify-center transition-colors"
+              className="w-full h-10 rounded-xl bg-sr-indigo-700 hover:bg-sr-indigo-800 text-white text-xs font-medium flex items-center justify-center transition-colors"
             >
               Start with {plan.name}
             </Link>

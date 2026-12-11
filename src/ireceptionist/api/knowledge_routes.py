@@ -63,8 +63,11 @@ def ingest_knowledge_document(
     except ClientConfigNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-    eff_dt = datetime.fromisoformat(payload.effective_from) if payload.effective_from else None
-    exp_dt = datetime.fromisoformat(payload.expires_at) if payload.expires_at else None
+    try:
+        eff_dt = datetime.fromisoformat(payload.effective_from) if payload.effective_from else None
+        exp_dt = datetime.fromisoformat(payload.expires_at) if payload.expires_at else None
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Invalid ISO timestamp in effective_from or expires_at.") from exc
     try:
         doc, contradictions = kb.ingest_document(
             client_id=client_id,
@@ -119,7 +122,7 @@ def approve_knowledge_document(
 class UpdateKnowledgeRequest(BaseModel):
     title: str | None = Field(default=None, min_length=2, max_length=160)
     source_type: KnowledgeSourceType | None = None
-    content_text: str | None = Field(default=None, min_length=10)
+    content_text: str | None = Field(default=None, min_length=10, max_length=40000)
 
 
 @router.patch("/api/v1/clients/{client_id}/knowledge/documents/{document_id}")

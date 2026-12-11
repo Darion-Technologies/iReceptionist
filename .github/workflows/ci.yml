@@ -43,7 +43,7 @@ jobs:
       - name: Install PostgreSQL client tools
         run: sudo apt-get update && sudo apt-get install -y postgresql-client
 
-      - name: Apply SQL migrations 001-010
+      - name: Apply SQL migrations 001-015
         run: |
           for f in migrations/0*.sql; do
             echo "Applying $f"
@@ -52,6 +52,11 @@ jobs:
 
       - name: Run Ruff lint checks
         run: uv run ruff check src tests
+
+      - name: Run Bandit SAST & pip-audit checks
+        run: |
+          uvx --python .venv/bin/python bandit -r src/ireceptionist -ll -s B104 -q
+          uvx --python .venv/bin/python pip-audit --path .venv/lib/python3.12/site-packages
 
       - name: Run Pytest suite (with live PostgreSQL RLS & pooled storage)
         run: uv run pytest -v
@@ -83,8 +88,8 @@ jobs:
     needs: [backend, frontend]
     steps:
       - uses: actions/checkout@v4
-      - name: Validate Compose files & build API image
+      - name: Validate Compose files & build API + Worker images
         run: |
           docker compose -f docker-compose.yml config --quiet
           docker compose -f docker-compose.prod.yml config --quiet
-          docker compose build api
+          docker compose build api voice-worker

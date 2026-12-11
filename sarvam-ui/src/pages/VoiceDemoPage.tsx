@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import { RemoteTrack, Room, RoomEvent, Track } from 'livekit-client';
+import type { RemoteTrack, Room } from 'livekit-client';
 import { PortalShell } from '../components/PortalShell';
 import { GlowButton } from '../components/SarvamPrimitives';
 import { apiFetch, ClientConfig, createEmptyClientConfig } from '../lib/api';
@@ -22,7 +22,8 @@ interface DemoTokenResponse {
 }
 
 export function VoiceDemoPage() {
-  const { clientId = '' } = useParams();
+  const { clientId: rawClientId } = useParams();
+  const clientId = (rawClientId ?? '').trim() || 'darion_demo_realty';
   const [config, setConfig] = useState<ClientConfig>(() => createEmptyClientConfig(clientId));
   const [isFallback, setIsFallback] = useState(false);
 
@@ -91,6 +92,7 @@ export function VoiceDemoPage() {
         }),
       });
 
+      const { Room, RoomEvent, Track } = await import('livekit-client');
       const room = new Room({ adaptiveStream: true, dynacast: true });
       roomRef.current = room;
       setRoomName(res.room_name);
@@ -270,7 +272,7 @@ export function VoiceDemoPage() {
                 onClick={() => setLang(code)}
                 className={`px-3 py-1 rounded-full text-xs font-matter-semi-mono border cursor-pointer transition-colors ${
                   lang === code
-                    ? 'bg-sr-indigo-600 text-white border-sr-indigo-600'
+                    ? 'bg-sr-indigo-700 text-white border-sr-indigo-700'
                     : 'bg-white border-st text-tx-secondary hover:text-tx'
                 }`}
               >

@@ -268,21 +268,28 @@ def build_tts_with_fallback(
             deepgram.TTS(model="aura-2-andromeda-en", api_key=settings.deepgram_api_key)
         )
     if profile.tts_provider != "cartesia" and settings.cartesia_api_key.strip():
+        raw_voice = (profile.tts_voice or "").strip()
+        cartesia_voice = (
+            raw_voice
+            if len(raw_voice) == 36 and raw_voice.count("-") == 4
+            else "f786b574-daa5-4673-aa0c-cbe3e8534c02"
+        )
         fallbacks.append(
             cartesia.TTS(
-                voice=profile.tts_voice or "f786b574-daa5-4673-aa0c-cbe3e8534c02",
+                voice=cartesia_voice,
                 language=(profile.tts_language or "en").split("-")[0],
                 api_key=settings.cartesia_api_key,
             )
         )
     if profile.tts_provider != "elevenlabs" and settings.eleven_api_key.strip():
-        fallbacks.append(
-            elevenlabs.TTS(
-                voice_id=profile.tts_voice,
-                language=(profile.tts_language or "en").split("-")[0],
-                api_key=settings.eleven_api_key,
-            )
-        )
+        raw_voice = (profile.tts_voice or "").strip()
+        el_kwargs: dict[str, Any] = {
+            "language": (profile.tts_language or "en").split("-")[0],
+            "api_key": settings.eleven_api_key,
+        }
+        if raw_voice and len(raw_voice) >= 16 and not raw_voice.startswith("svc-"):
+            el_kwargs["voice_id"] = raw_voice
+        fallbacks.append(elevenlabs.TTS(**el_kwargs))
     if not fallbacks:
         return primary, primary
     return lk_tts.FallbackAdapter([primary, *fallbacks], max_retry_per_tts=0), primary

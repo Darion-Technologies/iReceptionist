@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { Link, useLocation } from 'react-router-dom';
-import { apiFetch, AuthMeResponse } from '../lib/api';
+import { useAuth } from '../context/AuthContext';
 import { BrandWordmark, FourPointStar } from './SarvamPrimitives';
+import { ErrorBoundary } from './ui/ErrorBoundary';
 
 interface PortalShellProps {
   title: string;
@@ -21,11 +22,23 @@ export function PortalShell({
   children,
 }: PortalShellProps) {
   const { pathname } = useLocation();
-  const [authMe, setAuthMe] = useState<AuthMeResponse | null>(null);
+  const { authMe } = useAuth();
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   useEffect(() => {
-    apiFetch<AuthMeResponse>('/api/v1/auth/me').then(setAuthMe).catch(() => {});
-  }, []);
+    setMobileMenuOpen(false);
+  }, [pathname]);
+
+  useEffect(() => {
+    if (!mobileMenuOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setMobileMenuOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [mobileMenuOpen]);
 
   const navLinks = [
     { label: 'Home', to: '/' },
@@ -46,11 +59,16 @@ export function PortalShell({
         ]),
   ];
 
+  const isNavActive = (to: string) =>
+    to === '/'
+      ? pathname === '/'
+      : pathname === to || pathname.startsWith(to.split('/').slice(0, 2).join('/'));
+
   return (
-    <div className="min-h-screen bg-[#f4f5f8] text-tx font-matter flex flex-col">
+    <div className="min-h-screen bg-portal-bg text-tx font-matter flex flex-col">
       {/* Compact Sticky App Header */}
-      <header className="sticky top-0 z-40 h-14 bg-white border-b border-[#e4e6ef]">
-        <div className="mx-auto w-[94%] max-w-[1440px] h-full flex items-center justify-between gap-4">
+      <header className="sticky top-0 z-40 bg-white border-b border-portal-border">
+        <div className="mx-auto w-[94%] max-w-[1440px] h-14 flex items-center justify-between gap-4">
           <div className="flex items-center gap-6">
             <Link to="/" className="shrink-0">
               <BrandWordmark />
@@ -58,10 +76,7 @@ export function PortalShell({
 
             <nav className="hidden md:flex items-center gap-1" aria-label="App navigation">
               {navLinks.map((item) => {
-                const active =
-                  item.to === '/'
-                    ? pathname === '/'
-                    : pathname === item.to || pathname.startsWith(item.to.split('/').slice(0, 2).join('/'));
+                const active = isNavActive(item.to);
                 return (
                   <Link
                     key={item.to}
@@ -69,7 +84,7 @@ export function PortalShell({
                     className={`px-3 py-1.5 rounded-lg text-[13px] transition-colors ${
                       active
                         ? 'bg-sr-indigo-50 text-sr-indigo-800 font-medium'
-                        : 'text-tx-secondary hover:text-tx hover:bg-[#f4f5f8]'
+                        : 'text-tx-secondary hover:text-tx hover:bg-portal-bg'
                     }`}
                   >
                     {item.label}
@@ -92,12 +107,52 @@ export function PortalShell({
                 {isFallback ? 'Preview' : 'API Live'}
               </span>
             )}
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen((v) => !v)}
+              aria-label="Toggle navigation menu"
+              aria-expanded={mobileMenuOpen}
+              className="md:hidden p-1.5 rounded-lg border border-portal-border text-tx hover:bg-portal-bg cursor-pointer"
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                {mobileMenuOpen ? (
+                  <path d="M18 6 6 18M6 6l12 12" />
+                ) : (
+                  <path d="M4 6h16M4 12h16M4 18h16" />
+                )}
+              </svg>
+            </button>
           </div>
         </div>
+
+        {mobileMenuOpen && (
+          <nav
+            aria-label="Mobile app navigation"
+            className="md:hidden border-t border-portal-border bg-white px-[3%] py-3 space-y-1 shadow-lg"
+          >
+            {navLinks.map((item) => {
+              const active = isNavActive(item.to);
+              return (
+                <Link
+                  key={item.to}
+                  to={item.to}
+                  onClick={() => setMobileMenuOpen(false)}
+                  className={`block px-3 py-2 rounded-lg text-sm transition-colors ${
+                    active
+                      ? 'bg-sr-indigo-50 text-sr-indigo-800 font-medium'
+                      : 'text-tx-secondary hover:text-tx hover:bg-portal-bg'
+                  }`}
+                >
+                  {item.label}
+                </Link>
+              );
+            })}
+          </nav>
+        )}
       </header>
 
       <main className="flex-1 mx-auto w-[94%] max-w-[1440px] py-5">
-        <div className="rounded-xl bg-white border border-[#e4e6ef] px-5 py-4 mb-5 flex flex-col md:flex-row md:items-center justify-between gap-3">
+        <div className="rounded-xl bg-white border border-portal-border px-5 py-4 mb-5 flex flex-col md:flex-row md:items-center justify-between gap-3">
           <div>
             {badge && (
               <div className="inline-flex items-center gap-1.5 text-[10px] font-matter-semi-mono uppercase tracking-wider text-sr-indigo-800 mb-1">
@@ -111,7 +166,9 @@ export function PortalShell({
           {rightSlot && <div className="flex flex-wrap items-center gap-2 shrink-0">{rightSlot}</div>}
         </div>
 
-        {children}
+        <ErrorBoundary title="Unable to display this section">
+          {children}
+        </ErrorBoundary>
       </main>
     </div>
   );

@@ -915,9 +915,10 @@ class CallStorage:
         )
 
     def list_dashboard_records(
-        self, client_id: str | None = None
+        self, client_id: str | None = None, *, limit: int | None = 100
     ) -> tuple[list[CallSessionRecord], list[LeadRecord], list[SiteVisitBookingRecord]]:
-        """Fetch recent calls, leads, and bookings in a single pipelined DB round-trip."""
+        """Fetch calls, leads, and bookings in a single pipelined DB round-trip."""
+        eff_limit = max(1, int(limit)) if limit is not None else 1_000_000_000
         if self.is_postgres_enabled:
             with pg_pipeline(
                 self._database_url,
@@ -926,26 +927,29 @@ class CallStorage:
             ) as conn:
                 if client_id:
                     q_calls = conn.execute(
-                        "SELECT * FROM call_sessions WHERE client_id = %s ORDER BY started_at DESC LIMIT 100",
-                        (client_id,),
+                        "SELECT * FROM call_sessions WHERE client_id = %s ORDER BY started_at DESC LIMIT %s",
+                        (client_id, eff_limit),
                     )
                     q_leads = conn.execute(
-                        "SELECT * FROM qualified_leads WHERE client_id = %s ORDER BY created_at DESC LIMIT 100",
-                        (client_id,),
+                        "SELECT * FROM qualified_leads WHERE client_id = %s ORDER BY created_at DESC LIMIT %s",
+                        (client_id, eff_limit),
                     )
                     q_bookings = conn.execute(
-                        "SELECT * FROM site_visit_bookings WHERE client_id = %s ORDER BY scheduled_start ASC LIMIT 100",
-                        (client_id,),
+                        "SELECT * FROM site_visit_bookings WHERE client_id = %s ORDER BY scheduled_start ASC LIMIT %s",
+                        (client_id, eff_limit),
                     )
                 else:
                     q_calls = conn.execute(
-                        "SELECT * FROM call_sessions ORDER BY started_at DESC LIMIT 100"
+                        "SELECT * FROM call_sessions ORDER BY started_at DESC LIMIT %s",
+                        (eff_limit,),
                     )
                     q_leads = conn.execute(
-                        "SELECT * FROM qualified_leads ORDER BY created_at DESC LIMIT 100"
+                        "SELECT * FROM qualified_leads ORDER BY created_at DESC LIMIT %s",
+                        (eff_limit,),
                     )
                     q_bookings = conn.execute(
-                        "SELECT * FROM site_visit_bookings ORDER BY scheduled_start ASC LIMIT 100"
+                        "SELECT * FROM site_visit_bookings ORDER BY scheduled_start ASC LIMIT %s",
+                        (eff_limit,),
                     )
             return (
                 [self._row_to_call_session(r) for r in q_calls.fetchall()],
@@ -953,9 +957,9 @@ class CallStorage:
                 [self._row_to_booking(r) for r in q_bookings.fetchall()],
             )
         return (
-            self.list_call_sessions(client_id=client_id),
-            self.list_leads(client_id=client_id),
-            self.list_bookings(client_id=client_id),
+            self.list_call_sessions(client_id=client_id, limit=limit),
+            self.list_leads(client_id=client_id, limit=limit),
+            self.list_bookings(client_id=client_id, limit=limit),
         )
 
     def get_overview_counts(self) -> dict[str, int]:
@@ -1000,8 +1004,9 @@ class CallStorage:
         }
 
     def list_call_sessions(
-        self, client_id: str | None = None
+        self, client_id: str | None = None, *, limit: int | None = 100
     ) -> list[CallSessionRecord]:
+        eff_limit = max(1, int(limit)) if limit is not None else 1_000_000_000
         if self.is_postgres_enabled:
             with pg_pipeline(
                 self._database_url,
@@ -1010,24 +1015,26 @@ class CallStorage:
             ) as conn:
                 if client_id:
                     q = conn.execute(
-                        "SELECT * FROM call_sessions WHERE client_id = %s ORDER BY started_at DESC LIMIT 100",
-                        (client_id,),
+                        "SELECT * FROM call_sessions WHERE client_id = %s ORDER BY started_at DESC LIMIT %s",
+                        (client_id, eff_limit),
                     )
                 else:
                     q = conn.execute(
-                        "SELECT * FROM call_sessions ORDER BY started_at DESC LIMIT 100"
+                        "SELECT * FROM call_sessions ORDER BY started_at DESC LIMIT %s",
+                        (eff_limit,),
                     )
             return [self._row_to_call_session(r) for r in q.fetchall()]
         if self.is_sqlite_enabled:
             with self._sqlite_conn() as conn:
                 if client_id:
                     rows = conn.execute(
-                        "SELECT * FROM call_sessions WHERE client_id = ? ORDER BY started_at DESC LIMIT 100",
-                        (client_id,),
+                        "SELECT * FROM call_sessions WHERE client_id = ? ORDER BY started_at DESC LIMIT ?",
+                        (client_id, eff_limit),
                     ).fetchall()
                 else:
                     rows = conn.execute(
-                        "SELECT * FROM call_sessions ORDER BY started_at DESC LIMIT 100"
+                        "SELECT * FROM call_sessions ORDER BY started_at DESC LIMIT ?",
+                        (eff_limit,),
                     ).fetchall()
                 return [
                     CallSessionRecord(
@@ -1050,7 +1057,34 @@ class CallStorage:
             sessions = [s for s in sessions if s.client_id == client_id]
         return sorted(sessions, key=lambda item: item.started_at, reverse=True)
 
-    def list_leads(self, client_id: str | None = None) -> list[LeadRecord]:
+    def get_lead(self, lead_id: str) -> LeadRecord | None:
+        if self.is_postgres_enabled:
+            try:
+                from uuid import UUID
+
+                UUID(lead_id)
+            except ValueError:
+                return None
+            with (
+                pg_connection(
+                    self._database_url,
+                    row_factory=dict_row,
+                    tenant_id="*",
+                    read_only=True,
+                ) as conn,
+                conn.cursor() as cur,
+            ):
+                cur.execute("SELECT * FROM qualified_leads WHERE id = %s::uuid", (lead_id,))
+                r = cur.fetchone()
+                return self._row_to_lead(r) if r else None
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                r = conn.execute("SELECT * FROM qualified_leads WHERE id = ?", (lead_id,)).fetchone()
+                return self._row_to_lead(r, is_sqlite=True) if r else None
+        return self._leads.get(lead_id)
+
+    def list_leads(self, client_id: str | None = None, *, limit: int | None = 100) -> list[LeadRecord]:
+        eff_limit = max(1, int(limit)) if limit is not None else 1_000_000_000
         if self.is_postgres_enabled:
             with pg_pipeline(
                 self._database_url,
@@ -1059,24 +1093,26 @@ class CallStorage:
             ) as conn:
                 if client_id:
                     q = conn.execute(
-                        "SELECT * FROM qualified_leads WHERE client_id = %s ORDER BY created_at DESC LIMIT 100",
-                        (client_id,),
+                        "SELECT * FROM qualified_leads WHERE client_id = %s ORDER BY created_at DESC LIMIT %s",
+                        (client_id, eff_limit),
                     )
                 else:
                     q = conn.execute(
-                        "SELECT * FROM qualified_leads ORDER BY created_at DESC LIMIT 100"
+                        "SELECT * FROM qualified_leads ORDER BY created_at DESC LIMIT %s",
+                        (eff_limit,),
                     )
             return [self._row_to_lead(r) for r in q.fetchall()]
         if self.is_sqlite_enabled:
             with self._sqlite_conn() as conn:
                 if client_id:
                     rows = conn.execute(
-                        "SELECT * FROM qualified_leads WHERE client_id = ? ORDER BY created_at DESC LIMIT 100",
-                        (client_id,),
+                        "SELECT * FROM qualified_leads WHERE client_id = ? ORDER BY created_at DESC LIMIT ?",
+                        (client_id, eff_limit),
                     ).fetchall()
                 else:
                     rows = conn.execute(
-                        "SELECT * FROM qualified_leads ORDER BY created_at DESC LIMIT 100"
+                        "SELECT * FROM qualified_leads ORDER BY created_at DESC LIMIT ?",
+                        (eff_limit,),
                     ).fetchall()
                 return [
                     LeadRecord(
@@ -1103,8 +1139,9 @@ class CallStorage:
         return sorted(leads, key=lambda item: item.created_at, reverse=True)
 
     def list_bookings(
-        self, client_id: str | None = None
+        self, client_id: str | None = None, *, limit: int | None = 100
     ) -> list[SiteVisitBookingRecord]:
+        eff_limit = max(1, int(limit)) if limit is not None else 1_000_000_000
         if self.is_postgres_enabled:
             with pg_pipeline(
                 self._database_url,
@@ -1113,24 +1150,26 @@ class CallStorage:
             ) as conn:
                 if client_id:
                     q = conn.execute(
-                        "SELECT * FROM site_visit_bookings WHERE client_id = %s ORDER BY scheduled_start ASC LIMIT 100",
-                        (client_id,),
+                        "SELECT * FROM site_visit_bookings WHERE client_id = %s ORDER BY scheduled_start ASC LIMIT %s",
+                        (client_id, eff_limit),
                     )
                 else:
                     q = conn.execute(
-                        "SELECT * FROM site_visit_bookings ORDER BY scheduled_start ASC LIMIT 100"
+                        "SELECT * FROM site_visit_bookings ORDER BY scheduled_start ASC LIMIT %s",
+                        (eff_limit,),
                     )
             return [self._row_to_booking(r) for r in q.fetchall()]
         if self.is_sqlite_enabled:
             with self._sqlite_conn() as conn:
                 if client_id:
                     rows = conn.execute(
-                        "SELECT * FROM site_visit_bookings WHERE client_id = ? ORDER BY scheduled_start ASC LIMIT 100",
-                        (client_id,),
+                        "SELECT * FROM site_visit_bookings WHERE client_id = ? ORDER BY scheduled_start ASC LIMIT ?",
+                        (client_id, eff_limit),
                     ).fetchall()
                 else:
                     rows = conn.execute(
-                        "SELECT * FROM site_visit_bookings ORDER BY scheduled_start ASC LIMIT 100"
+                        "SELECT * FROM site_visit_bookings ORDER BY scheduled_start ASC LIMIT ?",
+                        (eff_limit,),
                     ).fetchall()
                 return [
                     SiteVisitBookingRecord(
@@ -1562,7 +1601,9 @@ class CallStorage:
 
     def export_caller_data(self, client_id: str, phone: str) -> dict[str, Any]:
         """Export all stored call sessions, leads, bookings, and transcripts for one caller phone."""
-        all_calls, all_leads, all_bookings = self.list_dashboard_records(client_id=client_id)
+        all_calls, all_leads, all_bookings = self.list_dashboard_records(
+            client_id=client_id, limit=None
+        )
         matching_calls = [
             c
             for c in all_calls
@@ -1722,7 +1763,7 @@ class CallStorage:
         qualification_notes: str | None = None,
     ) -> LeadRecord | None:
         now = datetime.now(UTC)
-        existing = next((x for x in self.list_leads() if x.id == lead_id), None)
+        existing = self.get_lead(lead_id)
         if existing is None:
             return None
         new_name = caller_name.strip() if caller_name is not None else existing.caller_name
@@ -1747,7 +1788,7 @@ class CallStorage:
                         caller_phone = %s,
                         budget_min_inr = %s,
                         budget_max_inr = %s,
-                        preferred_locations = %s::jsonb,
+                        preferred_locations = %s::text[],
                         asset_category = %s,
                         acquisition_timeline = %s,
                         qualification_status = %s,
@@ -1761,7 +1802,7 @@ class CallStorage:
                         new_phone,
                         new_bmin,
                         new_bmax,
-                        json.dumps(new_locs),
+                        new_locs,
                         new_cat,
                         new_tl,
                         new_status,
@@ -1831,7 +1872,7 @@ class CallStorage:
         return rec
 
     def delete_lead(self, lead_id: str) -> bool:
-        existing = next((x for x in self.list_leads() if x.id == lead_id), None)
+        existing = self.get_lead(lead_id)
         if existing is None:
             return False
         if self.is_postgres_enabled:
