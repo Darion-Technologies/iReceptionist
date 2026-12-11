@@ -123,6 +123,7 @@ class StructuredActionProposal(BaseModel):
     message_summary: str = Field(default="", max_length=600)
     rationale: str = Field(default="", max_length=400)
     proposed_by: Literal["rule_engine", "ai_assistant", "staff"] = "rule_engine"
+    channel: Literal["messaging", "voice", "voice_then_messaging"] = "messaging"
     scheduled_delay_minutes: int = Field(default=0, ge=0, le=10080)
     metadata: dict[str, Any] = Field(default_factory=dict)
 

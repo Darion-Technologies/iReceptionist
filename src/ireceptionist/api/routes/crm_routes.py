@@ -25,6 +25,7 @@ from ireceptionist.api.auth_routes import (
 from ireceptionist.api.deps import (
     SettingsDep,
     StorageDep,
+    WhatsAppStorageDep,
     validate_client_config_security,
 )
 from ireceptionist.api.rate_limit import SlidingWindowRateLimiter, get_client_ip
@@ -419,11 +420,13 @@ def erase_dpdp_caller_data(
     payload: DpdpEraseRequest,
     settings: SettingsDep,
     storage: StorageDep,
+    whatsapp_store: WhatsAppStorageDep,
     ctx: SessionCtxDep,
 ) -> dict[str, Any]:
     _require_client_admin(client_id, settings, ctx)
     counts = storage.erase_caller_pii(client_id, payload.phone)
-    return {"erased": True, "client_id": client_id, **counts}
+    messaging_erased = whatsapp_store.erase_phone_records(client_id, payload.phone)
+    return {"erased": True, "client_id": client_id, "messaging_erased": messaging_erased, **counts}
 
 
 @router.post("/api/v1/demo/token")

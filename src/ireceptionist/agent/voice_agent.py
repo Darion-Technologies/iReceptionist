@@ -79,6 +79,31 @@ _RETURNING_GREETINGS = (
     "Good day {name}, thank you for calling {agency} again. {agent_name} here — how can I assist you?",
 )
 
+_OUTBOUND_PURPOSE_PHRASES: dict[str, str] = {
+    "missed_call_callback": "I saw we missed your call earlier and wanted to check how we can help you",
+    "nurture_followup": "I am following up on your recent inquiry with us",
+    "reschedule_recovery": "I am calling to help reschedule your appointment at a convenient time",
+    "visit_reminder": "I am calling with a quick reminder regarding your upcoming visit",
+    "test_call": "this is a quick verification call from our automated reception desk",
+    "custom": "I am reaching out regarding your inquiry with us",
+}
+
+
+def build_outbound_opening_greeting(
+    *,
+    agency_name: str,
+    agent_name: str,
+    caller_name: str = "",
+    purpose: str = "custom",
+) -> str:
+    """Return a polite spoken greeting tailored for an outbound AI call."""
+    name_part = f" {caller_name.split()[0]}" if caller_name.strip() else ""
+    reason = _OUTBOUND_PURPOSE_PHRASES.get(purpose.strip(), _OUTBOUND_PURPOSE_PHRASES["custom"])
+    return (
+        f"Hello{name_part}, this is {agent_name} calling from {agency_name}. "
+        f"{reason[0].upper()}{reason[1:]}. Is this a good time to speak for a moment?"
+    )
+
 _AWAY_CHECKINS = (
     "Hello? Are you still there?",
     "Take your time — just let me know whenever you're ready.",
@@ -192,10 +217,53 @@ def _extract_caller_phone(ctx: agents.JobContext) -> str:
 def _extract_called_did(ctx: agents.JobContext) -> str:
     for participant in ctx.room.remote_participants.values():
         attrs = getattr(participant, "attributes", {}) or {}
-        did = attrs.get("sip.trunkPhoneNumber") or attrs.get("sip.to")
+        did = (
+            attrs.get("sip.h.x-called-did")
+            or attrs.get("sip.h.X-Called-DID")
+            or attrs.get("sip.trunkPhoneNumber")
+            or attrs.get("sip.to")
+        )
         if did:
             return str(did)
     return ""
+
+
+def _extract_sip_context(ctx: agents.JobContext) -> tuple[str, str]:
+    """Return `(client_id, branch_id)` forwarded via Plivo/LiveKit SIP headers if present."""
+    for participant in ctx.room.remote_participants.values():
+        attrs = getattr(participant, "attributes", {}) or {}
+        cid = attrs.get("sip.h.x-client-id") or attrs.get("sip.h.X-Client-ID") or ""
+        bid = attrs.get("sip.h.x-branch-id") or attrs.get("sip.h.X-Branch-ID") or ""
+        if cid or bid:
+            return str(cid).strip(), str(bid).strip()
+    return "", ""
+
+
+def _extract_outbound_context(
+    ctx: agents.JobContext, job_meta: dict[str, Any] | None = None
+) -> tuple[str, str]:
+    """Return `(direction, outbound_id)` from LiveKit SIP headers or job metadata."""
+    meta = job_meta or {}
+    meta_oid = str(meta.get("outbound_call_id") or "").strip()
+    meta_dir = str(meta.get("direction") or "").strip().lower()
+    for participant in ctx.room.remote_participants.values():
+        attrs = getattr(participant, "attributes", {}) or {}
+        direction = (
+            attrs.get("sip.h.x-call-direction")
+            or attrs.get("sip.h.X-Call-Direction")
+            or ""
+        )
+        oid = (
+            attrs.get("sip.h.x-outbound-id")
+            or attrs.get("sip.h.X-Outbound-ID")
+            or ""
+        )
+        if direction or oid:
+            clean_dir = "outbound" if str(direction).strip().lower() == "outbound" or oid else "inbound"
+            return clean_dir, str(oid).strip()
+    if meta_oid or meta_dir == "outbound":
+        return "outbound", meta_oid
+    return "inbound", ""
 
 
 def _build_stt_keyterms(config) -> list[str]:
@@ -249,18 +317,50 @@ async def entrypoint(ctx: agents.JobContext) -> None:
     await ctx.connect()
     await ctx.wait_for_participant()
 
+    from ireceptionist.integrations.telephony_storage import TelephonyStorage
+
     is_prod = settings.app_env.lower() == "production"
+    call_direction, outbound_id = _extract_outbound_context(ctx, job_meta)
+    t_store = TelephonyStorage(database_url=db_url, sqlite_path=sqlite_path)
+    outbound_rec = (
+        await asyncio.to_thread(t_store.get_outbound_call, outbound_id)
+        if outbound_id
+        else None
+    )
+    if outbound_rec is not None:
+        call_direction = "outbound"
+
     extracted_did = _extract_called_did(ctx)
+    sip_client_id, sip_branch_id = _extract_sip_context(ctx)
     called_did = (
-        extracted_did
-        if is_prod
-        else (extracted_did or settings.plivo_did_number or settings.exotel_did_number)
+        outbound_rec.from_did
+        if outbound_rec is not None
+        else (
+            extracted_did
+            if is_prod
+            else (extracted_did or settings.plivo_did_number or settings.exotel_did_number)
+        )
     )
     try:
-        if job_meta.get("client_id"):
+        resolved_client_id = str(
+            (outbound_rec.client_id if outbound_rec is not None else "")
+            or job_meta.get("client_id")
+            or sip_client_id
+            or ""
+        ).strip()
+        if outbound_rec is not None and not sip_branch_id and outbound_rec.branch_id:
+            sip_branch_id = outbound_rec.branch_id
+        if not resolved_client_id and called_did:
+            pool_route = await asyncio.to_thread(t_store.resolve_did_route, called_did)
+            if pool_route is not None:
+                resolved_client_id = pool_route.client_id
+                if not sip_branch_id and pool_route.branch_id:
+                    sip_branch_id = pool_route.branch_id
+
+        if resolved_client_id:
             config = await asyncio.to_thread(
                 load_client_config,
-                str(job_meta["client_id"]),
+                resolved_client_id,
                 settings.client_configs_dir,
                 database_url=settings.database_url,
             )
@@ -281,7 +381,14 @@ async def entrypoint(ctx: agents.JobContext) -> None:
             logger.debug("Skipping room cleanup after routing rejection", exc_info=True)
         return
 
-    requested_lang = job_meta.get("language")
+    from ireceptionist.integrations.whatsapp_storage import WhatsAppStorage
+
+    wa_store = WhatsAppStorage(database_url=db_url, sqlite_path=sqlite_path)
+    messaging = MessagingDispatcher.for_tenant(config.client_id, settings, whatsapp_store=wa_store)
+
+    requested_lang = (
+        (outbound_rec.language if outbound_rec is not None else "") or job_meta.get("language")
+    )
     if isinstance(requested_lang, str) and requested_lang in {"en-IN", "te-IN", "hi-IN"}:
         config.voice_pipeline.tts_language = requested_lang
 
@@ -293,10 +400,21 @@ async def entrypoint(ctx: agents.JobContext) -> None:
         timezone=config.agency.timezone,
     )
 
-    caller_phone = _extract_caller_phone(ctx)
+    caller_phone = (
+        outbound_rec.to_phone
+        if outbound_rec is not None and outbound_rec.to_phone
+        else _extract_caller_phone(ctx)
+    )
 
     async def _noop_returning() -> None:
         return None
+
+    session_meta: dict[str, Any] = {"direction": call_direction}
+    if outbound_rec is not None:
+        session_meta["outbound_call_id"] = outbound_rec.id
+        session_meta["purpose"] = outbound_rec.purpose
+        if outbound_rec.workflow_run_id:
+            session_meta["workflow_run_id"] = outbound_rec.workflow_run_id
 
     returning_caller, call_record, should_failover = await asyncio.gather(
         asyncio.to_thread(storage.find_returning_caller, config.client_id, caller_phone)
@@ -308,9 +426,17 @@ async def entrypoint(ctx: agents.JobContext) -> None:
             room_name=ctx.room.name,
             caller_number=caller_phone,
             called_did=called_did,
+            metadata=session_meta,
         ),
         asyncio.to_thread(billing.should_failover_inbound, config.client_id),
     )
+    if outbound_rec is not None:
+        await asyncio.to_thread(
+            t_store.update_outbound_call,
+            outbound_rec.id,
+            client_id=config.client_id,
+            call_session_id=call_record.id,
+        )
 
     profile = config.voice_pipeline
     session_tts, primary_tts = build_tts_with_fallback(profile, settings)
@@ -564,6 +690,9 @@ async def entrypoint(ctx: agents.JobContext) -> None:
                         client_id=config.client_id,
                         call_session_id=call_record.id,
                         duration_seconds=max(1, duration_sec),
+                        metadata={"direction": call_direction, "outbound_call_id": outbound_id}
+                        if call_direction == "outbound"
+                        else None,
                     )
                     from ireceptionist.api.billing_routes import (
                         maybe_dispatch_quota_alert,
@@ -572,6 +701,28 @@ async def entrypoint(ctx: agents.JobContext) -> None:
                     await maybe_dispatch_quota_alert(config.client_id, settings, billing)
                 except Exception:
                     logger.exception("Failed to record call usage for session %s", call_record.id)
+            if outbound_rec is not None and outbound_rec.workflow_run_id and duration_sec >= 5:
+                try:
+                    from ireceptionist.operations import OperationsStorage
+
+                    ops_store = OperationsStorage(database_url=db_url, sqlite_path=sqlite_path)
+                    await asyncio.to_thread(
+                        ops_store.record_outcome_evidence,
+                        client_id=config.client_id,
+                        opportunity_id=outbound_rec.opportunity_id or None,
+                        workflow_run_id=outbound_rec.workflow_run_id,
+                        stage="customer_acknowledged",
+                        evidence_source="provider_webhook",
+                        confidence="high",
+                        attribution_key=f"outbound_voice_connected:{call_record.id}",
+                        provenance={
+                            "outbound_call_id": outbound_rec.id,
+                            "call_session_id": call_record.id,
+                            "duration_seconds": duration_sec,
+                        },
+                    )
+                except Exception:
+                    logger.debug("Skipping outbound outcome evidence write", exc_info=True)
             if state.hangup_requested:
                 await asyncio.sleep(0.45)
                 try:
@@ -582,11 +733,26 @@ async def entrypoint(ctx: agents.JobContext) -> None:
 
         asyncio.create_task(_finalize_call_session())
 
+    outbound_prompt_ctx: dict[str, Any] | None = None
+    if call_direction == "outbound":
+        outbound_prompt_ctx = {
+            "purpose": outbound_rec.purpose if outbound_rec is not None else "custom",
+            "caller_name": (
+                (outbound_rec.caller_name if outbound_rec is not None else "")
+                or (returning_caller.caller_name if returning_caller is not None else "")
+            ),
+            "summary": str((outbound_rec.prompt_context or {}).get("summary") or "")
+            if outbound_rec is not None
+            else "",
+        }
+
     agent = RealEstateReceptionistAgent(
         instructions=build_agent_instructions(
             config,
             caller_phone=caller_phone,
             returning_caller=returning_caller,
+            call_direction="outbound" if call_direction == "outbound" else "inbound",
+            outbound_context=outbound_prompt_ctx,
         ),
         tools=toolset.as_tools(),
     )
@@ -635,7 +801,18 @@ async def entrypoint(ctx: agents.JobContext) -> None:
     bg_audio_task = asyncio.create_task(_start_bg_audio())
 
     agent_name = (getattr(config.agency, "agent_name", "") or "Kavya").strip() or "Kavya"
-    if returning_caller is not None and returning_caller.caller_name:
+    if call_direction == "outbound":
+        ob_name = (
+            (outbound_rec.caller_name if outbound_rec is not None else "")
+            or (returning_caller.caller_name if returning_caller is not None else "")
+        )
+        greeting = build_outbound_opening_greeting(
+            agency_name=config.agency.name,
+            agent_name=agent_name,
+            caller_name=ob_name,
+            purpose=outbound_rec.purpose if outbound_rec is not None else "custom",
+        )
+    elif returning_caller is not None and returning_caller.caller_name:
         first_name = returning_caller.caller_name.split()[0]
         greeting = random.choice(_RETURNING_GREETINGS).format(
             name=first_name,

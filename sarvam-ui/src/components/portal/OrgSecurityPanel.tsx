@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
+import { integrationsApi } from '../../lib/integrationsApi';
 import {
   BranchItem,
   ClientInviteItem,
@@ -22,6 +23,7 @@ export function OrgSecurityPanel({ clientId, onNotify }: Props) {
   const [branchName, setBranchName] = useState('');
   const [branchCity, setBranchCity] = useState('');
   const [branchDid, setBranchDid] = useState('');
+  const [poolDids, setPoolDids] = useState<string[]>([]);
 
   const [deptName, setDeptName] = useState('');
   const [deptBranchId, setDeptBranchId] = useState('');
@@ -32,16 +34,18 @@ export function OrgSecurityPanel({ clientId, onNotify }: Props) {
   const loadOrgSecurity = useCallback(async () => {
     setLoadError(null);
     try {
-      const [bRes, dRes, iRes, aRes] = await Promise.all([
+      const [bRes, dRes, iRes, aRes, telRes] = await Promise.all([
         operationsApi.listBranches(clientId),
         operationsApi.listDepartments(clientId),
         operationsApi.listInvites(clientId),
         operationsApi.listClientAuditLogs(clientId),
+        integrationsApi.getClientTelephony(clientId).catch(() => null),
       ]);
       setBranches(bRes);
       setDepartments(dRes);
       setInvites(iRes);
       setAuditLogs(aRes);
+      setPoolDids((telRes?.available_pool || []).map((n) => n.e164_number));
     } catch (err) {
       setLoadError(
         err instanceof Error ? err.message : 'Unable to load organization & security settings.'
@@ -58,11 +62,16 @@ export function OrgSecurityPanel({ clientId, onNotify }: Props) {
     if (busy) return;
     setBusy(true);
     try {
-      await operationsApi.createBranch(clientId, {
+      const created = await operationsApi.createBranch(clientId, {
         name: branchName,
         city: branchCity,
         telephony_did: branchDid,
       });
+      if (branchDid && poolDids.includes(branchDid)) {
+        await integrationsApi
+          .claimClientNumber(clientId, { e164_number: branchDid, branch_id: created.id })
+          .catch(() => null);
+      }
       setBranchName('');
       setBranchCity('');
       setBranchDid('');
@@ -162,13 +171,29 @@ export function OrgSecurityPanel({ clientId, onNotify }: Props) {
               className="h-8 px-2.5 rounded-lg border border-[#dcdfe9]"
             />
             <div className="flex gap-1.5">
-              <input
-                type="text"
-                value={branchDid}
-                onChange={(e) => setBranchDid(e.target.value)}
-                placeholder="DID (optional)"
-                className="w-full h-8 px-2.5 rounded-lg border border-[#dcdfe9]"
-              />
+              {poolDids.length > 0 ? (
+                <select
+                  aria-label="Branch DID"
+                  value={branchDid}
+                  onChange={(e) => setBranchDid(e.target.value)}
+                  className="w-full h-8 px-2 rounded-lg border border-[#dcdfe9] bg-white font-mono text-[11px]"
+                >
+                  <option value="">DID (optional)</option>
+                  {poolDids.map((d) => (
+                    <option key={d} value={d}>
+                      {d}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  type="text"
+                  value={branchDid}
+                  onChange={(e) => setBranchDid(e.target.value)}
+                  placeholder="DID (optional)"
+                  className="w-full h-8 px-2.5 rounded-lg border border-[#dcdfe9]"
+                />
+              )}
               <button
                 type="submit"
                 disabled={busy}

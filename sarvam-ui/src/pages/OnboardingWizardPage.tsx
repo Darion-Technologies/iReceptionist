@@ -4,6 +4,7 @@ import { PortalShell } from '../components/PortalShell';
 import { ErrorBanner } from '../components/ui/StateViews';
 import { useAuth } from '../context/AuthContext';
 import { apiFetch, ClientConfig, VerticalType } from '../lib/api';
+import { ClientTelephonyState, ClientWhatsAppState, integrationsApi } from '../lib/integrationsApi';
 import { sanitizeNextPath } from '../lib/navigation';
 
 const STEP_TITLES = [
@@ -53,6 +54,13 @@ export function OnboardingWizardPage() {
   const [whatsappEnabled, setWhatsappEnabled] = useState(true);
   const [smsEnabled, setSmsEnabled] = useState(true);
 
+  // Step 5 (Launch Checklist): instant telephony & WhatsApp setup
+  const [telephonyState, setTelephonyState] = useState<ClientTelephonyState | null>(null);
+  const [waState, setWaState] = useState<ClientWhatsAppState | null>(null);
+  const [selectedDid, setSelectedDid] = useState('');
+  const [channelBusy, setChannelBusy] = useState(false);
+  const [channelNotice, setChannelNotice] = useState<string | null>(null);
+
   useEffect(() => {
     if (authLoading || !authMe) return;
     const nextEncoded = encodeURIComponent(`${location.pathname}${location.search}`);
@@ -97,6 +105,18 @@ export function OnboardingWizardPage() {
           setFaqQuestion(cfg.faqs[0].question);
           setFaqAnswer(cfg.faqs[0].answer);
         }
+        Promise.all([
+          integrationsApi.getClientTelephony(targetId).catch(() => null),
+          integrationsApi.getClientWhatsApp(targetId).catch(() => null),
+        ]).then(([telRes, waRes]) => {
+          if (telRes) {
+            setTelephonyState(telRes);
+            if (telRes.available_pool[0]) {
+              setSelectedDid(telRes.available_pool[0].e164_number);
+            }
+          }
+          if (waRes) setWaState(waRes);
+        });
       })
       .catch((err) => {
         setErrorMsg(err instanceof Error ? err.message : 'Unable to load workspace settings.');
@@ -353,6 +373,116 @@ export function OnboardingWizardPage() {
                 <p>✓ <strong>Visit Windows:</strong> {durationMins} min slots from {startHour}:00 to {endHour}:00</p>
                 <p>✓ <strong>Featured Listing:</strong> {itemName || 'Default catalog'}</p>
                 <p>✓ <strong>Next step inside Portal:</strong> Click <strong>Sign in with Google</strong> under <strong>Calendar Sync</strong> to connect your team calendar.</p>
+              </div>
+
+              {/* Instant Go-Live: AI Phone Number & WhatsApp */}
+              <div className="rounded-xl border border-[#e4e6ef] bg-white p-4 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="font-matter font-semibold text-sm text-tx">
+                    Instant Phone Line &amp; WhatsApp
+                  </h3>
+                  <span className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 font-matter-semi-mono text-[10px] uppercase">
+                    WhatsApp {waState?.platform_shared_ready ? 'Ready (Platform Verified)' : 'Configured'}
+                  </span>
+                </div>
+
+                {channelNotice && (
+                  <p className="text-xs text-sr-indigo-800 bg-sr-indigo-50 border border-sr-indigo-200 rounded-lg px-3 py-2">
+                    {channelNotice}
+                  </p>
+                )}
+
+                {telephonyState?.primary_did ? (
+                  <div className="rounded-lg border border-emerald-200 bg-emerald-50/60 p-3 space-y-1.5 text-xs">
+                    <p className="text-emerald-950">
+                      <strong>Active AI Number:</strong>{' '}
+                      <span className="font-mono font-semibold">{telephonyState.primary_did}</span>
+                    </p>
+                    {telephonyState.forwarding_codes.unconditional && (
+                      <p className="text-emerald-900">
+                        To forward your office phone immediately, dial{' '}
+                        <code className="font-mono font-semibold bg-white px-1.5 py-0.5 rounded border border-emerald-200">
+                          {telephonyState.forwarding_codes.unconditional}
+                        </code>
+                      </p>
+                    )}
+                  </div>
+                ) : (telephonyState?.available_pool.length || 0) > 0 ? (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      aria-label="Pick AI Phone Number"
+                      value={selectedDid}
+                      onChange={(e) => setSelectedDid(e.target.value)}
+                      className="flex-1 h-9 px-2.5 rounded-lg border border-[#dcdfe9] bg-white font-mono text-xs"
+                    >
+                      {telephonyState?.available_pool.map((n) => (
+                        <option key={n.e164_number} value={n.e164_number}>
+                          {n.e164_number} ({n.city || 'Any'} · {n.provider})
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      disabled={channelBusy || !selectedDid}
+                      onClick={async () => {
+                        if (!selectedDid || channelBusy) return;
+                        setChannelBusy(true);
+                        try {
+                          const res = await integrationsApi.claimClientNumber(clientId, {
+                            e164_number: selectedDid,
+                          });
+                          const refreshed = await integrationsApi.getClientTelephony(clientId);
+                          setTelephonyState(refreshed);
+                          setChannelNotice(`Activated AI number ${res.number.e164_number}.`);
+                        } catch (err) {
+                          setChannelNotice(
+                            err instanceof Error ? err.message : 'Unable to claim phone number.'
+                          );
+                        } finally {
+                          setChannelBusy(false);
+                        }
+                      }}
+                      className="h-9 px-3.5 rounded-lg bg-sr-indigo-700 hover:bg-sr-indigo-800 disabled:opacity-60 text-white text-xs font-medium cursor-pointer"
+                    >
+                      {channelBusy ? 'Activating…' : 'Activate AI Number'}
+                    </button>
+                  </div>
+                ) : (
+                  <p className="text-xs text-tx-tertiary">
+                    No pooled phone numbers available yet — you can claim one later in Portal → Integrations.
+                  </p>
+                )}
+
+                {rmPhone.trim().length >= 8 && (
+                  <div className="flex items-center justify-between gap-2 pt-2 border-t border-[#eef0f6]">
+                    <span className="text-xs text-tx-secondary">
+                      Test sample booking WhatsApp to <span className="font-mono">{rmPhone}</span>
+                    </span>
+                    <button
+                      type="button"
+                      disabled={channelBusy}
+                      onClick={async () => {
+                        setChannelBusy(true);
+                        try {
+                          const res = await integrationsApi.testClientWhatsApp(
+                            clientId,
+                            rmPhone.trim()
+                          );
+                          setChannelNotice(res.detail);
+                        } catch (err) {
+                          setChannelNotice(
+                            err instanceof Error ? err.message : 'Sample WhatsApp failed.'
+                          );
+                        } finally {
+                          setChannelBusy(false);
+                        }
+                      }}
+                      className="h-8 px-3 rounded-lg border border-[#dcdfe9] bg-white hover:bg-[#f4f5f8] text-xs font-medium text-tx cursor-pointer"
+                    >
+                      Send Sample WhatsApp
+                    </button>
+                  </div>
+                )}
               </div>
             </div>
           )}

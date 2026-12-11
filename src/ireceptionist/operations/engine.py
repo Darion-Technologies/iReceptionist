@@ -201,21 +201,45 @@ async def execute_due_workflows(
     ops_storage: OperationsStorage,
     settings: AppSettings,
     dispatcher: MessagingDispatcher | None = None,
+    telephony_store: Any | None = None,
     client_id: str | None = None,
     limit: int = 25,
     config_by_client: dict[str, ClientConfig] | None = None,
     reference_now: datetime | None = None,
 ) -> dict[str, Any]:
     """Claim and execute due durable workflows with retries, dead-lettering, and evidence capture."""
+    from ireceptionist.api.routes.telephony_routes import is_within_calling_hours
+    from ireceptionist.integrations.telephony_provisioning import (
+        place_plivo_outbound_call,
+    )
+    from ireceptionist.integrations.telephony_storage import TelephonyStorage
+
     ref_now = reference_now or datetime.now(UTC)
     claimed = ops_storage.claim_due_workflows(client_id=client_id, limit=limit, reference_now=ref_now)
-    msg_client = dispatcher or _dispatcher_for_settings(settings)
+    wa_store = None
+    t_store = telephony_store
+    if dispatcher is None or t_store is None:
+        from ireceptionist.integrations.whatsapp_storage import WhatsAppStorage
+        from ireceptionist.settings import resolve_runtime_storage_args
+
+        try:
+            db_url, sqlite_path = resolve_runtime_storage_args(settings)
+        except RuntimeError:
+            db_url = settings.database_url.strip()
+            sqlite_path = str(getattr(ops_storage, "_sqlite_path", "") or "")
+        if dispatcher is None:
+            wa_store = WhatsAppStorage(database_url=db_url, sqlite_path=sqlite_path)
+        if t_store is None:
+            t_store = TelephonyStorage(database_url=db_url, sqlite_path=sqlite_path)
 
     completed = 0
     retried = 0
     dead_lettered = 0
 
     for wf in claimed:
+        msg_client = dispatcher or MessagingDispatcher.for_tenant(
+            wf.client_id, settings, whatsapp_store=wa_store
+        )
         if wf.opportunity_id:
             ops_storage.update_opportunity(
                 client_id=wf.client_id,
@@ -251,7 +275,7 @@ async def execute_due_workflows(
             # Production guardrail: never silently fake messaging completion if provider fails or is dry_run in prod
             accepted = False
             provider_used = settings.messaging_provider
-            if wf.workflow_type in {
+            voice_eligible_workflows = {
                 "missed_call_callback",
                 "nurture_followup",
                 "reschedule_recovery",
@@ -259,18 +283,96 @@ async def execute_due_workflows(
                 "feedback_collection",
                 "quotation_request",
                 "payment_reminder",
+            }
+            if wf.workflow_type in {
+                *voice_eligible_workflows,
                 "human_escalation",
                 "complaint_routing",
                 "booking_reconciliation",
             }:
                 if not recipient:
                     raise RuntimeError("No target recipient phone available for outbound action.")
-                accepted = await msg_client.send_system_alert(
-                    recipient_phone=recipient,
-                    message=summary,
-                )
+
+                channel = str(payload.get("channel") or "messaging").strip().lower()
+                outbound_call_id = ""
+                if channel in {"voice", "voice_then_messaging"} and wf.workflow_type in voice_eligible_workflows:
+                    tz_name = cfg.agency.timezone if cfg is not None else "Asia/Kolkata"
+                    if not is_within_calling_hours(
+                        tz_name,
+                        settings.outbound_call_start_hour,
+                        settings.outbound_call_end_hour,
+                        now_utc=ref_now,
+                    ):
+                        if channel == "voice":
+                            raise RuntimeError("Outside allowed outbound calling hours.")
+                        _LOGGER.info(
+                            "Workflow %s outside calling hours (%s); falling back to messaging.",
+                            wf.id,
+                            tz_name,
+                        )
+                    else:
+                        ob_rec = None
+                        try:
+                            from_did, resolved_branch = t_store.resolve_tenant_outbound_did(
+                                wf.client_id,
+                                config_did=cfg.integrations.telephony_did if cfg is not None else "",
+                            )
+                            caller_name = str(
+                                payload.get("caller_name")
+                                or (payload.get("metadata") or {}).get("caller_name")
+                                or ""
+                            ).strip()
+                            ob_rec = t_store.create_outbound_call(
+                                client_id=wf.client_id,
+                                from_did=from_did,
+                                to_phone=recipient,
+                                branch_id=resolved_branch,
+                                purpose=wf.workflow_type,
+                                caller_name=caller_name,
+                                workflow_run_id=wf.id,
+                                opportunity_id=wf.opportunity_id or "",
+                                prompt_context={"summary": summary},
+                                fallback_to_messaging=(channel == "voice_then_messaging"),
+                                fallback_message=summary,
+                            )
+                            call_res = await place_plivo_outbound_call(
+                                settings,
+                                outbound_id=ob_rec.id,
+                                to_phone=recipient,
+                                from_did=from_did,
+                                time_limit=settings.outbound_default_time_limit_seconds,
+                            )
+                            t_store.update_outbound_call(
+                                ob_rec.id,
+                                client_id=wf.client_id,
+                                plivo_request_uuid=str(call_res.get("request_uuid") or ""),
+                            )
+                            outbound_call_id = ob_rec.id
+                            accepted = True
+                            provider_used = "plivo_voice"
+                        except Exception as voice_exc:
+                            if ob_rec is not None:
+                                t_store.update_outbound_call(
+                                    ob_rec.id,
+                                    client_id=wf.client_id,
+                                    status="failed",
+                                    error_detail=str(voice_exc),
+                                )
+                            if channel == "voice":
+                                raise
+                            _LOGGER.warning(
+                                "Outbound voice failed for workflow %s (%s); falling back to messaging.",
+                                wf.id,
+                                voice_exc,
+                            )
+
                 if not accepted:
-                    raise RuntimeError(f"Messaging provider {provider_used!r} rejected dispatch.")
+                    accepted = await msg_client.send_system_alert(
+                        recipient_phone=recipient,
+                        message=summary,
+                    )
+                    if not accepted:
+                        raise RuntimeError(f"Messaging provider {provider_used!r} rejected dispatch.")
             else:
                 accepted = True
                 provider_used = "internal_engine"
@@ -286,6 +388,13 @@ async def execute_due_workflows(
             if accepted:
                 # Explicitly record only provider_accepted (or dry_run low-confidence) -> NEVER 'recovered'!
                 is_dry_run = provider_used == "dry_run"
+                prov: dict[str, Any] = {
+                    "provider": provider_used,
+                    "dry_run": is_dry_run,
+                    "recipient": recipient,
+                }
+                if outbound_call_id:
+                    prov["outbound_call_id"] = outbound_call_id
                 ops_storage.record_outcome_evidence(
                     client_id=wf.client_id,
                     opportunity_id=wf.opportunity_id,
@@ -294,11 +403,7 @@ async def execute_due_workflows(
                     evidence_source="provider_webhook" if not is_dry_run else "policy_engine",
                     confidence="low" if is_dry_run else "medium",
                     attribution_key=f"accepted:{wf.id}",
-                    provenance={
-                        "provider": provider_used,
-                        "dry_run": is_dry_run,
-                        "recipient": recipient,
-                    },
+                    provenance=prov,
                 )
             completed += 1
         except Exception as exc:  # noqa: BLE001 - durable workflow retry & dead-letter boundary

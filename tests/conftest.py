@@ -8,6 +8,8 @@ _ISOLATED_ENV_PREFIXES = (
     "CASHFREE_",
     "MERCHANT_",
     "MSG91_",
+    "META_WHATSAPP_",
+    "CREDENTIAL_ENCRYPTION_",
     "TWILIO_",
     "GUPSHUP_",
     "PLIVO_",

@@ -542,6 +542,40 @@ async def _issue_mobile_otp(
     settings: AppSettings,
 ) -> dict[str, Any]:
     norm_phone = normalize_and_validate_phone(phone)
+    allowed_countries = {
+        c.strip().upper() for c in (settings.otp_allowed_countries or "IN").split(",") if c.strip()
+    }
+    if allowed_countries == {"IN"} and not norm_phone.startswith("+91"):
+        raise HTTPException(
+            status_code=422,
+            detail="Mobile verification is currently restricted to Indian (+91) numbers.",
+        )
+    if settings.app_env.lower() != "test":
+        cd_ok, cd_retry = shared_rate_limiter.check(
+            f"otp_cd:{norm_phone}",
+            limit=1,
+            window_seconds=45,
+            database_url=settings.database_url,
+        )
+        if not cd_ok:
+            raise HTTPException(
+                status_code=429,
+                detail="Please wait before requesting another OTP for this phone.",
+                headers={"Retry-After": str(cd_retry)},
+            )
+        day_ok, day_retry = shared_rate_limiter.check(
+            f"otp_day:{norm_phone}",
+            limit=5,
+            window_seconds=86400,
+            database_url=settings.database_url,
+        )
+        if not day_ok:
+            raise HTTPException(
+                status_code=429,
+                detail="Daily OTP limit reached for this phone number.",
+                headers={"Retry-After": str(day_retry)},
+            )
+
     otp = auth_store.create_mobile_otp(user_id, norm_phone)
     effective_provider = (
         settings.otp_provider.strip() or settings.messaging_provider.strip() or "dry_run"
@@ -552,6 +586,7 @@ async def _issue_mobile_otp(
         "sent": dispatched,
         "phone": norm_phone,
         "provider": effective_provider,
+        "channel_used": dispatcher.last_channel or effective_provider,
     }
     if not dispatched and dispatcher.last_error:
         payload["error"] = dispatcher.last_error

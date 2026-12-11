@@ -13,11 +13,13 @@ from urllib.parse import urlparse
 import httpx
 
 if TYPE_CHECKING:
+    from ireceptionist.integrations.whatsapp_storage import WhatsAppStorage
     from ireceptionist.settings import AppSettings
 
 logger = logging.getLogger(__name__)
-MessagingProvider = Literal["dry_run", "twilio", "gupshup", "plivo", "msg91", "webhook"]
+MessagingProvider = Literal["dry_run", "twilio", "gupshup", "plivo", "msg91", "meta_cloud", "webhook"]
 _MSG91_BASE_URL = "https://control.msg91.com/api/v5"
+_META_GRAPH_BASE_URL = "https://graph.facebook.com/v21.0"
 _BLOCKED_WEBHOOK_HOSTS = {"localhost", "metadata.google.internal"}
 
 
@@ -92,12 +94,30 @@ def _select_template_values(
     return [fields.get(key, "") for key in keys]
 
 
+def _sanitize_wa_text(value: str, *, max_len: int = 200) -> str:
+    """Strip newlines/tabs prohibited in Meta template parameters and cap length."""
+    cleaned = re.sub(r"[\r\n\t]+", " ", (value or "")).strip()
+    cleaned = re.sub(r" {2,}", " ", cleaned)
+    return (cleaned[:max_len] or "-")
+
+
+def _build_meta_body_parameters(values: list[str]) -> list[dict[str, str]]:
+    """Build Meta Cloud API ordered template body parameter objects."""
+    return [
+        {"type": "text", "text": _sanitize_wa_text(val)}
+        for val in values
+    ]
+
+
 def _build_sms_vars(fields: dict[str, str], positional_values: list[str]) -> dict[str, str]:
-    """Combine named visit fields with positional `VAR1..VARn` / `var1..varn` keys for MSG91 Flow."""
+    """Combine named visit fields with DLT-safe positional `VAR1..VARn` / `var1..varn` keys for MSG91 Flow."""
     merged = dict(fields)
     for idx, val in enumerate(positional_values, start=1):
-        merged[f"VAR{idx}"] = val
-        merged[f"var{idx}"] = val
+        raw = str(val or "").strip()
+        # Keep URLs intact when passed as trailing var; cap standard text vars at 30 chars for India DLT.
+        safe = raw if raw.startswith("http") else raw[:30]
+        merged[f"VAR{idx}"] = safe
+        merged[f"var{idx}"] = safe
     return merged
 
 
@@ -163,6 +183,18 @@ class MessagingDispatcher:
         msg91_whatsapp_language_code: str = "en",
         msg91_whatsapp_visit_vars: str = "",
         msg91_whatsapp_agent_vars: str = "",
+        meta_whatsapp_phone_number_id: str = "",
+        meta_whatsapp_access_token: str = "",
+        meta_whatsapp_visit_template: str = "irecep_visit_confirmed",
+        meta_whatsapp_agent_template: str = "irecep_agent_alert",
+        meta_whatsapp_alert_template: str = "irecep_system_alert",
+        meta_whatsapp_otp_template: str = "irecep_otp_auth",
+        meta_whatsapp_language_code: str = "en",
+        otp_channel_order: str = "whatsapp,sms",
+        whatsapp_shared_daily_cap: int = 250,
+        client_id: str = "",
+        whatsapp_store: WhatsAppStorage | None = None,
+        is_platform_shared: bool = True,
         timeout_seconds: float = 10.0,
     ) -> None:
         self._provider = provider.lower().strip() or "dry_run"
@@ -191,8 +223,24 @@ class MessagingDispatcher:
         self._msg91_wa_lang = msg91_whatsapp_language_code.strip() or "en"
         self._msg91_wa_visit_vars = msg91_whatsapp_visit_vars.strip()
         self._msg91_wa_agent_vars = msg91_whatsapp_agent_vars.strip()
+        self._meta_phone_number_id = meta_whatsapp_phone_number_id.strip()
+        self._meta_access_token = meta_whatsapp_access_token.strip()
+        self._meta_visit_template = meta_whatsapp_visit_template.strip() or "irecep_visit_confirmed"
+        self._meta_agent_template = meta_whatsapp_agent_template.strip() or "irecep_agent_alert"
+        self._meta_alert_template = meta_whatsapp_alert_template.strip() or "irecep_system_alert"
+        self._meta_otp_template = meta_whatsapp_otp_template.strip() or "irecep_otp_auth"
+        self._meta_lang = meta_whatsapp_language_code.strip() or "en"
+        self._otp_channel_order = [
+            c.strip().lower() for c in (otp_channel_order or "whatsapp,sms").split(",") if c.strip()
+        ] or ["whatsapp", "sms"]
+        self._shared_daily_cap = max(1, int(whatsapp_shared_daily_cap))
+        self._client_id = client_id.strip()
+        self._whatsapp_store = whatsapp_store
+        self._is_platform_shared = bool(is_platform_shared)
         self._timeout = timeout_seconds
         self.last_error: str = ""
+        self.last_channel: str = ""
+        self._last_provider_msg_id: str = ""
         self.sent_messages: list[dict[str, str]] = []
 
     @classmethod
@@ -227,7 +275,74 @@ class MessagingDispatcher:
             msg91_whatsapp_language_code=settings.msg91_whatsapp_language_code,
             msg91_whatsapp_visit_vars=settings.msg91_whatsapp_visit_vars,
             msg91_whatsapp_agent_vars=settings.msg91_whatsapp_agent_vars,
+            meta_whatsapp_phone_number_id=settings.meta_whatsapp_phone_number_id,
+            meta_whatsapp_access_token=settings.meta_whatsapp_access_token,
+            meta_whatsapp_visit_template=settings.meta_whatsapp_visit_template,
+            meta_whatsapp_agent_template=settings.meta_whatsapp_agent_template,
+            meta_whatsapp_alert_template=settings.meta_whatsapp_alert_template,
+            meta_whatsapp_otp_template=settings.meta_whatsapp_otp_template,
+            meta_whatsapp_language_code=settings.meta_whatsapp_language_code,
+            otp_channel_order=settings.otp_channel_order,
+            whatsapp_shared_daily_cap=settings.whatsapp_shared_daily_cap,
         )
+
+    @classmethod
+    def for_tenant(
+        cls,
+        client_id: str,
+        settings: AppSettings,
+        *,
+        whatsapp_store: WhatsAppStorage | None = None,
+        provider: str | None = None,
+    ) -> MessagingDispatcher:
+        """Build a tenant-scoped dispatcher using tenant BYO WABA credentials or platform shared defaults."""
+        dispatcher = cls.from_settings(settings, provider=provider)
+        dispatcher._client_id = client_id.strip()
+        dispatcher._whatsapp_store = whatsapp_store
+        if whatsapp_store is None or not client_id.strip():
+            return dispatcher
+
+        channel = whatsapp_store.get_channel(client_id)
+        if channel is None or channel.mode == "platform_shared" or channel.status == "disabled":
+            return dispatcher
+
+        if channel.mode == "meta_cloud" and channel.phone_number_id and channel.access_token_enc:
+            from ireceptionist.integrations.crypto import (
+                CredentialEncryptionError,
+                decrypt_secret,
+            )
+
+            enc_key = settings.credential_encryption_key.strip() or settings.auth_session_secret.strip()
+            try:
+                token = decrypt_secret(channel.access_token_enc, enc_key)
+            except CredentialEncryptionError:
+                logger.warning("Failed decrypting tenant WhatsApp token for %s; falling back to platform", client_id)
+                return dispatcher
+            dispatcher._provider = "meta_cloud"
+            dispatcher._meta_phone_number_id = channel.phone_number_id
+            dispatcher._meta_access_token = token
+            dispatcher._is_platform_shared = False
+            tmap = channel.template_map or {}
+            if tmap.get("visit_confirm"):
+                dispatcher._meta_visit_template = tmap["visit_confirm"]
+            if tmap.get("agent_alert"):
+                dispatcher._meta_agent_template = tmap["agent_alert"]
+            if tmap.get("system_alert"):
+                dispatcher._meta_alert_template = tmap["system_alert"]
+            if tmap.get("otp_auth"):
+                dispatcher._meta_otp_template = tmap["otp_auth"]
+        elif channel.mode == "msg91_dedicated" and channel.msg91_integrated_number:
+            dispatcher._provider = "msg91"
+            dispatcher._msg91_wa_number = channel.msg91_integrated_number
+            dispatcher._is_platform_shared = False
+            tmap = channel.template_map or {}
+            if tmap.get("visit_confirm"):
+                dispatcher._msg91_wa_visit_template = tmap["visit_confirm"]
+            if tmap.get("agent_alert"):
+                dispatcher._msg91_wa_agent_template = tmap["agent_alert"]
+            if tmap.get("system_alert"):
+                dispatcher._msg91_wa_alert_template = tmap["system_alert"]
+        return dispatcher
 
     async def _send_twilio(
         self, *, to_number: str, from_number: str, body: str
@@ -400,6 +515,77 @@ class MessagingDispatcher:
             json_body=payload,
         )
 
+    async def _send_meta_whatsapp_template(
+        self,
+        *,
+        to_number: str,
+        template_name: str,
+        body_values: list[str],
+        copy_otp_button_code: str = "",
+    ) -> bool:
+        if not (self._meta_phone_number_id and self._meta_access_token and template_name):
+            self.last_error = (
+                "Meta WhatsApp Phone Number ID, Access Token, or template name is missing."
+            )
+            return False
+        mobile = _msg91_mobile(to_number)
+        if not mobile:
+            self.last_error = "Invalid recipient phone number for Meta WhatsApp."
+            return False
+        components: list[dict[str, Any]] = []
+        if body_values:
+            components.append(
+                {
+                    "type": "body",
+                    "parameters": _build_meta_body_parameters(body_values),
+                }
+            )
+        if copy_otp_button_code:
+            components.append(
+                {
+                    "type": "button",
+                    "sub_type": "url",
+                    "index": "0",
+                    "parameters": [{"type": "text", "text": copy_otp_button_code}],
+                }
+            )
+        payload: dict[str, Any] = {
+            "messaging_product": "whatsapp",
+            "recipient_type": "individual",
+            "to": mobile,
+            "type": "template",
+            "template": {
+                "name": template_name,
+                "language": {"code": self._meta_lang},
+                "components": components,
+            },
+        }
+        async with httpx.AsyncClient(timeout=self._timeout) as client:
+            resp = await client.post(
+                f"{_META_GRAPH_BASE_URL}/{self._meta_phone_number_id}/messages",
+                headers={
+                    "Authorization": f"Bearer {self._meta_access_token}",
+                    "Content-Type": "application/json",
+                },
+                json=payload,
+            )
+            if resp.status_code >= 400:
+                try:
+                    err_obj = resp.json().get("error") or {}
+                    err_msg = err_obj.get("message") or resp.text[:300]
+                except ValueError:
+                    err_msg = resp.text[:300]
+                self.last_error = f"meta_cloud HTTP {resp.status_code}: {err_msg}"
+                return False
+            try:
+                data = resp.json()
+                msgs = data.get("messages") or []
+                if msgs and isinstance(msgs[0], dict):
+                    self._last_provider_msg_id = str(msgs[0].get("id") or "")
+            except ValueError:
+                pass
+        return True
+
     async def send_visit_confirmations(
         self,
         *,
@@ -530,11 +716,19 @@ class MessagingDispatcher:
                 continue
 
             if whatsapp_enabled:
+                tpl_name = wa_tpl
+                if self._provider == "meta_cloud":
+                    tpl_name = (
+                        self._meta_visit_template
+                        if role == "prospect"
+                        else (self._meta_agent_template if wa_tpl == self._msg91_wa_agent_template or not wa_tpl else wa_tpl)
+                    )
                 delivered = await self._dispatch_channel(
                     channel="whatsapp",
                     recipient=phone,
                     message=message,
-                    wa_template_name=wa_tpl,
+                    purpose="visit_confirm" if role == "prospect" else "agent_alert",
+                    wa_template_name=tpl_name,
                     wa_body_values=wa_vals,
                 )
                 report.results.append(
@@ -552,6 +746,7 @@ class MessagingDispatcher:
                     channel="sms",
                     recipient=phone,
                     message=message,
+                    purpose="visit_confirm" if role == "prospect" else "agent_alert",
                     sms_template_id=sms_tpl,
                     sms_vars=sms_vars,
                 )
@@ -610,7 +805,12 @@ class MessagingDispatcher:
                 channel="whatsapp",
                 recipient=recipient_phone,
                 message=message,
-                wa_template_name=self._msg91_wa_alert_template,
+                purpose="system_alert",
+                wa_template_name=(
+                    self._meta_alert_template
+                    if self._provider == "meta_cloud"
+                    else self._msg91_wa_alert_template
+                ),
                 wa_body_values=[message],
             )
             if ok or not sms_enabled:
@@ -626,6 +826,7 @@ class MessagingDispatcher:
                 channel="sms",
                 recipient=recipient_phone,
                 message=message,
+                purpose="system_alert",
                 sms_template_id=self._msg91_sms_alert_template_id or self._msg91_sms_template_id,
                 sms_vars={"VAR1": message, "var1": message, "message": message},
             )
@@ -657,21 +858,75 @@ class MessagingDispatcher:
         channel: Literal["whatsapp", "sms"],
         recipient: str,
         message: str,
+        purpose: str = "visit_confirm",
         sms_template_id: str = "",
         sms_vars: dict[str, str] | None = None,
         wa_template_name: str = "",
         wa_body_values: list[str] | None = None,
     ) -> bool:
         self.last_error = ""
+        self._last_provider_msg_id = ""
+
+        # Enforce opt-out & shared WABA daily safety cap for non-OTP tenant messages
+        if self._whatsapp_store is not None and self._client_id and purpose != "otp":
+            if self._whatsapp_store.is_opted_out(self._client_id, recipient, channel=channel):
+                self.last_error = "Recipient opted out of notifications."
+                self._whatsapp_store.record_message_log(
+                    client_id=self._client_id,
+                    channel=channel,
+                    purpose=purpose,
+                    recipient_phone=recipient,
+                    provider=self._provider,
+                    status="skipped_opt_out",
+                    error_detail=self.last_error,
+                )
+                return False
+            if self._is_platform_shared and channel == "whatsapp":
+                sent_today = self._whatsapp_store.count_recent_messages(self._client_id, hours=24)
+                if sent_today >= self._shared_daily_cap:
+                    self.last_error = f"Shared WhatsApp daily cap ({self._shared_daily_cap}) reached."
+                    self._whatsapp_store.record_message_log(
+                        client_id=self._client_id,
+                        channel=channel,
+                        purpose=purpose,
+                        recipient_phone=recipient,
+                        provider=self._provider,
+                        status="failed",
+                        error_detail=self.last_error,
+                    )
+                    return False
+
+        def _log_result(ok: bool) -> bool:
+            if self._whatsapp_store is not None and self._client_id:
+                self._whatsapp_store.record_message_log(
+                    client_id=self._client_id,
+                    channel=channel,
+                    purpose=purpose,
+                    recipient_phone=recipient,
+                    provider=self._provider,
+                    status="sent" if ok else "failed",
+                    provider_message_id=self._last_provider_msg_id,
+                    error_detail="" if ok else self.last_error,
+                )
+            return ok
+
         if self._provider == "dry_run":
             self.sent_messages.append(
                 {"channel": channel, "recipient": recipient, "message": message}
             )
             redacted = re.sub(r"\b\d{4,8}\b", "<REDACTED_OTP>", message)
             logger.info("[DRY-RUN %s] -> %s: %s", channel.upper(), recipient, redacted)
-            return True
+            return _log_result(True)
 
         try:
+            if self._provider == "meta_cloud" and channel == "whatsapp":
+                ok = await self._send_meta_whatsapp_template(
+                    to_number=recipient,
+                    template_name=wa_template_name or self._meta_visit_template,
+                    body_values=wa_body_values if wa_body_values is not None else [message],
+                )
+                return _log_result(ok)
+
             if self._provider == "twilio":
                 if channel == "whatsapp":
                     to_addr = (
@@ -689,7 +944,7 @@ class MessagingDispatcher:
                     )
                     if not ok and not self.last_error:
                         self.last_error = "Twilio WhatsApp credentials or TWILIO_WHATSAPP_FROM are missing."
-                    return ok
+                    return _log_result(ok)
                 ok = await self._send_twilio(
                     to_number=recipient,
                     from_number=self._twilio_sms_from,
@@ -697,7 +952,7 @@ class MessagingDispatcher:
                 )
                 if not ok and not self.last_error:
                     self.last_error = "Twilio SMS credentials or TWILIO_SMS_FROM are missing."
-                return ok
+                return _log_result(ok)
 
             if self._provider == "gupshup" and channel == "whatsapp":
                 ok = await self._send_gupshup_whatsapp(
@@ -705,61 +960,129 @@ class MessagingDispatcher:
                 )
                 if not ok and not self.last_error:
                     self.last_error = "Gupshup API key, app name, or source number is missing."
-                return ok
+                return _log_result(ok)
 
             if self._provider == "plivo" and channel == "sms":
-                return await self._send_plivo_sms(
-                    to_number=recipient,
-                    from_number=self._plivo_sms_from,
-                    body=message,
+                return _log_result(
+                    await self._send_plivo_sms(
+                        to_number=recipient,
+                        from_number=self._plivo_sms_from,
+                        body=message,
+                    )
                 )
 
             if self._provider == "msg91":
                 if channel == "whatsapp":
-                    return await self._send_msg91_whatsapp_template(
-                        to_number=recipient,
-                        template_name=wa_template_name or self._msg91_wa_visit_template,
-                        body_values=wa_body_values if wa_body_values is not None else [message],
+                    return _log_result(
+                        await self._send_msg91_whatsapp_template(
+                            to_number=recipient,
+                            template_name=wa_template_name or self._msg91_wa_visit_template,
+                            body_values=wa_body_values if wa_body_values is not None else [message],
+                        )
                     )
-                return await self._send_msg91_sms(
-                    to_number=recipient,
-                    template_id=sms_template_id or self._msg91_sms_template_id,
-                    variables=sms_vars
-                    if sms_vars is not None
-                    else {"VAR1": message, "var1": message, "message": message},
+                return _log_result(
+                    await self._send_msg91_sms(
+                        to_number=recipient,
+                        template_id=sms_template_id or self._msg91_sms_template_id,
+                        variables=sms_vars
+                        if sms_vars is not None
+                        else {"VAR1": message[:30], "var1": message[:30], "message": message[:120]},
+                    )
                 )
         except (httpx.HTTPError, OSError, ValueError, RuntimeError) as exc:
-            return self._record_dispatch_exception(channel, exc)
+            return _log_result(self._record_dispatch_exception(channel, exc))
 
         self.last_error = f"Unsupported or unconfigured {channel} provider: {self._provider}"
         logger.warning(
             "Unsupported or unconfigured %s provider: %s", channel, self._provider
         )
+        return _log_result(False)
+
+    async def _try_whatsapp_otp(self, *, to_phone: str, otp: str) -> bool:
+        if self._provider == "meta_cloud" or (
+            self._meta_phone_number_id and self._meta_access_token and self._provider != "msg91"
+        ):
+            return await self._send_meta_whatsapp_template(
+                to_number=to_phone,
+                template_name=self._meta_otp_template,
+                body_values=[otp],
+                copy_otp_button_code=otp,
+            )
+        if self._msg91_auth_key and self._msg91_wa_number and self._msg91_wa_otp_template:
+            button_components = (
+                {"button_1": {"subtype": "url", "type": "text", "value": otp}}
+                if self._msg91_wa_otp_copy_button
+                else None
+            )
+            return await self._send_msg91_whatsapp_template(
+                to_number=to_phone,
+                template_name=self._msg91_wa_otp_template,
+                body_values=[otp],
+                button_components=button_components,
+            )
+        return False
+
+    async def _try_sms_otp(self, *, to_phone: str, otp: str, msg: str) -> bool:
+        if self._msg91_auth_key and self._msg91_otp_template_id:
+            return await self._send_msg91_otp(to_number=to_phone, otp=otp)
+        if self._provider == "plivo" or (self._plivo_auth_id and self._plivo_auth_token and self._plivo_sms_from):
+            return await self._send_plivo_sms(
+                to_number=to_phone, from_number=self._plivo_sms_from, body=msg
+            )
+        if self._twilio_sid and self._twilio_token and self._twilio_sms_from:
+            return await self._send_twilio(
+                to_number=to_phone, from_number=self._twilio_sms_from, body=msg
+            )
         return False
 
     async def send_otp(self, *, to_phone: str, otp: str) -> bool:
-        """Dispatch a mobile verification OTP over MSG91, Plivo, Twilio, or Gupshup."""
+        """Dispatch a mobile verification OTP with configurable WhatsApp <-> SMS failover."""
         msg = f"Your iReceptionist verification code is {otp}. It expires in 10 minutes."
+        self.last_channel = ""
+        self.last_error = ""
+
+        if self._provider == "dry_run":
+            self.last_channel = "sms"
+            return await self._dispatch_channel(channel="sms", recipient=to_phone, message=msg, purpose="otp")
+
+        if self._provider == "meta_cloud":
+            for ch in self._otp_channel_order:
+                try:
+                    if ch == "whatsapp" and await self._try_whatsapp_otp(to_phone=to_phone, otp=otp):
+                        self.last_channel = "whatsapp"
+                        return True
+                    if ch == "sms" and await self._try_sms_otp(to_phone=to_phone, otp=otp, msg=msg):
+                        self.last_channel = "sms"
+                        return True
+                except (httpx.HTTPError, OSError, ValueError, RuntimeError) as exc:
+                    self._record_dispatch_exception("otp", exc)
+            if not self.last_error:
+                self.last_error = "Meta WhatsApp OTP and SMS OTP fallback are not configured."
+            return False
+
         if self._provider == "msg91":
-            self.last_error = ""
             if not self._msg91_auth_key:
                 self.last_error = "MSG91 auth key (MSG91_AUTH_KEY) is missing."
                 return False
             try:
                 if self._msg91_otp_template_id:
-                    return await self._send_msg91_otp(to_number=to_phone, otp=otp)
+                    if await self._send_msg91_otp(to_number=to_phone, otp=otp):
+                        self.last_channel = "sms"
+                        return True
+                    # Automatic WhatsApp fallback if SMS OTP failed and WhatsApp OTP is configured
+                    if (
+                        self._msg91_wa_number
+                        and self._msg91_wa_otp_template
+                        and await self._try_whatsapp_otp(to_phone=to_phone, otp=otp)
+                    ):
+                        self.last_channel = "whatsapp"
+                        return True
+                    return False
                 if self._msg91_wa_number and self._msg91_wa_otp_template:
-                    button_components = (
-                        {"button_1": {"subtype": "url", "type": "text", "value": otp}}
-                        if self._msg91_wa_otp_copy_button
-                        else None
-                    )
-                    return await self._send_msg91_whatsapp_template(
-                        to_number=to_phone,
-                        template_name=self._msg91_wa_otp_template,
-                        body_values=[otp],
-                        button_components=button_components,
-                    )
+                    if await self._try_whatsapp_otp(to_phone=to_phone, otp=otp):
+                        self.last_channel = "whatsapp"
+                        return True
+                    return False
                 self.last_error = (
                     "MSG91_OTP_TEMPLATE_ID (or MSG91_WHATSAPP_INTEGRATED_NUMBER + "
                     "MSG91_WHATSAPP_OTP_TEMPLATE) is missing."
@@ -768,16 +1091,21 @@ class MessagingDispatcher:
             except (httpx.HTTPError, OSError, ValueError, RuntimeError) as exc:
                 return self._record_dispatch_exception("otp", exc)
         if self._provider == "gupshup":
-            return await self._dispatch_channel(channel="whatsapp", recipient=to_phone, message=msg)
+            self.last_channel = "whatsapp"
+            return await self._dispatch_channel(channel="whatsapp", recipient=to_phone, message=msg, purpose="otp")
         if self._provider == "plivo":
-            return await self._dispatch_channel(channel="sms", recipient=to_phone, message=msg)
+            self.last_channel = "sms"
+            return await self._dispatch_channel(channel="sms", recipient=to_phone, message=msg, purpose="otp")
         if self._provider == "twilio":
             if self._twilio_sms_from.strip() and await self._dispatch_channel(
-                channel="sms", recipient=to_phone, message=msg
+                channel="sms", recipient=to_phone, message=msg, purpose="otp"
             ):
+                self.last_channel = "sms"
                 return True
             if self._twilio_wa_from.strip():
-                return await self._dispatch_channel(channel="whatsapp", recipient=to_phone, message=msg)
+                self.last_channel = "whatsapp"
+                return await self._dispatch_channel(channel="whatsapp", recipient=to_phone, message=msg, purpose="otp")
             self.last_error = "Twilio SMS and WhatsApp sender numbers are not configured."
             return False
-        return await self._dispatch_channel(channel="sms", recipient=to_phone, message=msg)
+        self.last_channel = "sms"
+        return await self._dispatch_channel(channel="sms", recipient=to_phone, message=msg, purpose="otp")

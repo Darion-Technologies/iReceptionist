@@ -26,6 +26,8 @@ class AppSettings(BaseSettings):
     # Authentication & Multi-Tenant RBAC ("open" for dev preview, "enforced" for production)
     auth_mode: str = "open"
     auth_session_secret: str = ""
+    credential_encryption_key: str = ""
+    did_quarantine_hours: int = 24
     auth_cookie_name: str = "irecep_session"
     auth_session_ttl_hours: int = 168
     bootstrap_superadmin_email: str = ""
@@ -57,6 +59,9 @@ class AppSettings(BaseSettings):
     plivo_auth_token: str = ""
     plivo_did_number: str = ""
     plivo_sms_from: str = ""
+    outbound_call_start_hour: int = 9
+    outbound_call_end_hour: int = 21
+    outbound_default_time_limit_seconds: int = 600
     exotel_account_sid: str = ""
     exotel_api_key: str = ""
     exotel_api_token: str = ""
@@ -110,6 +115,20 @@ class AppSettings(BaseSettings):
     # Messaging (WhatsApp / SMS / OTP)
     messaging_provider: str = "dry_run"
     otp_provider: str = ""
+    otp_channel_order: str = "whatsapp,sms"
+    otp_allowed_countries: str = "IN"
+    whatsapp_shared_daily_cap: int = 250
+    meta_whatsapp_app_id: str = ""
+    meta_whatsapp_app_secret: str = ""
+    meta_whatsapp_waba_id: str = ""
+    meta_whatsapp_phone_number_id: str = ""
+    meta_whatsapp_access_token: str = ""
+    meta_whatsapp_verify_token: str = ""
+    meta_whatsapp_visit_template: str = "irecep_visit_confirmed"
+    meta_whatsapp_agent_template: str = "irecep_agent_alert"
+    meta_whatsapp_alert_template: str = "irecep_system_alert"
+    meta_whatsapp_otp_template: str = "irecep_otp_auth"
+    meta_whatsapp_language_code: str = "en"
     msg91_auth_key: str = ""
     msg91_otp_template_id: str = ""
     msg91_otp_expiry_minutes: int = 10

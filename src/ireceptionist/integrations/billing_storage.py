@@ -53,6 +53,8 @@ PLAN_CATALOG: dict[str, dict[str, Any]] = {
         "annual_monthly_inr": 999,
         "included_voice_minutes": 100,
         "included_notifications": 50,
+        "included_dids": 1,
+        "did_addon_monthly_inr": 250.0,
         "overage_rate_inr": 14.0,
         "whatsapp_overage_inr": 0.50,
         "sms_overage_inr": 0.35,
@@ -63,6 +65,8 @@ PLAN_CATALOG: dict[str, dict[str, Any]] = {
         "annual_monthly_inr": 3999,
         "included_voice_minutes": 400,
         "included_notifications": 150,
+        "included_dids": 1,
+        "did_addon_monthly_inr": 250.0,
         "overage_rate_inr": 14.0,
         "whatsapp_overage_inr": 0.50,
         "sms_overage_inr": 0.35,
@@ -73,6 +77,8 @@ PLAN_CATALOG: dict[str, dict[str, Any]] = {
         "annual_monthly_inr": 10399,
         "included_voice_minutes": 1500,
         "included_notifications": 1000,
+        "included_dids": 3,
+        "did_addon_monthly_inr": 200.0,
         "overage_rate_inr": 11.0,
         "whatsapp_overage_inr": 0.40,
         "sms_overage_inr": 0.30,
@@ -83,6 +89,8 @@ PLAN_CATALOG: dict[str, dict[str, Any]] = {
         "annual_monthly_inr": 23999,
         "included_voice_minutes": 4500,
         "included_notifications": 5000,
+        "included_dids": 10,
+        "did_addon_monthly_inr": 150.0,
         "overage_rate_inr": 9.0,
         "whatsapp_overage_inr": 0.30,
         "sms_overage_inr": 0.25,
@@ -812,15 +820,23 @@ class BillingStorage:
         return rec
 
     def record_call_duration(
-        self, *, client_id: str, call_session_id: str, duration_seconds: int
+        self,
+        *,
+        client_id: str,
+        call_session_id: str,
+        duration_seconds: int,
+        metadata: dict[str, Any] | None = None,
     ) -> UsageEventRecord | None:
         billable_minutes = max(1, math.ceil(max(1, duration_seconds) / 60))
+        meta = {"duration_seconds": duration_seconds, "call_session_id": call_session_id}
+        if metadata:
+            meta.update(metadata)
         return self.record_usage_event(
             client_id=client_id,
             metric_type="voice_minute",
             quantity=float(billable_minutes),
             idempotency_key=f"voice:{call_session_id}",
-            metadata={"duration_seconds": duration_seconds, "call_session_id": call_session_id},
+            metadata=meta,
         )
 
     @staticmethod

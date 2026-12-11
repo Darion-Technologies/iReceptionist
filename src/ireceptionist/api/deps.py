@@ -20,6 +20,8 @@ from ireceptionist.integrations.auth_storage import AuthStorage
 from ireceptionist.integrations.billing_storage import BillingStorage
 from ireceptionist.integrations.messaging import validate_outbound_webhook_url
 from ireceptionist.integrations.support_storage import SupportStorage
+from ireceptionist.integrations.telephony_storage import TelephonyStorage
+from ireceptionist.integrations.whatsapp_storage import WhatsAppStorage
 from ireceptionist.knowledge import KnowledgeStorage
 from ireceptionist.operations import OperationsStorage
 from ireceptionist.settings import (
@@ -185,3 +187,41 @@ def get_prompt_builder_storage(settings: SettingsDep) -> PromptBuilderStorage:
 
 get_prompt_builder_storage.cache_clear = _cached_prompt_builder_storage.cache_clear  # type: ignore[attr-defined]
 PromptBuilderStorageDep = Annotated[PromptBuilderStorage, Depends(get_prompt_builder_storage)]
+
+
+@lru_cache(maxsize=4)
+def _cached_telephony_storage(database_url: str, sqlite_path: str) -> TelephonyStorage:
+    return TelephonyStorage(database_url=database_url, sqlite_path=sqlite_path)
+
+
+def get_telephony_storage(settings: SettingsDep, storage: StorageDep) -> TelephonyStorage:
+    if not settings.database_url.strip() and settings.app_env.lower() != "test":
+        s_db = getattr(storage, "_database_url", "") or ""
+        s_sqlite = str(getattr(storage, "_sqlite_path", "") or "")
+        if s_db or s_sqlite:
+            return _cached_telephony_storage(s_db, s_sqlite)
+    db_url, sqlite_path = resolve_runtime_storage_args(settings)
+    return _cached_telephony_storage(db_url, sqlite_path)
+
+
+get_telephony_storage.cache_clear = _cached_telephony_storage.cache_clear  # type: ignore[attr-defined]
+TelephonyStorageDep = Annotated[TelephonyStorage, Depends(get_telephony_storage)]
+
+
+@lru_cache(maxsize=4)
+def _cached_whatsapp_storage(database_url: str, sqlite_path: str) -> WhatsAppStorage:
+    return WhatsAppStorage(database_url=database_url, sqlite_path=sqlite_path)
+
+
+def get_whatsapp_storage(settings: SettingsDep, storage: StorageDep) -> WhatsAppStorage:
+    if not settings.database_url.strip() and settings.app_env.lower() != "test":
+        s_db = getattr(storage, "_database_url", "") or ""
+        s_sqlite = str(getattr(storage, "_sqlite_path", "") or "")
+        if s_db or s_sqlite:
+            return _cached_whatsapp_storage(s_db, s_sqlite)
+    db_url, sqlite_path = resolve_runtime_storage_args(settings)
+    return _cached_whatsapp_storage(db_url, sqlite_path)
+
+
+get_whatsapp_storage.cache_clear = _cached_whatsapp_storage.cache_clear  # type: ignore[attr-defined]
+WhatsAppStorageDep = Annotated[WhatsAppStorage, Depends(get_whatsapp_storage)]

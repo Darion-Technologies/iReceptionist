@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import hmac
 import time
 from typing import Any, Literal
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
 from ireceptionist.api.auth_routes import (
@@ -18,9 +19,10 @@ from ireceptionist.api.auth_routes import (
 )
 from ireceptionist.api.deps import (
     SettingsDep,
+    WhatsAppStorageDep,
     validate_client_config_security,
 )
-from ireceptionist.api.rate_limit import get_client_ip
+from ireceptionist.api.rate_limit import get_client_ip, shared_rate_limiter
 from ireceptionist.config import (
     ClientConfigNotFoundError,
     DuplicateDIDError,
@@ -30,16 +32,27 @@ from ireceptionist.config import (
     validate_unique_did,
 )
 from ireceptionist.integrations.calendar import CalendarService
+from ireceptionist.integrations.crypto import CredentialEncryptionError, encrypt_secret
 from ireceptionist.integrations.google_oauth import (
     is_google_oauth_configured,
     read_connected_google_email,
 )
-from ireceptionist.integrations.messaging import validate_outbound_webhook_url
+from ireceptionist.integrations.messaging import (
+    MessagingDispatcher,
+    validate_outbound_webhook_url,
+)
 from ireceptionist.integrations.registry import (
     PROVIDER_BY_ID,
     build_admin_integrations_snapshot,
     persist_env_updates,
     test_provider_connection,
+)
+from ireceptionist.integrations.whatsapp_provisioning import (
+    STANDARD_META_TEMPLATES,
+    bootstrap_meta_templates,
+    exchange_meta_embedded_signup_code,
+    fetch_meta_templates,
+    verify_meta_webhook_signature,
 )
 from ireceptionist.settings import get_settings
 
@@ -51,8 +64,8 @@ class AdminIntegrationDefaultsPatch(BaseModel):
     llm_provider: Literal["sarvam", "groq", "openai"] | None = None
     tts_provider: Literal["sarvam", "cartesia", "elevenlabs", "deepgram"] | None = None
     telephony_provider: Literal["plivo", "exotel"] | None = None
-    messaging_provider: Literal["dry_run", "twilio", "gupshup", "plivo", "msg91", "webhook"] | None = None
-    otp_provider: Literal["", "dry_run", "msg91", "twilio", "plivo"] | None = None
+    messaging_provider: Literal["dry_run", "twilio", "gupshup", "plivo", "msg91", "meta_cloud", "webhook"] | None = None
+    otp_provider: Literal["", "dry_run", "msg91", "meta_cloud", "twilio", "plivo"] | None = None
     apply_to_active_tenant: bool = False
 
 
@@ -463,3 +476,341 @@ async def test_client_webhook(
             "latency_ms": latency_ms,
             "detail": f"Webhook delivery failed: {type(exc).__name__}",
         }
+
+
+class AdminWhatsAppTestRequest(BaseModel):
+    to_phone: str = Field(min_length=7, max_length=24)
+    kind: Literal["visit_confirm", "otp"] = "visit_confirm"
+
+
+class ClientWhatsAppConnectRequest(BaseModel):
+    mode: Literal["platform_shared", "meta_cloud", "msg91_dedicated"] = "platform_shared"
+    display_number: str = Field(default="", max_length=24)
+    waba_id: str = Field(default="", max_length=64)
+    phone_number_id: str = Field(default="", max_length=64)
+    access_token: str = Field(default="", max_length=512)
+    oauth_code: str = Field(default="", max_length=512)
+    msg91_integrated_number: str = Field(default="", max_length=24)
+    template_map: dict[str, str] | None = None
+    auto_bootstrap_templates: bool = False
+
+
+class ClientWhatsAppTestRequest(BaseModel):
+    to_phone: str = Field(min_length=7, max_length=24)
+
+
+@router.get("/api/v1/admin/whatsapp/catalog", dependencies=[Depends(require_superadmin)])
+async def admin_whatsapp_catalog(settings: SettingsDep) -> dict[str, Any]:
+    templates: list[dict[str, Any]] = []
+    meta_error = ""
+    if settings.meta_whatsapp_waba_id.strip() and settings.meta_whatsapp_access_token.strip():
+        try:
+            templates = await fetch_meta_templates(
+                settings.meta_whatsapp_waba_id, settings.meta_whatsapp_access_token
+            )
+        except Exception as exc:  # noqa: BLE001
+            meta_error = f"Unable to fetch Meta templates: {exc}"
+    return {
+        "messaging_provider": settings.messaging_provider,
+        "otp_provider": settings.otp_provider or settings.messaging_provider,
+        "otp_channel_order": settings.otp_channel_order,
+        "meta_configured": bool(
+            settings.meta_whatsapp_phone_number_id.strip()
+            and settings.meta_whatsapp_access_token.strip()
+        ),
+        "meta_app_id": settings.meta_whatsapp_app_id,
+        "standard_templates": [t["name"] for t in STANDARD_META_TEMPLATES],
+        "templates": templates,
+        "meta_error": meta_error,
+    }
+
+
+@router.post("/api/v1/admin/whatsapp/bootstrap-templates", dependencies=[Depends(require_superadmin)])
+async def admin_bootstrap_whatsapp_templates(settings: SettingsDep) -> dict[str, Any]:
+    try:
+        res = await bootstrap_meta_templates(
+            settings.meta_whatsapp_waba_id, settings.meta_whatsapp_access_token
+        )
+        return {"ok": len(res["errors"]) == 0, **res}
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Meta template bootstrap failed: {exc}") from exc
+
+
+@router.post("/api/v1/admin/whatsapp/test-send", dependencies=[Depends(require_superadmin)])
+async def admin_test_whatsapp_send(
+    payload: AdminWhatsAppTestRequest,
+    settings: SettingsDep,
+    whatsapp_store: WhatsAppStorageDep,
+) -> dict[str, Any]:
+    dispatcher = MessagingDispatcher.for_tenant("*", settings, whatsapp_store=whatsapp_store)
+    if payload.kind == "otp":
+        ok = await dispatcher.send_otp(to_phone=payload.to_phone.strip(), otp="482910")
+        return {
+            "ok": ok,
+            "kind": "otp",
+            "provider": dispatcher._provider,
+            "channel_used": dispatcher.last_channel,
+            "detail": "Test OTP dispatched." if ok else (dispatcher.last_error or "OTP dispatch failed."),
+        }
+    report = await dispatcher.send_visit_confirmations(
+        agency_name="iReceptionist Platform Test",
+        project_name="Demo Residences",
+        visit_time_display="Tomorrow 11:00 AM",
+        prospect_name="Platform Admin",
+        prospect_phone=payload.to_phone.strip(),
+        agent_name="Demo RM",
+        agent_phone="",
+        whatsapp_enabled=True,
+        sms_enabled=False,
+    )
+    return {
+        "ok": report.whatsapp_sent,
+        "kind": "visit_confirm",
+        "provider": dispatcher._provider,
+        "detail": (
+            "Test WhatsApp confirmation dispatched."
+            if report.whatsapp_sent
+            else (dispatcher.last_error or "WhatsApp dispatch failed.")
+        ),
+    }
+
+
+@router.get("/api/v1/clients/{client_id}/whatsapp")
+def get_client_whatsapp_state(
+    client_id: str,
+    settings: SettingsDep,
+    whatsapp_store: WhatsAppStorageDep,
+    ctx: SessionCtxDep,
+) -> dict[str, Any]:
+    require_client_access(client_id, settings, ctx)
+    enc_key = settings.credential_encryption_key.strip() or settings.auth_session_secret.strip()
+    channel = whatsapp_store.get_channel(client_id)
+    sent_24h = whatsapp_store.count_recent_messages(client_id, hours=24)
+    logs = whatsapp_store.list_message_logs(client_id, limit=25)
+    return {
+        "client_id": client_id,
+        "platform_provider": settings.messaging_provider,
+        "platform_shared_ready": settings.messaging_provider in {"meta_cloud", "msg91", "twilio", "gupshup"},
+        "embedded_signup_app_id": settings.meta_whatsapp_app_id,
+        "shared_daily_cap": settings.whatsapp_shared_daily_cap,
+        "sent_last_24h": sent_24h,
+        "channel": (
+            channel.to_public_dict(encryption_key=enc_key)
+            if channel
+            else {
+                "client_id": client_id,
+                "mode": "platform_shared",
+                "display_number": settings.msg91_whatsapp_integrated_number or "",
+                "waba_id": "",
+                "phone_number_id": "",
+                "has_access_token": False,
+                "masked_token": "",
+                "msg91_integrated_number": "",
+                "template_map": {},
+                "status": "active",
+                "last_error": "",
+                "last_verified_at": None,
+                "updated_at": None,
+            }
+        ),
+        "recent_logs": [entry.to_dict() for entry in logs],
+    }
+
+
+@router.post("/api/v1/clients/{client_id}/whatsapp/connect")
+async def connect_client_whatsapp_channel(
+    client_id: str,
+    payload: ClientWhatsAppConnectRequest,
+    request: Request,
+    settings: SettingsDep,
+    whatsapp_store: WhatsAppStorageDep,
+    auth_store: AuthStorageDep,
+    ctx: SessionCtxDep,
+) -> dict[str, Any]:
+    _require_client_admin(client_id, settings, ctx)
+    enc_key = settings.credential_encryption_key.strip() or settings.auth_session_secret.strip()
+    token_enc: str | None = None
+    plain_token = payload.access_token.strip()
+
+    if payload.mode == "meta_cloud":
+        if payload.oauth_code.strip() and not plain_token:
+            try:
+                plain_token = await exchange_meta_embedded_signup_code(
+                    settings, code=payload.oauth_code
+                )
+            except Exception as exc:
+                raise HTTPException(status_code=422, detail=f"Meta Embedded Signup failed: {exc}") from exc
+        if not payload.phone_number_id.strip():
+            raise HTTPException(status_code=422, detail="phone_number_id is required for Meta Cloud mode.")
+        if plain_token:
+            try:
+                token_enc = encrypt_secret(plain_token, enc_key)
+            except CredentialEncryptionError as exc:
+                raise HTTPException(status_code=500, detail=str(exc)) from exc
+        else:
+            existing = whatsapp_store.get_channel(client_id)
+            if not (existing and existing.access_token_enc):
+                raise HTTPException(status_code=422, detail="access_token or oauth_code is required.")
+    elif payload.mode == "msg91_dedicated" and not payload.msg91_integrated_number.strip():
+        raise HTTPException(status_code=422, detail="msg91_integrated_number is required.")
+
+    bootstrap_result: dict[str, Any] | None = None
+    if payload.mode == "meta_cloud" and payload.auto_bootstrap_templates and payload.waba_id.strip() and plain_token:
+        try:
+            bootstrap_result = await bootstrap_meta_templates(payload.waba_id, plain_token)
+        except Exception as exc:  # noqa: BLE001
+            bootstrap_result = {"errors": [{"name": "bootstrap", "error": str(exc)}]}
+
+    saved = whatsapp_store.upsert_channel(
+        client_id,
+        mode=payload.mode,
+        display_number=payload.display_number,
+        waba_id=payload.waba_id,
+        phone_number_id=payload.phone_number_id,
+        access_token_enc=token_enc,
+        msg91_integrated_number=payload.msg91_integrated_number,
+        template_map=payload.template_map,
+        status="active",
+        verified=True,
+    )
+    auth_store.log_security_event(
+        event_type="whatsapp.channel_updated",
+        client_id=client_id,
+        actor_user_id=ctx.user.id if ctx.user else None,
+        ip_address=get_client_ip(request, trust_proxy_headers=settings.trust_proxy_headers),
+        detail={"mode": payload.mode, "phone_number_id": payload.phone_number_id},
+    )
+    return {
+        "ok": True,
+        "channel": saved.to_public_dict(encryption_key=enc_key),
+        "bootstrap": bootstrap_result,
+    }
+
+
+@router.post("/api/v1/clients/{client_id}/whatsapp/test-send")
+async def test_client_whatsapp_send(
+    client_id: str,
+    payload: ClientWhatsAppTestRequest,
+    settings: SettingsDep,
+    whatsapp_store: WhatsAppStorageDep,
+    ctx: SessionCtxDep,
+) -> dict[str, Any]:
+    _require_client_admin(client_id, settings, ctx)
+    allowed, retry_after = shared_rate_limiter.check(
+        f"test_wa:{client_id}",
+        limit=5,
+        window_seconds=3600,
+        database_url=settings.database_url,
+    )
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail="Sample WhatsApp limit reached (5/hour). Please try again later.",
+            headers={"Retry-After": str(retry_after)},
+        )
+    try:
+        config = load_client_config(
+            client_id, settings.client_configs_dir, database_url=settings.database_url
+        )
+    except ClientConfigNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    dispatcher = MessagingDispatcher.for_tenant(client_id, settings, whatsapp_store=whatsapp_store)
+    report = await dispatcher.send_visit_confirmations(
+        agency_name=config.agency.name,
+        project_name=(config.inventory[0].name if config.inventory else "Featured Project"),
+        visit_time_display="Tomorrow 11:00 AM (Sample)",
+        prospect_name="Team Test",
+        prospect_phone=payload.to_phone.strip(),
+        agent_name=config.agency.failover_agent_name,
+        agent_phone=config.agency.failover_agent_phone,
+        whatsapp_enabled=True,
+        sms_enabled=False,
+    )
+    return {
+        "ok": report.whatsapp_sent,
+        "provider": dispatcher._provider,
+        "detail": (
+            "Sample WhatsApp confirmation sent."
+            if report.whatsapp_sent
+            else (dispatcher.last_error or "Sample WhatsApp send failed.")
+        ),
+    }
+
+
+@router.get("/api/v1/clients/{client_id}/messaging/logs")
+def list_client_messaging_logs(
+    client_id: str,
+    settings: SettingsDep,
+    whatsapp_store: WhatsAppStorageDep,
+    ctx: SessionCtxDep,
+    limit: int = Query(default=50, ge=1, le=200),
+) -> dict[str, Any]:
+    require_client_access(client_id, settings, ctx)
+    logs = whatsapp_store.list_message_logs(client_id, limit=limit)
+    return {"client_id": client_id, "logs": [entry.to_dict() for entry in logs]}
+
+
+@router.get("/webhooks/whatsapp/status")
+def verify_whatsapp_webhook(
+    settings: SettingsDep,
+    hub_mode: str = Query(default="", alias="hub.mode"),
+    hub_verify_token: str = Query(default="", alias="hub.verify_token"),
+    hub_challenge: str = Query(default="", alias="hub.challenge"),
+) -> Response:
+    expected = settings.meta_whatsapp_verify_token.strip()
+    if hub_mode == "subscribe" and expected and hmac.compare_digest(hub_verify_token.strip(), expected):
+        return Response(content=hub_challenge, media_type="text/plain")
+    raise HTTPException(status_code=403, detail="Invalid WhatsApp webhook verification token.")
+
+
+@router.post("/webhooks/whatsapp/status")
+async def whatsapp_status_webhook(
+    request: Request,
+    settings: SettingsDep,
+    whatsapp_store: WhatsAppStorageDep,
+) -> dict[str, Any]:
+    body_bytes = await request.body()
+    is_prod = settings.app_env.lower() == "production"
+    app_secret = settings.meta_whatsapp_app_secret.strip()
+    if is_prod and not app_secret:
+        raise HTTPException(status_code=503, detail="META_WHATSAPP_APP_SECRET is not configured.")
+    if is_prod or app_secret:
+        sig = request.headers.get("X-Hub-Signature-256", "")
+        if not verify_meta_webhook_signature(
+            body_bytes=body_bytes, signature_header=sig, app_secret=app_secret
+        ):
+            raise HTTPException(status_code=401, detail="Invalid Meta WhatsApp webhook signature.")
+
+    try:
+        payload = await request.json()
+    except (ValueError, RuntimeError):
+        return {"ok": True, "updated": 0, "opt_outs": 0}
+
+    updated = 0
+    opt_outs = 0
+    for entry in payload.get("entry") or []:
+        for change in entry.get("changes") or []:
+            value = change.get("value") or {}
+            for st in value.get("statuses") or []:
+                msg_id = str(st.get("id") or "").strip()
+                raw_status = str(st.get("status") or "").strip().lower()
+                if raw_status not in {"sent", "delivered", "read", "failed"}:
+                    continue
+                errs = st.get("errors") or []
+                err_txt = ""
+                if errs and isinstance(errs[0], dict):
+                    err_txt = str(errs[0].get("title") or errs[0].get("message") or "")
+                if whatsapp_store.update_message_status(msg_id, raw_status, error_detail=err_txt):
+                    updated += 1
+
+            for msg in value.get("messages") or []:
+                sender = str(msg.get("from") or "").strip()
+                text_body = str(((msg.get("text") or {}).get("body")) or "").strip().upper()
+                if sender and text_body in {"STOP", "UNSUBSCRIBE", "STOP ALL"}:
+                    # Scope opt-out to matching tenant logs if found, or '*' fallback
+                    whatsapp_store.set_opt_out("*", sender, opted_out=True, reason="whatsapp_stop")
+                    opt_outs += 1
+    return {"ok": True, "updated": updated, "opt_outs": opt_outs}

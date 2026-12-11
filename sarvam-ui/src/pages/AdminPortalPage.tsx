@@ -6,6 +6,7 @@ import { AdminIntegrationsPanel } from '../components/portal/AdminIntegrationsPa
 import { AdminUnitEconomicsPanel } from '../components/portal/AdminUnitEconomicsPanel';
 import { Modal } from '../components/ui/Modal';
 import { ErrorBanner } from '../components/ui/StateViews';
+import { integrationsApi, TelephonyNumberItem } from '../lib/integrationsApi';
 import { operationsApi } from '../lib/operationsApi';
 import {
   AdminOverviewResponse,
@@ -40,6 +41,8 @@ export function AdminPortalPage() {
   const [newVertical, setNewVertical] = useState<'real_estate' | 'clinic' | 'service_firm'>('real_estate');
   const [newRmName, setNewRmName] = useState('');
   const [newRmPhone, setNewRmPhone] = useState('+91');
+  const [newAssignDid, setNewAssignDid] = useState('');
+  const [availableDids, setAvailableDids] = useState<TelephonyNumberItem[]>([]);
 
   const notify = (msg: string) => {
     setToast(msg);
@@ -49,13 +52,15 @@ export function AdminPortalPage() {
   const loadOverview = async () => {
     setLoadError(null);
     try {
-      const [ov, bks, usageRes, supRes] = await Promise.all([
+      const [ov, bks, usageRes, supRes, poolRes] = await Promise.all([
         apiFetch<AdminOverviewResponse>('/api/v1/admin/overview'),
         apiFetch<EnrichedBooking[]>('/api/v1/bookings?enriched=true'),
         apiFetch<AdminUsageOverview>('/api/v1/admin/usage').catch(() => null),
         apiFetch<AdminSupportResponse>('/api/v1/admin/support/tickets').catch(() => null),
+        integrationsApi.adminListTelephonyNumbers({ status: 'available' }).catch(() => null),
       ]);
       setOverview({ ...ov, isFallback: false });
+      setAvailableDids(poolRes?.numbers || []);
       setSelectedClientId(ov.active_client_id);
       setGlobalBookings(bks);
       setAdminUsage(usageRes);
@@ -144,11 +149,21 @@ export function AdminPortalPage() {
         method: 'POST',
         body: JSON.stringify(payload),
       });
+      if (newAssignDid.trim()) {
+        await integrationsApi.claimClientNumber(payload.client_id, {
+          e164_number: newAssignDid.trim(),
+        });
+      }
       setNewOpen(false);
       setNewId('');
       setNewName('');
+      setNewAssignDid('');
       await loadOverview();
-      notify(`Created tenant ${payload.client_id}.`);
+      notify(
+        newAssignDid.trim()
+          ? `Created tenant ${payload.client_id} with DID ${newAssignDid.trim()}.`
+          : `Created tenant ${payload.client_id}.`
+      );
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Failed to create client.');
     } finally {
@@ -1057,6 +1072,24 @@ export function AdminPortalPage() {
                 className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9] text-xs"
               />
             </div>
+          </div>
+
+          <div>
+            <label className="block text-xs text-tx-secondary mb-1">
+              Assign AI Phone Number (DID Pool — optional)
+            </label>
+            <select
+              value={newAssignDid}
+              onChange={(e) => setNewAssignDid(e.target.value)}
+              className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9] bg-white text-xs font-mono"
+            >
+              <option value="">Assign later from DID pool</option>
+              {availableDids.map((n) => (
+                <option key={n.id} value={n.e164_number}>
+                  {n.e164_number} ({n.city || 'Any city'} · {n.provider})
+                </option>
+              ))}
+            </select>
           </div>
 
           <button

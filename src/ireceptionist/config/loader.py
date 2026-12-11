@@ -7,7 +7,7 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import psycopg
@@ -338,6 +338,7 @@ def resolve_client_by_did(
     *,
     allow_fallback: bool = True,
     database_url: str = "",
+    refresh_on_miss: bool = True,
 ) -> ClientConfig:
     """Resolve a tenant ClientConfig by called DID number; fail closed if unknown when allow_fallback=False."""
     target_norm = normalize_did(called_did)
@@ -347,6 +348,13 @@ def resolve_client_by_did(
             for cfg in list_client_configs(configs_dir, database_url=database_url)
             if normalize_did(cfg.integrations.telephony_did) == target_norm
         ]
+        if not matches and refresh_on_miss and database_url.strip():
+            clear_client_config_cache(database_url)
+            matches = [
+                cfg
+                for cfg in list_client_configs(configs_dir, database_url=database_url)
+                if normalize_did(cfg.integrations.telephony_did) == target_norm
+            ]
         if len(matches) > 1:
             ids = ", ".join(c.client_id for c in matches)
             raise DuplicateDIDError(
@@ -375,6 +383,8 @@ def build_agent_instructions(
     *,
     caller_phone: str = "",
     returning_caller: Any = None,
+    call_direction: Literal["inbound", "outbound"] = "inbound",
+    outbound_context: dict[str, Any] | None = None,
 ) -> str:
     """Render deterministic system instructions and guardrails from a ClientConfig."""
     inventory_lines = []
@@ -441,7 +451,29 @@ def build_agent_instructions(
     )
 
     caller_lines: list[str] = []
-    if caller_phone.strip():
+    if call_direction == "outbound":
+        ob = outbound_context or {}
+        ob_purpose = str(ob.get("purpose") or "follow-up").replace("_", " ").strip()
+        ob_name = str(ob.get("caller_name") or "").strip()
+        ob_summary = str(ob.get("summary") or "").strip()
+        caller_lines.append(
+            "- CALL DIRECTION: OUTBOUND CALL. You placed this call from "
+            f"{config.agency.name} to {caller_phone.strip() or 'the prospect'}. "
+            "Introduce yourself politely, state why you are calling, and ask if it is a good time to speak."
+        )
+        caller_lines.append(f"- Outbound call purpose: {ob_purpose}.")
+        if ob_name:
+            caller_lines.append(f"- Recipient name on file: {ob_name}. Address them respectfully.")
+        if ob_summary:
+            caller_lines.append(f"- Context note for this call: {ob_summary}")
+        if caller_phone.strip():
+            caller_lines.append(
+                f"- You already dialed {caller_phone.strip()} — DO NOT ask for their phone number unless confirming whether to send WhatsApp/SMS there."
+            )
+        caller_lines.append(
+            "- If the recipient says they are busy, it is a wrong number, or asks not to be called again, apologize briefly, respect their request immediately, and call `end_call`."
+        )
+    elif caller_phone.strip():
         caller_lines.append(
             f"- Incoming caller ID is {caller_phone.strip()}. DO NOT ask them to recite their mobile number. "
             'When confirming where to send WhatsApp/SMS or connect back, ask naturally: '

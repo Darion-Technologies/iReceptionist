@@ -250,4 +250,149 @@ describe('API Integrations Hub Panels', () => {
       );
     });
   });
+
+  it('claims an available pool DID and sends a sample WhatsApp confirmation', async () => {
+    const summary = {
+      client_id: 'darion_demo_realty',
+      agency_name: 'Darion Realty',
+      voice_pipeline: {
+        stt_provider: 'deepgram',
+        stt_model: 'nova-2',
+        stt_language: 'en-IN',
+        llm_provider: 'groq',
+        llm_model: 'llama-3.3-70b-versatile',
+        tts_provider: 'sarvam',
+        tts_model: 'bulbul:v3',
+        tts_voice: 'priya',
+        tts_language: 'en-IN',
+        min_interruption_duration: 0.55,
+        allow_interruptions: true,
+      },
+      integrations: {
+        google_calendar_id: 'primary',
+        google_credentials_file: '',
+        telephony_did: '',
+        visit_duration_minutes: 45,
+        slot_window_start_hour: 10,
+        slot_window_end_hour: 18,
+        notification_webhook_url: '',
+        whatsapp_enabled: true,
+        sms_enabled: true,
+      },
+      google_sync: {
+        connected: false,
+        mode: 'local_calendar' as const,
+        calendar_id: 'primary',
+        official_calendar_url: 'https://calendar.google.com',
+      },
+      platform_capabilities: {
+        stt: { deepgram: true },
+        llm: { groq: true },
+        tts: { sarvam: true },
+        messaging_provider: 'meta_cloud',
+        telephony_provider: 'plivo',
+        google_oauth_configured: true,
+      },
+      official_tools: [],
+    };
+
+    vi.spyOn(integrationsApi, 'getClientIntegrations').mockResolvedValue(summary);
+    vi.spyOn(integrationsApi, 'getClientTelephony').mockResolvedValue({
+      client_id: 'darion_demo_realty',
+      provider: 'plivo',
+      plan_code: 'starter',
+      included_dids: 1,
+      did_addon_monthly_inr: 250,
+      primary_did: '',
+      assigned_numbers: [],
+      available_pool: [{ e164_number: '+918031178575', city: 'Bengaluru', provider: 'plivo' }],
+      forwarding_codes: {},
+      loop_warning: false,
+    });
+    vi.spyOn(integrationsApi, 'getClientWhatsApp').mockResolvedValue({
+      client_id: 'darion_demo_realty',
+      platform_provider: 'meta_cloud',
+      platform_shared_ready: true,
+      embedded_signup_app_id: '',
+      shared_daily_cap: 250,
+      sent_last_24h: 1,
+      channel: {
+        client_id: 'darion_demo_realty',
+        mode: 'platform_shared',
+        display_number: '',
+        waba_id: '',
+        phone_number_id: '',
+        has_access_token: false,
+        masked_token: '',
+        msg91_integrated_number: '',
+        template_map: {},
+        status: 'active',
+        last_error: '',
+      },
+      recent_logs: [
+        {
+          id: 'log-1',
+          channel: 'whatsapp',
+          purpose: 'visit_confirm',
+          recipient_phone: '+919876543210',
+          provider: 'meta_cloud',
+          provider_message_id: 'wamid.1',
+          status: 'delivered',
+          error_detail: '',
+          created_at: null,
+        },
+      ],
+    });
+    const claimSpy = vi.spyOn(integrationsApi, 'claimClientNumber').mockResolvedValue({
+      ok: true,
+      number: {
+        id: 'num-1',
+        e164_number: '+918031178575',
+        normalized_did: '8031178575',
+        provider: 'plivo',
+        city: 'Bengaluru',
+        status: 'assigned',
+        assigned_client_id: 'darion_demo_realty',
+        assigned_branch_id: null,
+        monthly_cost_inr: 250,
+        webhook_verified_at: null,
+      },
+      forwarding_codes: { unconditional: '**21*+918031178575#' },
+    });
+    const waTestSpy = vi.spyOn(integrationsApi, 'testClientWhatsApp').mockResolvedValue({
+      ok: true,
+      provider: 'meta_cloud',
+      detail: 'Sample WhatsApp confirmation sent.',
+    });
+
+    render(
+      <MemoryRouter>
+        <ClientIntegrationsPanel
+          clientId="darion_demo_realty"
+          onNotify={vi.fn()}
+          onOpenCalendarTab={vi.fn()}
+        />
+      </MemoryRouter>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('AI Phone Line & Call Forwarding')).toBeInTheDocument();
+    });
+    expect(screen.getByText(/delivered/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Activate AI Number' }));
+    await waitFor(() => {
+      expect(claimSpy).toHaveBeenCalledWith('darion_demo_realty', {
+        e164_number: '+918031178575',
+      });
+    });
+
+    fireEvent.change(screen.getByPlaceholderText('Test WhatsApp number (+91...)'), {
+      target: { value: '+919876543210' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Send Sample WhatsApp' }));
+    await waitFor(() => {
+      expect(waTestSpy).toHaveBeenCalledWith('darion_demo_realty', '+919876543210');
+    });
+  });
 });

@@ -98,7 +98,12 @@ def evaluate_release_gates(
             )
         )
         or (
-            msg_provider not in {"twilio", "gupshup", "plivo", "msg91"}
+            msg_provider == "meta_cloud"
+            and s.meta_whatsapp_phone_number_id.strip()
+            and s.meta_whatsapp_access_token.strip()
+        )
+        or (
+            msg_provider not in {"twilio", "gupshup", "plivo", "msg91", "meta_cloud"}
             and (s.twilio_account_sid.strip() or s.gupshup_api_key.strip())
         )
     )
@@ -144,6 +149,7 @@ def evaluate_release_gates(
         "speech_and_llm_configured": has_speech,
         "google_oauth_configured": has_google_oauth,
         "live_messaging_configured": has_messaging,
+        "credential_encryption_ready": len((s.credential_encryption_key or s.auth_session_secret).strip()) >= 16,
         "billing_payment_ready": has_billing_payment,
         "public_base_url_configured": bool(s.public_base_url.strip().startswith("https://")),
     }

@@ -6,6 +6,7 @@ import {
   IntegrationProviderCard,
   IntegrationTestResult,
   integrationsApi,
+  TelephonyNumberItem,
 } from '../../lib/integrationsApi';
 import { Modal } from '../ui/Modal';
 
@@ -77,6 +78,22 @@ export function AdminIntegrationsPanel({
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [tenantBusyId, setTenantBusyId] = useState<string | null>(null);
 
+  // DID Pool & WhatsApp Ops state
+  const [poolNumbers, setPoolNumbers] = useState<TelephonyNumberItem[]>([]);
+  const [manualDid, setManualDid] = useState('');
+  const [manualCity, setManualCity] = useState('');
+  const [assignTenantByDid, setAssignTenantByDid] = useState<Record<string, string>>({});
+  const [poolBusy, setPoolBusy] = useState(false);
+  const [livekitStatus, setLivekitStatus] = useState<{ ok: boolean; detail: string } | null>(null);
+  const [waCatalog, setWaCatalog] = useState<{
+    meta_configured: boolean;
+    otp_channel_order: string;
+    templates: Array<{ name: string; status: string }>;
+  } | null>(null);
+  const [waTestPhone, setWaTestPhone] = useState('');
+  const [waTestKind, setWaTestKind] = useState<'visit_confirm' | 'otp'>('visit_confirm');
+  const [waBusy, setWaBusy] = useState(false);
+
   const syncDefaultState = (data: AdminIntegrationsSnapshot) => {
     setDefStt(data.active_defaults.stt_provider || 'deepgram');
     setDefLlm(data.active_defaults.llm_provider || 'groq');
@@ -90,9 +107,15 @@ export function AdminIntegrationsPanel({
     setLoading(true);
     setError(null);
     try {
-      const res = await integrationsApi.getAdminIntegrations();
+      const [res, poolRes, catalogRes] = await Promise.all([
+        integrationsApi.getAdminIntegrations(),
+        integrationsApi.adminListTelephonyNumbers().catch(() => null),
+        integrationsApi.adminWhatsAppCatalog().catch(() => null),
+      ]);
       setSnapshot(res);
       syncDefaultState(res);
+      if (poolRes?.numbers) setPoolNumbers(poolRes.numbers);
+      if (catalogRes) setWaCatalog(catalogRes);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to load API integrations hub.');
     } finally {
@@ -380,6 +403,7 @@ export function AdminIntegrationsPanel({
                 className="w-full h-8 px-2 rounded-lg border border-[#dcdfe9] bg-white text-xs"
               >
                 <option value="dry_run">dry_run</option>
+                <option value="meta_cloud">meta_cloud</option>
                 <option value="msg91">msg91</option>
                 <option value="twilio">twilio</option>
                 <option value="gupshup">gupshup</option>
@@ -398,6 +422,7 @@ export function AdminIntegrationsPanel({
                 className="w-full h-8 px-2 rounded-lg border border-[#dcdfe9] bg-white text-xs"
               >
                 <option value="">(inherit messaging)</option>
+                <option value="meta_cloud">meta_cloud</option>
                 <option value="msg91">msg91</option>
                 <option value="twilio">twilio</option>
                 <option value="plivo">plivo</option>
@@ -719,6 +744,338 @@ export function AdminIntegrationsPanel({
               })}
             </tbody>
           </table>
+        </div>
+      </div>
+
+      {/* Multi-Tenant DID Pool & WhatsApp Cloud Ops */}
+      <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
+        <div className="xl:col-span-7 rounded-xl border border-[#e4e6ef] bg-white overflow-hidden">
+          <div className="px-4 py-3 border-b border-[#e4e6ef] bg-[#fafbfe] flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="font-matter font-semibold text-sm text-tx">
+                Tenant Telephony DID Pool ({poolNumbers.length})
+              </h3>
+              <p className="text-[11px] text-tx-tertiary">
+                Sync Plivo DIDs once, bind webhooks automatically, and assign numbers to tenants in 1 click.
+              </p>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={poolBusy}
+                onClick={async () => {
+                  setPoolBusy(true);
+                  try {
+                    const res = await integrationsApi.adminSyncPlivoNumbers();
+                    onNotify(`Synced ${res.total} Plivo number(s) (${res.bound_webhooks} bound).`);
+                    await loadIntegrations();
+                  } catch (err) {
+                    onNotify(err instanceof Error ? err.message : 'Plivo sync failed.');
+                  } finally {
+                    setPoolBusy(false);
+                  }
+                }}
+                className="h-8 px-3 rounded-lg bg-sr-indigo-700 hover:bg-sr-indigo-800 disabled:opacity-60 text-white text-xs font-medium cursor-pointer"
+              >
+                Sync Plivo Numbers
+              </button>
+              <button
+                type="button"
+                disabled={poolBusy}
+                onClick={async () => {
+                  setPoolBusy(true);
+                  try {
+                    const lk = await integrationsApi.adminLivekitHealth();
+                    setLivekitStatus({ ok: lk.ok, detail: lk.detail });
+                    onNotify(lk.detail);
+                  } catch (err) {
+                    onNotify(err instanceof Error ? err.message : 'LiveKit check failed.');
+                  } finally {
+                    setPoolBusy(false);
+                  }
+                }}
+                className="h-8 px-3 rounded-lg border border-[#dcdfe9] bg-white hover:bg-[#f4f5f8] text-xs font-medium text-tx cursor-pointer"
+              >
+                Verify LiveKit SIP
+              </button>
+            </div>
+          </div>
+
+          <div className="p-4 space-y-3">
+            {livekitStatus && (
+              <div
+                className={`rounded-lg border px-3 py-2 text-xs ${
+                  livekitStatus.ok
+                    ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+                    : 'border-amber-200 bg-amber-50 text-amber-900'
+                }`}
+              >
+                {livekitStatus.detail}
+              </div>
+            )}
+
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!manualDid.trim() || poolBusy) return;
+                setPoolBusy(true);
+                try {
+                  await integrationsApi.adminAddManualNumber({
+                    e164_number: manualDid.trim(),
+                    city: manualCity.trim(),
+                    provider: defTelephony || 'plivo',
+                  });
+                  setManualDid('');
+                  setManualCity('');
+                  onNotify('Added DID to pool.');
+                  await loadIntegrations();
+                } catch (err) {
+                  onNotify(err instanceof Error ? err.message : 'Failed adding DID.');
+                } finally {
+                  setPoolBusy(false);
+                }
+              }}
+              className="flex flex-wrap items-center gap-2 text-xs"
+            >
+              <input
+                type="text"
+                value={manualDid}
+                onChange={(e) => setManualDid(e.target.value)}
+                placeholder="+918031178575"
+                className="h-8 px-2.5 rounded-lg border border-[#dcdfe9] font-mono w-44"
+              />
+              <input
+                type="text"
+                value={manualCity}
+                onChange={(e) => setManualCity(e.target.value)}
+                placeholder="City (e.g. Hyderabad)"
+                className="h-8 px-2.5 rounded-lg border border-[#dcdfe9] flex-1 min-w-[140px]"
+              />
+              <button
+                type="submit"
+                disabled={poolBusy || !manualDid.trim()}
+                className="h-8 px-3 rounded-lg border border-[#dcdfe9] bg-[#fafbfe] hover:bg-[#eef0f6] disabled:opacity-50 font-medium text-tx cursor-pointer"
+              >
+                Add Pool DID
+              </button>
+            </form>
+
+            <div className="overflow-x-auto border border-[#eef0f6] rounded-lg">
+              <table className="w-full text-left text-xs border-collapse">
+                <thead>
+                  <tr className="bg-[#fafbfe] border-b border-[#eef0f6] text-[10.5px] font-matter-semi-mono uppercase text-tx-tertiary">
+                    <th className="py-2 px-3">DID Number</th>
+                    <th className="py-2 px-3">City / Provider</th>
+                    <th className="py-2 px-3">Status</th>
+                    <th className="py-2 px-3 text-right">Assignment</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#eef0f6]">
+                  {poolNumbers.map((num) => (
+                    <tr key={num.id}>
+                      <td className="py-2 px-3 font-mono text-tx">{num.e164_number}</td>
+                      <td className="py-2 px-3 text-tx-secondary">
+                        {num.city || 'Any'} · {num.provider}
+                      </td>
+                      <td className="py-2 px-3">
+                        <span
+                          className={`px-2 py-0.5 rounded text-[10px] font-matter-semi-mono uppercase ${
+                            num.status === 'assigned'
+                              ? 'bg-emerald-50 text-emerald-800'
+                              : num.status === 'quarantine'
+                              ? 'bg-amber-50 text-amber-800'
+                              : 'bg-sr-indigo-50 text-sr-indigo-800'
+                          }`}
+                        >
+                          {num.status}
+                        </span>
+                      </td>
+                      <td className="py-2 px-3 text-right whitespace-nowrap">
+                        {num.status === 'assigned' ? (
+                          <div className="inline-flex items-center gap-2">
+                            <span className="font-mono text-[11px] text-tx">{num.assigned_client_id}</span>
+                            <button
+                              type="button"
+                              disabled={poolBusy}
+                              onClick={async () => {
+                                setPoolBusy(true);
+                                try {
+                                  await integrationsApi.releaseClientNumber(
+                                    num.assigned_client_id,
+                                    num.e164_number
+                                  );
+                                  onNotify(`Released ${num.e164_number} into quarantine.`);
+                                  await loadIntegrations();
+                                } catch (err) {
+                                  onNotify(err instanceof Error ? err.message : 'Release failed.');
+                                } finally {
+                                  setPoolBusy(false);
+                                }
+                              }}
+                              className="px-2 py-0.5 rounded border border-rose-200 text-rose-700 hover:bg-rose-50 text-[10.5px] cursor-pointer"
+                            >
+                              Release
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="inline-flex items-center gap-1.5">
+                            <select
+                              value={assignTenantByDid[num.e164_number] || clients[0]?.client_id || ''}
+                              onChange={(e) =>
+                                setAssignTenantByDid((prev) => ({
+                                  ...prev,
+                                  [num.e164_number]: e.target.value,
+                                }))
+                              }
+                              className="h-7 px-2 rounded border border-[#dcdfe9] bg-white text-[11px]"
+                            >
+                              {clients.map((c) => (
+                                <option key={c.client_id} value={c.client_id}>
+                                  {c.client_id}
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              disabled={poolBusy || clients.length === 0}
+                              onClick={async () => {
+                                const targetCid =
+                                  assignTenantByDid[num.e164_number] || clients[0]?.client_id;
+                                if (!targetCid) return;
+                                setPoolBusy(true);
+                                try {
+                                  await integrationsApi.claimClientNumber(targetCid, {
+                                    e164_number: num.e164_number,
+                                    allow_quarantined: num.status === 'quarantine',
+                                  });
+                                  onNotify(`Assigned ${num.e164_number} to ${targetCid}.`);
+                                  await loadIntegrations();
+                                  if (onRefreshOverview) await onRefreshOverview();
+                                } catch (err) {
+                                  onNotify(err instanceof Error ? err.message : 'Assign failed.');
+                                } finally {
+                                  setPoolBusy(false);
+                                }
+                              }}
+                              className="px-2.5 py-1 rounded bg-sr-indigo-700 hover:bg-sr-indigo-800 text-white text-[10.5px] font-medium cursor-pointer"
+                            >
+                              Assign
+                            </button>
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                  {poolNumbers.length === 0 && (
+                    <tr>
+                      <td colSpan={4} className="py-4 px-3 text-center text-tx-tertiary">
+                        No DIDs in pool yet. Sync Plivo numbers or add an existing DID above.
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        {/* WhatsApp Cloud Templates & Live Test-Send */}
+        <div className="xl:col-span-5 rounded-xl border border-[#e4e6ef] bg-white overflow-hidden">
+          <div className="px-4 py-3 border-b border-[#e4e6ef] bg-[#fafbfe] flex items-center justify-between gap-2">
+            <div>
+              <h3 className="font-matter font-semibold text-sm text-tx">
+                WhatsApp Templates &amp; OTP Tester
+              </h3>
+              <p className="text-[11px] text-tx-tertiary">
+                OTP Order: {waCatalog?.otp_channel_order || 'whatsapp,sms'} · Auto-creates Meta templates.
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={waBusy}
+              onClick={async () => {
+                setWaBusy(true);
+                try {
+                  const res = await integrationsApi.adminBootstrapMetaTemplates();
+                  onNotify(
+                    `Meta templates: ${res.created.length} created, ${res.skipped.length} existing.`
+                  );
+                  await loadIntegrations();
+                } catch (err) {
+                  onNotify(err instanceof Error ? err.message : 'Meta template sync failed.');
+                } finally {
+                  setWaBusy(false);
+                }
+              }}
+              className="h-8 px-3 rounded-lg border border-[#dcdfe9] bg-white hover:bg-[#f4f5f8] text-xs font-medium text-tx cursor-pointer shrink-0"
+            >
+              Auto-Create Meta Templates
+            </button>
+          </div>
+          <div className="p-4 space-y-3 text-xs">
+            <div className="flex flex-wrap gap-1.5">
+              {(waCatalog?.templates || []).map((t) => (
+                <span
+                  key={t.name}
+                  className={`px-2 py-0.5 rounded border font-mono text-[10.5px] ${
+                    t.status === 'APPROVED'
+                      ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                      : 'bg-amber-50 text-amber-800 border-amber-200'
+                  }`}
+                >
+                  {t.name} ({t.status})
+                </span>
+              ))}
+              {(!waCatalog || waCatalog.templates.length === 0) && (
+                <span className="text-tx-tertiary">
+                  Configure Meta WABA ID &amp; Access Token to sync template approvals.
+                </span>
+              )}
+            </div>
+
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (!waTestPhone.trim() || waBusy) return;
+                setWaBusy(true);
+                try {
+                  const res = await integrationsApi.adminTestWhatsAppSend(waTestPhone.trim(), waTestKind);
+                  onNotify(res.detail);
+                } catch (err) {
+                  onNotify(err instanceof Error ? err.message : 'Test send failed.');
+                } finally {
+                  setWaBusy(false);
+                }
+              }}
+              className="pt-2 border-t border-[#eef0f6] space-y-2"
+            >
+              <label className="block font-medium text-tx">Send Live Test WhatsApp / OTP</label>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  type="tel"
+                  value={waTestPhone}
+                  onChange={(e) => setWaTestPhone(e.target.value)}
+                  placeholder="+919876543210"
+                  className="h-8 px-2.5 rounded-lg border border-[#dcdfe9] font-mono flex-1 min-w-[140px]"
+                />
+                <select
+                  value={waTestKind}
+                  onChange={(e) => setWaTestKind(e.target.value as 'visit_confirm' | 'otp')}
+                  className="h-8 px-2 rounded-lg border border-[#dcdfe9] bg-white text-xs"
+                >
+                  <option value="visit_confirm">Visit Confirmation</option>
+                  <option value="otp">Auth OTP</option>
+                </select>
+                <button
+                  type="submit"
+                  disabled={waBusy || !waTestPhone.trim()}
+                  className="h-8 px-3 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white font-medium cursor-pointer"
+                >
+                  {waBusy ? 'Sending…' : 'Send Test'}
+                </button>
+              </div>
+            </form>
+          </div>
         </div>
       </div>
 

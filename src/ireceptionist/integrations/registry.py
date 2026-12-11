@@ -27,8 +27,8 @@ _ALLOWED_ENUMS: dict[str, set[str]] = {
     "LLM_PROVIDER": {"groq", "openai", "sarvam"},
     "TTS_PROVIDER": {"sarvam", "cartesia", "elevenlabs", "deepgram"},
     "TELEPHONY_PROVIDER": {"plivo", "exotel"},
-    "MESSAGING_PROVIDER": {"dry_run", "twilio", "gupshup", "plivo", "msg91", "webhook"},
-    "OTP_PROVIDER": {"", "dry_run", "msg91", "twilio", "plivo"},
+    "MESSAGING_PROVIDER": {"dry_run", "twilio", "gupshup", "plivo", "msg91", "meta_cloud", "webhook"},
+    "OTP_PROVIDER": {"", "dry_run", "msg91", "meta_cloud", "twilio", "plivo"},
     "CASHFREE_ENV": {"sandbox", "production"},
 }
 
@@ -345,6 +345,75 @@ INTEGRATION_PROVIDERS: tuple[IntegrationProviderSpec, ...] = (
                 attr_name="exotel_did_number",
                 label="Default Exophone DID",
                 placeholder="+918012345678",
+            ),
+        ),
+    ),
+    IntegrationProviderSpec(
+        id="meta_cloud",
+        name="Meta WhatsApp Cloud API",
+        category="messaging",
+        category_label="Messaging & OTP",
+        description="Direct Meta Graph API for WhatsApp Business outbound templates, Embedded Signup, and zero-markup OTPs.",
+        official_console_url="https://business.facebook.com",
+        api_keys_url="https://developers.facebook.com/apps/",
+        docs_url="https://developers.facebook.com/docs/whatsapp/cloud-api",
+        roles=("messaging", "otp"),
+        webhook_path="/webhooks/whatsapp/status",
+        webhook_label="Meta WhatsApp Webhook URL",
+        fields=(
+            IntegrationFieldSpec(
+                env_key="META_WHATSAPP_PHONE_NUMBER_ID",
+                attr_name="meta_whatsapp_phone_number_id",
+                label="Phone Number ID",
+                required=True,
+            ),
+            IntegrationFieldSpec(
+                env_key="META_WHATSAPP_WABA_ID",
+                attr_name="meta_whatsapp_waba_id",
+                label="WhatsApp Business Account (WABA) ID",
+            ),
+            IntegrationFieldSpec(
+                env_key="META_WHATSAPP_ACCESS_TOKEN",
+                attr_name="meta_whatsapp_access_token",
+                label="System User Access Token",
+                is_secret=True,
+                required=True,
+                input_type="password",
+            ),
+            IntegrationFieldSpec(
+                env_key="META_WHATSAPP_APP_ID",
+                attr_name="meta_whatsapp_app_id",
+                label="Meta App ID (for Embedded Signup)",
+            ),
+            IntegrationFieldSpec(
+                env_key="META_WHATSAPP_APP_SECRET",
+                attr_name="meta_whatsapp_app_secret",
+                label="Meta App Secret (Webhook HMAC)",
+                is_secret=True,
+                input_type="password",
+            ),
+            IntegrationFieldSpec(
+                env_key="META_WHATSAPP_VERIFY_TOKEN",
+                attr_name="meta_whatsapp_verify_token",
+                label="Webhook Verify Token",
+            ),
+            IntegrationFieldSpec(
+                env_key="META_WHATSAPP_VISIT_TEMPLATE",
+                attr_name="meta_whatsapp_visit_template",
+                label="Visit Confirmation Template",
+                placeholder="irecep_visit_confirmed",
+            ),
+            IntegrationFieldSpec(
+                env_key="META_WHATSAPP_OTP_TEMPLATE",
+                attr_name="meta_whatsapp_otp_template",
+                label="Auth OTP Template",
+                placeholder="irecep_otp_auth",
+            ),
+            IntegrationFieldSpec(
+                env_key="OTP_CHANNEL_ORDER",
+                attr_name="otp_channel_order",
+                label="OTP Channel Order",
+                placeholder="whatsapp,sms",
             ),
         ),
     ),
@@ -1122,6 +1191,18 @@ async def _probe_provider(provider_id: str, settings: AppSettings) -> tuple[bool
                 headers={"Authorization": f"Basic {auth}"},
             )
             return resp.status_code == 200, f"Exotel API returned HTTP {resp.status_code}.", resp.status_code
+
+        if provider_id == "meta_cloud":
+            pn_id = settings.meta_whatsapp_phone_number_id.strip()
+            tok = settings.meta_whatsapp_access_token.strip()
+            if not (pn_id and tok):
+                return False, "META_WHATSAPP_PHONE_NUMBER_ID and META_WHATSAPP_ACCESS_TOKEN are required.", None
+            resp = await client.get(
+                f"https://graph.facebook.com/v21.0/{quote(pn_id, safe='')}",
+                params={"fields": "display_phone_number,verified_name,quality_rating"},
+                headers={"Authorization": f"Bearer {tok}"},
+            )
+            return resp.status_code == 200, f"Meta Graph API returned HTTP {resp.status_code}.", resp.status_code
 
         if provider_id == "msg91":
             key = settings.msg91_auth_key.strip()

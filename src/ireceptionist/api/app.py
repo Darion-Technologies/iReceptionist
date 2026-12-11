@@ -81,6 +81,7 @@ _NON_SPA_EXACT_PATHS = frozenset(
     {
         "api",
         "telephony",
+        "webhooks",
         "assets",
         "fonts",
         "cdn-assets",
@@ -92,7 +93,7 @@ _NON_SPA_EXACT_PATHS = frozenset(
         "readyz",
     }
 )
-_NON_SPA_PREFIXES = ("api/", "telephony/", "assets/", "fonts/", "cdn-assets/", "docs/", "redoc/")
+_NON_SPA_PREFIXES = ("api/", "telephony/", "webhooks/", "assets/", "fonts/", "cdn-assets/", "docs/", "redoc/")
 
 
 class HealthResponse(BaseModel):
