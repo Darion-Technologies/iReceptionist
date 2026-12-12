@@ -226,3 +226,69 @@ async def test_transfer_call_to_human_fallbacks_and_live_sip(monkeypatch):
         "to": "tel:+919876543210",
         "closed": True,
     }
+
+
+async def test_language_preference_memory_and_fast_in_call_whatsapp():
+    import asyncio
+
+    store = CallStorage()
+    prev = store.create_call_session(
+        client_id="demo", room_name="room-lang", caller_number="+917702856454", called_did="+9180"
+    )
+    store.update_call_metadata(prev.id, {"preferred_language": "te-IN", "call_summary": "Spoke in Telugu"})
+
+    profile = store.find_returning_caller("demo", "+917702856454")
+    assert profile is not None
+    assert profile.preferred_language == "te-IN"
+    prompt = build_agent_instructions(_cfg(), caller_phone="+917702856454", returning_caller=profile)
+    assert "Preferred language on file: te-IN" in prompt
+
+    cur = store.create_call_session(
+        client_id="demo", room_name="room-cur2", caller_number="+917702856454", called_did="+9180"
+    )
+    start = datetime.now(UTC) + timedelta(days=1)
+    store.reserve_booking(
+        client_id="demo",
+        project_name="Darion Crest Villas",
+        scheduled_start=start,
+        scheduled_end=start + timedelta(minutes=45),
+        calendar_event_id="evt-3",
+        call_session_id=cur.id,
+        confirmation_status="confirmed",
+    )
+    msg = MessagingDispatcher(provider="dry_run")
+    settings = AppSettings(
+        _env_file=None,
+        msg91_whatsapp_brochure_template="irecep_post_call_brochure",
+        msg91_whatsapp_brochure_url="https://example.com/b.pdf",
+    )
+    state = CallContextState(call_session_id=cur.id, caller_phone="+917702856454")
+    fake_tts = SimpleNamespace(
+        _opts=SimpleNamespace(model="bulbul:v4-flash"),
+        update_options=lambda **kw: None,
+    )
+    tools = ReceptionistToolset(
+        config=_cfg(),
+        storage=store,
+        calendar=CalendarService(),
+        messaging=msg,
+        state=state,
+        tts=fake_tts,
+        settings=settings,
+    ).as_tools()
+
+    switch_lang = _tool_by_name(tools, "switch_language")
+    await switch_lang(None, language_code="hi-IN")
+    assert state.preferred_language == "hi-IN"
+
+    send_now = _tool_by_name(tools, "send_whatsapp_now")
+    res = json.loads(await send_now(None, content_type="brochure", project_name="Darion Crest Villas"))
+    assert res["status"] == "sending"
+    assert state.brochure_sent_in_call is True
+
+    if state.pending_bg_tasks:
+        await asyncio.gather(*list(state.pending_bg_tasks))
+
+    assert store.get_call_session(cur.id).metadata["preferred_language"] == "hi-IN"
+    assert len(msg.sent_messages) == 1
+    assert "https://example.com/b.pdf" in msg.sent_messages[0]["message"]

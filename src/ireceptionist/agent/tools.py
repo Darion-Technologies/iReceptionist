@@ -8,7 +8,7 @@ import logging
 import random
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import Any, Literal
 from uuid import uuid4
@@ -48,6 +48,9 @@ class CallContextState:
     hangup_reason: str = ""
     room_name: str = ""
     sip_participant_identity: str = ""
+    preferred_language: str = ""
+    brochure_sent_in_call: bool = False
+    pending_bg_tasks: list[asyncio.Task[Any]] = field(default_factory=list)
 
 
 def _normalize_caller_phone(raw: str) -> str:
@@ -220,6 +223,15 @@ class ReceptionistToolset:
         app_env = self._app_env
         settings = self._settings
         knowledge = self._knowledge
+
+        def _fire_background(coro: Any) -> None:
+            task = asyncio.create_task(coro)
+            state.pending_bg_tasks.append(task)
+            task.add_done_callback(
+                lambda t: state.pending_bg_tasks.remove(t)
+                if t in state.pending_bg_tasks
+                else None
+            )
 
         @function_tool
         async def record_qualified_lead(
@@ -669,19 +681,21 @@ class ReceptionistToolset:
                 return json.dumps({"error": str(exc)})
             visit_display = new_start.astimezone(tz).strftime("%d %b %Y, %I:%M %p").replace(" 0", " ")
             if phone:
-                await messaging.send_visit_confirmations(
-                    agency_name=config.agency.name,
-                    project_name=existing.project_name,
-                    visit_time_display=visit_display,
-                    prospect_name=state.caller_name or "Prospective Buyer",
-                    prospect_phone=phone,
-                    agent_name=config.agency.failover_agent_name,
-                    agent_phone=config.agency.failover_agent_phone,
-                    calendar_link=cal_link,
-                    whatsapp_enabled=config.integrations.whatsapp_enabled,
-                    sms_enabled=config.integrations.sms_enabled,
-                    booking_id=existing.id,
-                    confirmation_status="rescheduled",
+                _fire_background(
+                    messaging.send_visit_confirmations(
+                        agency_name=config.agency.name,
+                        project_name=existing.project_name,
+                        visit_time_display=visit_display,
+                        prospect_name=state.caller_name or "Prospective Buyer",
+                        prospect_phone=phone,
+                        agent_name=config.agency.failover_agent_name,
+                        agent_phone=config.agency.failover_agent_phone,
+                        calendar_link=cal_link,
+                        whatsapp_enabled=config.integrations.whatsapp_enabled,
+                        sms_enabled=config.integrations.sms_enabled,
+                        booking_id=existing.id,
+                        confirmation_status="rescheduled",
+                    )
                 )
             return json.dumps(
                 {
@@ -861,6 +875,107 @@ class ReceptionistToolset:
             )
 
         @function_tool
+        async def send_whatsapp_now(
+            ctx: RunContext,
+            content_type: Literal["brochure", "visit_confirmation"] = "brochure",
+            project_name: str = "",
+            caller_phone: str = "",
+        ) -> str:
+            """Send the brochure or booking confirmation on WhatsApp immediately during the call without waiting.
+
+            Use ONLY when the caller explicitly asks to receive it on WhatsApp right now while on the call.
+
+            Args:
+                content_type: Either "brochure" or "visit_confirmation".
+                project_name: Optional property/project name requested by the caller.
+                caller_phone: Optional mobile number if not already on caller ID.
+            """
+            phone = _normalize_caller_phone(caller_phone) or state.caller_phone
+            if not phone:
+                return json.dumps(
+                    {"error": "Caller phone number is missing. Ask the caller for their WhatsApp mobile number."}
+                )
+            if caller_phone.strip() and state.call_session_id:
+                state.caller_phone = phone
+                _fire_background(
+                    asyncio.to_thread(storage.update_call_caller_number, state.call_session_id, phone)
+                )
+            if not config.integrations.whatsapp_enabled:
+                return json.dumps({"error": "WhatsApp notifications are disabled for this workspace."})
+
+            history = await asyncio.to_thread(
+                storage.get_caller_history, config.client_id, phone, limit_calls=0, limit_bookings=5
+            )
+            call_booking = next(
+                (b for b in history["bookings"] if b.confirmation_status != "cancelled"),
+                None,
+            )
+            tz = ZoneInfo(config.agency.timezone)
+
+            if content_type == "visit_confirmation":
+                if call_booking is None:
+                    return json.dumps({"error": "No active site visit booking found to confirm."})
+                visit_display = (
+                    call_booking.scheduled_start.astimezone(tz)
+                    .strftime("%d %b %Y, %I:%M %p")
+                    .replace(" 0", " ")
+                )
+                _fire_background(
+                    messaging.send_visit_confirmations(
+                        agency_name=config.agency.name,
+                        project_name=call_booking.project_name,
+                        visit_time_display=visit_display,
+                        prospect_name=state.caller_name or "Prospective Buyer",
+                        prospect_phone=phone,
+                        agent_name=config.agency.failover_agent_name,
+                        agent_phone=config.agency.failover_agent_phone,
+                        whatsapp_enabled=True,
+                        sms_enabled=False,
+                        booking_id=call_booking.id,
+                        confirmation_status=call_booking.confirmation_status,
+                    )
+                )
+                return json.dumps({"status": "sending", "content_type": "visit_confirmation", "whatsapp_to": phone})
+
+            target_project = project_name.strip() or (call_booking.project_name if call_booking else "")
+            matched = next(
+                (item for item in config.inventory if target_project and item.name.lower() == target_project.lower()),
+                None,
+            )
+            doc_url = (
+                (matched.brochure_url.strip() if matched else "")
+                or (settings.msg91_whatsapp_brochure_url.strip() if settings else "")
+            )
+            doc_filename = (
+                (matched.brochure_filename.strip() if matched else "")
+                or (settings.msg91_whatsapp_brochure_filename.strip() if settings else "")
+                or "brochure.pdf"
+            )
+            if not doc_url:
+                return json.dumps({"error": "No brochure PDF URL is configured for this workspace."})
+
+            visit_time = (
+                call_booking.scheduled_start.astimezone(tz).strftime("%d %b %Y %H:%M %Z")
+                if call_booking
+                else ""
+            )
+            state.brochure_sent_in_call = True
+            _fire_background(
+                messaging.send_brochure_message(
+                    prospect_name=state.caller_name or "there",
+                    prospect_phone=phone,
+                    listing_details=target_project or "Your enquiry",
+                    brochure_url=doc_url,
+                    brochure_filename=doc_filename,
+                    booking_id=call_booking.id if call_booking else "",
+                    confirmation_status=call_booking.confirmation_status if call_booking else "",
+                    visit_time_display=visit_time,
+                    whatsapp_enabled=True,
+                )
+            )
+            return json.dumps({"status": "sending", "content_type": "brochure", "whatsapp_to": phone})
+
+        @function_tool
         async def end_call(
             ctx: RunContext,
             reason: str = "caller_goodbye",
@@ -917,6 +1032,7 @@ class ReceptionistToolset:
             recall_previous_calls,
             reschedule_site_visit,
             cancel_site_visit,
+            send_whatsapp_now,
             transfer_call_to_human,
             request_human_callback,
             end_call,
@@ -971,6 +1087,15 @@ class ReceptionistToolset:
                 Args:
                     language_code: Target BCP-47 Indian language code ("en-IN", "te-IN", or "hi-IN").
                 """
+                state.preferred_language = language_code
+                if state.call_session_id:
+                    _fire_background(
+                        asyncio.to_thread(
+                            storage.update_call_metadata,
+                            state.call_session_id,
+                            {"preferred_language": language_code},
+                        )
+                    )
                 if getattr(tts, "is_cloned_voice", False):
                     tts.update_options(
                         target_language_code=language_code,

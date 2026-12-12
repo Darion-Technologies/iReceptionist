@@ -148,6 +148,7 @@ class ReturningCallerProfile:
     upcoming_booking: SiteVisitBookingRecord | None = None
     recent_bookings: list[SiteVisitBookingRecord] = field(default_factory=list)
     recent_calls: list[dict[str, Any]] = field(default_factory=list)
+    preferred_language: str = ""
 
 
 _PLACEHOLDER_VALUES = frozenset(
@@ -1647,6 +1648,7 @@ class CallStorage:
                     "started_at": sess.started_at.isoformat(),
                     "status": sess.status,
                     "direction": str((sess.metadata or {}).get("direction") or "inbound"),
+                    "preferred_language": str((sess.metadata or {}).get("preferred_language") or ""),
                     "summary": summary[:400],
                 }
             )
@@ -1684,6 +1686,11 @@ class CallStorage:
             None,
         )
 
+        preferred_lang = next(
+            (str(c.get("preferred_language") or "") for c in recent_calls if c.get("preferred_language")),
+            "",
+        )
+
         return ReturningCallerProfile(
             caller_name=named_lead.caller_name.strip() if named_lead else "",
             caller_phone=phone.strip(),
@@ -1694,6 +1701,7 @@ class CallStorage:
             upcoming_booking=upcoming_booking,
             recent_bookings=matching_bookings,
             recent_calls=recent_calls,
+            preferred_language=preferred_lang,
         )
 
     def export_caller_data(self, client_id: str, phone: str) -> dict[str, Any]:

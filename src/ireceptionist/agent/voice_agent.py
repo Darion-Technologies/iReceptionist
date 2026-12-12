@@ -81,6 +81,11 @@ _RETURNING_GREETINGS = (
     "Good day {name}, thank you for calling {agency} again. {agent_name} here — how can I assist you?",
 )
 
+_RETURNING_GREETINGS_LOCALIZED: dict[str, str] = {
+    "te-IN": "నమస్కారం {name} గారు, {agency} కు మళ్ళీ స్వాగతం అండీ. నేను {agent_name} మాట్లాడుతున్నాను — ఈ రోజు నేను మీకు ఎలా సహాయం చేయగలను?",
+    "hi-IN": "नमस्ते {name} जी, {agency} में आपका फिर से स्वागत है। मैं {agent_name} बोल रही हूँ — आज मैं आपकी कैसे मदद कर सकती हूँ?",
+}
+
 _OUTBOUND_PURPOSE_PHRASES: dict[str, str] = {
     "missed_call_callback": "I saw we missed your call earlier and wanted to check how we can help you",
     "nurture_followup": "I am following up on your recent inquiry with us",
@@ -504,6 +509,13 @@ async def entrypoint(ctx: agents.JobContext) -> None:
             call_session_id=call_record.id,
         )
 
+    if (
+        returning_caller is not None
+        and getattr(returning_caller, "preferred_language", "") in {"en-IN", "te-IN", "hi-IN"}
+        and not (isinstance(requested_lang, str) and requested_lang in {"en-IN", "te-IN", "hi-IN"})
+    ):
+        config.voice_pipeline.tts_language = returning_caller.preferred_language
+
     profile = config.voice_pipeline
     session_tts, primary_tts = build_tts_with_fallback(profile, settings)
     vad_inst = ctx.proc.userdata.get("vad") or build_vad()
@@ -515,6 +527,11 @@ async def entrypoint(ctx: agents.JobContext) -> None:
         last_lead_id=returning_caller.last_lead_id if returning_caller else None,
         room_name=ctx.room.name,
         sip_participant_identity=sip_participant_id,
+        preferred_language=(
+            returning_caller.preferred_language
+            if returning_caller and getattr(returning_caller, "preferred_language", "")
+            else config.voice_pipeline.tts_language
+        ),
     )
     toolset = ReceptionistToolset(
         config=config,
@@ -768,6 +785,8 @@ async def entrypoint(ctx: agents.JobContext) -> None:
                 await transcript_writer_task
             except Exception:
                 logger.debug("Transcript writer task finished with warning", exc_info=True)
+            if state.pending_bg_tasks:
+                await asyncio.gather(*list(state.pending_bg_tasks), return_exceptions=True)
             duration_sec = await asyncio.to_thread(
                 storage.complete_call_session, call_record.id
             )
@@ -778,25 +797,30 @@ async def entrypoint(ctx: agents.JobContext) -> None:
                     for e in transcript_rows
                     if e.speaker == "caller" and e.content.strip()
                 ]
+                meta_patch: dict[str, Any] = {}
+                if state.preferred_language:
+                    meta_patch["preferred_language"] = state.preferred_language
                 if caller_turns:
                     summary_parts = [f"Discussed: {' / '.join(caller_turns[:3])}"]
                     if state.caller_name:
                         summary_parts.insert(0, f"Caller {state.caller_name}")
+                    meta_patch["call_summary"] = ". ".join(summary_parts)[:380]
+                if meta_patch:
                     await asyncio.to_thread(
                         storage.update_call_metadata,
                         call_record.id,
-                        {"call_summary": ". ".join(summary_parts)[:380]},
+                        meta_patch,
                     )
             except Exception:
                 logger.debug("Skipping call summary metadata write", exc_info=True)
-            if brochure_store and state.brochure_lead_id:
+            if brochure_store and state.brochure_lead_id and not state.brochure_sent_in_call:
                 try:
                     await asyncio.to_thread(
                         brochure_store.enqueue, config.client_id, call_record.id, state.brochure_lead_id
                     )
                 except Exception:
                     logger.exception("Could not queue WhatsApp brochure for call %s", call_record.id)
-            elif msg91_brochure_ready and state.brochure_lead_id:
+            elif msg91_brochure_ready and state.brochure_lead_id and not state.brochure_sent_in_call:
                 try:
                     lead = await asyncio.to_thread(storage.get_lead, state.brochure_lead_id)
                     recipient_phone = _parse_sip_phone(
@@ -1002,7 +1026,9 @@ async def entrypoint(ctx: agents.JobContext) -> None:
         )
     elif returning_caller is not None and returning_caller.caller_name:
         first_name = returning_caller.caller_name.split()[0]
-        greeting = random.choice(_RETURNING_GREETINGS).format(
+        pref_lang = getattr(returning_caller, "preferred_language", "") or ""
+        template = _RETURNING_GREETINGS_LOCALIZED.get(pref_lang) or random.choice(_RETURNING_GREETINGS)
+        greeting = template.format(
             name=first_name,
             agency=config.agency.name,
             agent_name=agent_name,

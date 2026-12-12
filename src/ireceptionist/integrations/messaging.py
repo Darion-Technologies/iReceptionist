@@ -21,6 +21,22 @@ MessagingProvider = Literal["dry_run", "twilio", "gupshup", "plivo", "msg91", "m
 _MSG91_BASE_URL = "https://control.msg91.com/api/v5"
 _META_GRAPH_BASE_URL = "https://graph.facebook.com/v21.0"
 _BLOCKED_WEBHOOK_HOSTS = {"localhost", "metadata.google.internal"}
+_REAL_ASYNC_CLIENT = httpx.AsyncClient
+_SHARED_HTTP_CLIENTS: dict[float, httpx.AsyncClient] = {}
+
+
+def _get_shared_http_client(timeout: float) -> httpx.AsyncClient:
+    """Reuse a keep-alive AsyncClient per timeout in production; respect test monkeypatches."""
+    if httpx.AsyncClient is not _REAL_ASYNC_CLIENT:
+        return httpx.AsyncClient(timeout=timeout)
+    client = _SHARED_HTTP_CLIENTS.get(timeout)
+    if client is None or getattr(client, "is_closed", True):
+        client = _REAL_ASYNC_CLIENT(
+            timeout=timeout,
+            limits=httpx.Limits(max_keepalive_connections=20, max_connections=50),
+        )
+        _SHARED_HTTP_CLIENTS[timeout] = client
+    return client
 
 
 def validate_outbound_webhook_url(url: str) -> str:
@@ -434,26 +450,26 @@ class MessagingDispatcher:
         if not self._msg91_auth_key:
             self.last_error = "MSG91 auth key (MSG91_AUTH_KEY) is missing."
             return False
-        async with httpx.AsyncClient(timeout=self._timeout) as client:
-            resp = await client.post(
-                f"{_MSG91_BASE_URL}{path}",
-                headers={
-                    "authkey": self._msg91_auth_key,
-                    "accept": "application/json",
-                    "content-type": "application/json",
-                },
-                params=params,
-                json=json_body if json_body is not None else {},
-            )
-            resp.raise_for_status()
-            if resp.content:
-                try:
-                    err = _msg91_extract_error(resp.json())
-                except ValueError:
-                    err = ""
-                if err:
-                    self.last_error = f"msg91 API error: {err}"
-                    return False
+        client = _get_shared_http_client(self._timeout)
+        resp = await client.post(
+            f"{_MSG91_BASE_URL}{path}",
+            headers={
+                "authkey": self._msg91_auth_key,
+                "accept": "application/json",
+                "content-type": "application/json",
+            },
+            params=params,
+            json=json_body if json_body is not None else {},
+        )
+        resp.raise_for_status()
+        if resp.content:
+            try:
+                err = _msg91_extract_error(resp.json())
+            except ValueError:
+                err = ""
+            if err:
+                self.last_error = f"msg91 API error: {err}"
+                return False
         return True
 
     async def _send_msg91_otp(self, *, to_number: str, otp: str) -> bool:
@@ -591,30 +607,30 @@ class MessagingDispatcher:
                 "components": components,
             },
         }
-        async with httpx.AsyncClient(timeout=self._timeout) as client:
-            resp = await client.post(
-                f"{_META_GRAPH_BASE_URL}/{self._meta_phone_number_id}/messages",
-                headers={
-                    "Authorization": f"Bearer {self._meta_access_token}",
-                    "Content-Type": "application/json",
-                },
-                json=payload,
-            )
-            if resp.status_code >= 400:
-                try:
-                    err_obj = resp.json().get("error") or {}
-                    err_msg = err_obj.get("message") or resp.text[:300]
-                except ValueError:
-                    err_msg = resp.text[:300]
-                self.last_error = f"meta_cloud HTTP {resp.status_code}: {err_msg}"
-                return False
+        client = _get_shared_http_client(self._timeout)
+        resp = await client.post(
+            f"{_META_GRAPH_BASE_URL}/{self._meta_phone_number_id}/messages",
+            headers={
+                "Authorization": f"Bearer {self._meta_access_token}",
+                "Content-Type": "application/json",
+            },
+            json=payload,
+        )
+        if resp.status_code >= 400:
             try:
-                data = resp.json()
-                msgs = data.get("messages") or []
-                if msgs and isinstance(msgs[0], dict):
-                    self._last_provider_msg_id = str(msgs[0].get("id") or "")
+                err_obj = resp.json().get("error") or {}
+                err_msg = err_obj.get("message") or resp.text[:300]
             except ValueError:
-                pass
+                err_msg = resp.text[:300]
+            self.last_error = f"meta_cloud HTTP {resp.status_code}: {err_msg}"
+            return False
+        try:
+            data = resp.json()
+            msgs = data.get("messages") or []
+            if msgs and isinstance(msgs[0], dict):
+                self._last_provider_msg_id = str(msgs[0].get("id") or "")
+        except ValueError:
+            pass
         return True
 
     async def send_visit_confirmations(

@@ -518,6 +518,11 @@ def build_agent_instructions(
                 f"- Previous call log summary ({recent_calls[0].get('started_at', '')[:10]}): {recent_calls[0]['summary']}. "
                 "Use this context naturally if they refer to an earlier call."
             )
+        pref_lang = (getattr(returning_caller, "preferred_language", "") or "").strip()
+        if pref_lang:
+            caller_lines.append(
+                f"- Preferred language on file: {pref_lang}. Start and continue in this language unless the caller switches."
+            )
     caller_block = "\n".join(caller_lines)
     persona_name = (getattr(config.agency, "agent_name", "") or "Kavya").strip() or "Kavya"
     custom_rules = (getattr(config, "custom_instructions", "") or "").strip()
@@ -574,6 +579,7 @@ TOOLS & GUARDRAILS:
 - Call `book_site_visit` only after the caller confirms a slot and offering.
 - If the caller asks about an existing booking, past call, or wants to reschedule/cancel, use `check_my_bookings`, `recall_previous_calls`, `reschedule_site_visit`, or `cancel_site_visit`.
 - Remember the caller's phone number for all WhatsApp/SMS confirmations and brochures; if they give a new number during the call, pass it to tools so it is saved.
+- Use `send_whatsapp_now` ONLY when the caller explicitly asks you to send the brochure or booking confirmation on WhatsApp right now during the call. Otherwise, confirmations are sent when booking and the brochure is sent after the call.
 - Use `transfer_call_to_human` ONLY when truly necessary and you cannot handle the request yourself (caller insists on a live manager, price/discount negotiation, legal/contract dispute, or unresolved issue after 2 attempts). Never transfer for standard pricing, availability, FAQs, booking checks, or {slot_label} scheduling. If live transfer is unavailable or outside operating hours, use `request_human_callback` for {config.agency.failover_agent_name}.
 - When the caller says goodbye or clearly finishes the conversation (for example "bye", "okay thanks, that's all", "talk later", "ఉంటానండీ"), close warmly and gracefully (never abruptly like "సరే, సరే") and call `end_call` in the same turn so the call hangs up cleanly:
   - English: "It was lovely speaking with you — take care and have a wonderful day, bye!"
