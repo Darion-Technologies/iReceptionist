@@ -5,7 +5,7 @@ export interface WorkspaceAlert {
   title: string;
   detail: string;
   action: string;
-  section: 'usage' | 'calendar';
+  section: 'usage' | 'calendar' | 'support';
   urgent?: boolean;
 }
 

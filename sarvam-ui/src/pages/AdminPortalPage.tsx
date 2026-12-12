@@ -1,6 +1,7 @@
 import { ScrollableTable } from '../components/ui/ScrollableTable';
 import React, { useEffect, useMemo, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
+import { WorkspaceNotifications, type WorkspaceAlert } from '../components/portal/WorkspaceAlerts';
 import { DashboardNavItem, DashboardShell } from '../components/DashboardShell';
 import { AdminFinancePanel } from '../components/portal/AdminFinancePanel';
 import { AdminIntegrationsPanel } from '../components/portal/AdminIntegrationsPanel';
@@ -246,11 +247,23 @@ export function AdminPortalPage() {
     { id: 'economics', label: 'Unit economics', iconKey: 'pricing', group: 'Finance' },
   ];
 
+  const alerts: WorkspaceAlert[] = [];
+  const openTickets = adminSupport?.counts?.open ?? 0;
+  if (openTickets) {
+    alerts.push({
+      title: `${openTickets} open support ${openTickets === 1 ? 'ticket' : 'tickets'}`,
+      detail: `${adminSupport?.counts.p1_open ?? 0} urgent tickets in the queue.`,
+      section: 'support',
+      action: 'View support queue',
+    });
+  }
+
   const sectionLabel = navItems.find((n) => n.id === activeNav)?.label ?? 'Operations';
 
   return (
     <DashboardShell
       roleLabel="Superadmin"
+      notifications={<WorkspaceNotifications alerts={alerts} onSelect={setActiveNav} />}
       clientId={overview.active_client_id || undefined}
       workspaceName="Platform admin"
       workspaceSub={overview.environment === 'postgresql' ? '' : overview.environment}

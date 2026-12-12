@@ -123,6 +123,60 @@ function WorkspaceSwitcher({ workspaces, currentId, onSelect }: {
   );
 }
 
+function SectionSearch({ items, onSelect, mobile = false, onEscape }: {
+  items: DashboardNavItem[];
+  onSelect: (id: string) => void;
+  mobile?: boolean;
+  onEscape?: () => void;
+}) {
+  const [query, setQuery] = useState('');
+  const term = query.trim().toLowerCase();
+  const results = items.filter((item) => item.label.toLowerCase().includes(term));
+  function choose(id: string) {
+    setQuery('');
+    onSelect(id);
+  }
+
+  return (
+    <div
+      className="relative"
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) setQuery('');
+      }}
+      onKeyDown={(event) => {
+        if (event.key === 'Escape') {
+          setQuery('');
+          onEscape?.();
+        }
+      }}
+    >
+      <input
+        autoFocus={mobile}
+        type="search"
+        aria-label="Search dashboard sections"
+        placeholder="Search dashboard sections"
+        value={query}
+        onChange={(event) => setQuery(event.target.value)}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter' && term && results.length) choose(results[0].id);
+        }}
+        className="h-11 w-full rounded-lg border border-form-control bg-white pl-8 pr-3 text-base text-tx placeholder:text-tx-tertiary md:h-10 md:text-sm"
+      />
+      {term && (
+        <div className="absolute inset-x-0 top-full z-10 mt-1 max-h-[55dvh] overflow-y-auto rounded-lg border border-portal-border bg-white p-1 text-sm shadow-lg">
+          {results.map((item) => (
+            <button key={item.id} type="button" onClick={() => choose(item.id)}
+              className="block min-h-11 w-full rounded-md px-3 text-left hover:bg-sf-secondary focus:bg-sf-secondary">
+              {item.label}
+            </button>
+          ))}
+          {!results.length && <p role="status" className="p-3">No matching sections.</p>}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function DashboardShell({
   roleLabel,
   clientId,
@@ -148,6 +202,13 @@ export function DashboardShell({
   const searchButtonRef = useRef<HTMLButtonElement>(null);
   const mobileSearchRef = useRef<HTMLInputElement>(null);
   const [mobileSearchOpen, setMobileSearchOpen] = useState(false);
+  const openSection = (id: string) => {
+    setMobileSearchOpen(false);
+    setMobileSidebarOpen(false);
+    onSelectNav(id);
+    if (id === activeNavId) sectionRef.current?.focus();
+  };
+
   const [signingOut, setSigningOut] = useState(false);
   const [logoutError, setLogoutError] = useState<string | null>(null);
   const { authMe, refreshAuth } = useAuth();
@@ -337,13 +398,13 @@ export function DashboardShell({
       {/* Main Column */}
       <div className="flex-1 min-w-0 flex flex-col">
         {/* Top Command Bar */}
-        <header className={`sticky top-0 z-20 border-b border-portal-border bg-white ${onSearchChange || notifications ? '' : 'lg:hidden'}`}>
+        <header className="sticky top-0 z-20 border-b border-portal-border bg-white">
           <div className="relative min-h-14 py-1 px-4 md:px-6 flex items-center justify-between gap-2">
             <div className="flex items-center gap-3 min-w-0">
               <button
                 ref={navButtonRef}
                 type="button"
-                onClick={() => setMobileSidebarOpen((open) => !open)}
+                onClick={() => { setMobileSearchOpen(false); setMobileSidebarOpen((open) => !open); }}
                 aria-label={mobileSidebarOpen ? 'Close workspace navigation' : 'Open workspace navigation'}
                 aria-expanded={mobileSidebarOpen}
                 aria-controls="mobile-workspace-nav"
@@ -357,54 +418,50 @@ export function DashboardShell({
             </div>
 
             <div className="flex shrink-0 items-center justify-end gap-2">
-              {onSearchChange && (
-                <>
-                  <div className="absolute left-1/2 hidden w-[min(45%,30rem)] -translate-x-1/2 md:block">
-                    <input
-                      type="search"
-                      value={searchQuery ?? ''}
-                      onChange={(e) => onSearchChange(e.target.value)}
-                      placeholder={searchPlaceholder}
-                      aria-label="Search workspace"
-                      className="h-10 w-full rounded-lg border border-form-control bg-white pl-8 pr-3 text-sm text-tx placeholder:text-tx-tertiary focus:outline-none focus:border-sr-indigo-500 focus:bg-white transition-colors"
-                    />
-                    <svg
-                      width="13"
-                      height="13"
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      stroke="currentColor"
-                      strokeWidth="2"
-                      className="absolute left-2.5 top-1/2 -translate-y-1/2 text-tx-tertiary pointer-events-none"
-                    >
-                      <circle cx="11" cy="11" r="7" />
-                      <path d="m21 21-4.3-4.3" />
-                    </svg>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setMobileSearchOpen((v) => !v)}
-                    ref={searchButtonRef}
-                    aria-label={mobileSearchOpen ? 'Close workspace search' : 'Open workspace search'}
-                    aria-controls={mobileSearchOpen ? 'mobile-workspace-search' : undefined}
-                    aria-expanded={mobileSearchOpen}
-                    className="md:hidden flex h-11 w-11 items-center justify-center rounded-lg border border-portal-border text-tx-secondary hover:text-tx hover:bg-portal-bg cursor-pointer"
-                  >
-                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                      <circle cx="11" cy="11" r="7" />
-                      <path d="m21 21-4.3-4.3" />
-                    </svg>
-                  </button>
-                </>
-              )}
+              <div className="absolute left-1/2 hidden w-[min(45%,30rem)] -translate-x-1/2 md:block">
+                {onSearchChange ? <input
+                  type="search"
+                  value={searchQuery ?? ''}
+                  onChange={(e) => onSearchChange(e.target.value)}
+                  placeholder={searchPlaceholder}
+                  aria-label="Search workspace"
+                  className="h-10 w-full rounded-lg border border-form-control bg-white pl-8 pr-3 text-sm text-tx placeholder:text-tx-tertiary focus:outline-none focus:border-sr-indigo-500 focus:bg-white transition-colors"
+                /> : <SectionSearch key={activeNavId} items={navItems} onSelect={openSection} />}
+                <svg
+                  width="13"
+                  height="13"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  className="absolute left-2.5 top-1/2 -translate-y-1/2 text-tx-tertiary pointer-events-none"
+                >
+                  <circle cx="11" cy="11" r="7" />
+                  <path d="m21 21-4.3-4.3" />
+                </svg>
+              </div>
+              <button
+                type="button"
+                onClick={() => { setMobileSidebarOpen(false); setMobileSearchOpen((v) => !v); }}
+                ref={searchButtonRef}
+                aria-label={mobileSearchOpen ? 'Close workspace search' : 'Open workspace search'}
+                aria-controls={mobileSearchOpen ? 'mobile-workspace-search' : undefined}
+                aria-expanded={mobileSearchOpen}
+                className="md:hidden flex h-11 w-11 items-center justify-center rounded-lg border border-portal-border text-tx-secondary hover:text-tx hover:bg-portal-bg cursor-pointer"
+              >
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                  <circle cx="11" cy="11" r="7" />
+                  <path d="m21 21-4.3-4.3" />
+                </svg>
+              </button>
               {notifications}
             </div>
           </div>
 
-          {onSearchChange && mobileSearchOpen && (
+          {mobileSearchOpen && (
             <div id="mobile-workspace-search" className="md:hidden px-4 pb-3 pt-1 border-t border-portal-subtle bg-white">
               <div className="relative">
-                <input
+                {onSearchChange ? <input
                   type="search"
                   value={searchQuery ?? ''}
                   onChange={(e) => onSearchChange(e.target.value)}
@@ -417,7 +474,14 @@ export function DashboardShell({
                     searchButtonRef.current?.focus();
                   }}
                   className="h-11 w-full rounded-lg border border-form-control bg-white pl-8 pr-3 text-base text-tx placeholder:text-tx-tertiary focus:outline-none focus:border-sr-indigo-500 focus:bg-white"
-                />
+                /> : (
+                  <SectionSearch key={activeNavId} mobile items={navItems} onSelect={openSection}
+                    onEscape={() => {
+                      setMobileSearchOpen(false);
+                      searchButtonRef.current?.focus();
+                    }}
+                  />
+                )}
                 <svg
                   width="13"
                   height="13"
