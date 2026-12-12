@@ -139,7 +139,7 @@ def build_llm(profile: VoicePipelineProfile, settings: AppSettings) -> Any:
             model=model,
             base_url="https://api.sarvam.ai/v1",
             api_key=settings.sarvam_api_key,
-            temperature=0.45,
+            temperature=0.65,
             max_completion_tokens=110,
             max_retries=0,
         )
@@ -214,15 +214,15 @@ def build_tts(profile: VoicePipelineProfile, settings: AppSettings) -> Any:
                 "simran_en_sales" if model == "bulbul:v4-flash" else "priya"
             ),
             "pace": 1.0,
-            "temperature": 0.65,
+            "temperature": 0.75,
         }
         if model == "bulbul:v4-flash":
             kwargs.update(
                 {
                     "output_audio_codec": "linear16",
                     "speech_sample_rate": 22050,
-                    "min_buffer_size": 30,
-                    "max_chunk_length": 110,
+                    "min_buffer_size": 90,
+                    "max_chunk_length": 220,
                     "enable_preprocessing": True,
                 }
             )

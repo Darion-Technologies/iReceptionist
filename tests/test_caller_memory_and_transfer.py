@@ -292,3 +292,30 @@ async def test_language_preference_memory_and_fast_in_call_whatsapp():
     assert store.get_call_session(cur.id).metadata["preferred_language"] == "hi-IN"
     assert len(msg.sent_messages) == 1
     assert "https://example.com/b.pdf" in msg.sent_messages[0]["message"]
+
+
+async def test_past_slot_filtered_and_rejected():
+    from zoneinfo import ZoneInfo
+
+    cal = CalendarService(timezone="Asia/Kolkata")
+    tz = ZoneInfo("Asia/Kolkata")
+    now_ist = datetime.now(tz)
+    yesterday = (now_ist - timedelta(days=1)).date()
+    assert cal.get_available_slots(target_date=yesterday) == []
+
+    today_slots = cal.get_available_slots(target_date=now_ist.date())
+    assert all(slot.start > now_ist for slot in today_slots)
+
+    store = CallStorage()
+    state = CallContextState(caller_phone="+917702856454")
+    tools = ReceptionistToolset(
+        config=_cfg(),
+        storage=store,
+        calendar=cal,
+        messaging=MessagingDispatcher(provider="dry_run"),
+        state=state,
+    ).as_tools()
+    book = _tool_by_name(tools, "book_site_visit")
+    past_iso = (now_ist - timedelta(hours=2)).replace(microsecond=0).isoformat()
+    res = json.loads(await book(None, project_name="Darion Crest Villas", visit_start_iso=past_iso))
+    assert "already passed" in res["error"]

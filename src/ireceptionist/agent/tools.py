@@ -337,9 +337,12 @@ class ReceptionistToolset:
                     start_hour=config.integrations.slot_window_start_hour,
                     end_hour=config.integrations.slot_window_end_hour,
                 )
+            tz = ZoneInfo(config.agency.timezone)
+            now_local = datetime.now(tz)
             return json.dumps(
                 {
                     "date": parsed_date.isoformat(),
+                    "current_time": now_local.strftime("%I:%M %p").lstrip("0"),
                     "timezone": config.agency.timezone,
                     "available_slots": [
                         {
@@ -348,6 +351,11 @@ class ReceptionistToolset:
                         }
                         for slot in slots
                     ],
+                    **(
+                        {"note": "No remaining slots on this date; suggest checking tomorrow's date."}
+                        if not slots
+                        else {}
+                    ),
                 }
             )
 
@@ -377,6 +385,15 @@ class ReceptionistToolset:
             tz = ZoneInfo(config.agency.timezone)
             if start_dt.tzinfo is None:
                 start_dt = start_dt.replace(tzinfo=tz)
+            if start_dt <= datetime.now(tz):
+                return json.dumps(
+                    {
+                        "error": (
+                            f"Cannot book {start_dt.strftime('%d %b %Y, %I:%M %p').replace(' 0', ' ')} "
+                            "because that time has already passed. Call check_calendar_availability and pick a future slot."
+                        )
+                    }
+                )
             end_dt = start_dt + timedelta(minutes=config.integrations.visit_duration_minutes)
 
             raw_name = "" if is_placeholder_value(prospect_name) else prospect_name.strip()
@@ -655,6 +672,10 @@ class ReceptionistToolset:
             tz = ZoneInfo(config.agency.timezone)
             if new_start.tzinfo is None:
                 new_start = new_start.replace(tzinfo=tz)
+            if new_start <= datetime.now(tz):
+                return json.dumps(
+                    {"error": "Cannot reschedule to a time that has already passed. Pick a future slot."}
+                )
             duration = config.integrations.visit_duration_minutes
             new_end = new_start + timedelta(minutes=duration)
             cal_link = ""
@@ -1121,7 +1142,7 @@ class ReceptionistToolset:
                             "pace": 1.0,
                             "pitch": 0.0,
                             "loudness": 1.0,
-                            "temperature": 0.65,
+                            "temperature": 0.75,
                         }
                     )
                 tts.update_options(**update_kwargs)

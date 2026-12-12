@@ -72,18 +72,18 @@ _SPOKEN_PATTERNS: list[tuple[re.Pattern[str], str]] = [
 ]
 
 _OPENING_GREETINGS = (
-    "Hello, thank you for calling {agency}. This is {agent_name} speaking — how may I help you today?",
-    "Good day, thank you for calling {agency}. {agent_name} here — how may I help you?",
+    "Hello, thank you for calling {agency}. This is {agent_name} speaking, how may I help you today?",
+    "Good day, thank you for calling {agency}. {agent_name} here, how may I help you?",
 )
 
 _RETURNING_GREETINGS = (
-    "Hello {name}, welcome back to {agency}. This is {agent_name} — how may I help you today?",
-    "Good day {name}, thank you for calling {agency} again. {agent_name} here — how can I assist you?",
+    "Hello {name}, welcome back to {agency}. This is {agent_name}, how may I help you today?",
+    "Good day {name}, thank you for calling {agency} again. {agent_name} here, how can I assist you?",
 )
 
 _RETURNING_GREETINGS_LOCALIZED: dict[str, str] = {
-    "te-IN": "నమస్కారం {name} గారు, {agency} కు మళ్ళీ స్వాగతం అండీ. నేను {agent_name} మాట్లాడుతున్నాను — ఈ రోజు నేను మీకు ఎలా సహాయం చేయగలను?",
-    "hi-IN": "नमस्ते {name} जी, {agency} में आपका फिर से स्वागत है। मैं {agent_name} बोल रही हूँ — आज मैं आपकी कैसे मदद कर सकती हूँ?",
+    "te-IN": "నమస్కారం {name} గారు, {agency} కు మళ్ళీ స్వాగతం అండీ. నేను {agent_name} మాట్లాడుతున్నాను, ఈ రోజు నేను మీకు ఎలా సహాయం చేయగలను?",
+    "hi-IN": "नमस्ते {name} जी, {agency} में आपका फिर से स्वागत है। मैं {agent_name} बोल रही हूँ, आज मैं आपकी कैसे मदद कर सकती हूँ?",
 }
 
 _OUTBOUND_PURPOSE_PHRASES: dict[str, str] = {
@@ -995,10 +995,12 @@ async def entrypoint(ctx: agents.JobContext) -> None:
         nonlocal bg_audio
         try:
             player = BackgroundAudioPlayer(
-                ambient_sound=AudioConfig(BuiltinAudioClip.OFFICE_AMBIENCE, volume=0.03),
-                thinking_sound=[
-                    AudioConfig(BuiltinAudioClip.KEYBOARD_TYPING, volume=0.06, probability=0.4),
-                ],
+                ambient_sound=AudioConfig(BuiltinAudioClip.OFFICE_AMBIENCE, volume=0.015),
+                thinking_sound=(
+                    None
+                    if state.sip_participant_identity
+                    else [AudioConfig(BuiltinAudioClip.KEYBOARD_TYPING, volume=0.05, probability=0.35)]
+                ),
             )
             await player.start(room=ctx.room, agent_session=session)
             if state.hangup_requested:

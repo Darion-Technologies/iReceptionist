@@ -167,6 +167,7 @@ class CalendarService:
         slot_duration_minutes: int = 45,
         start_hour: int = 10,
         end_hour: int = 18,
+        min_lead_minutes: int = 15,
     ) -> list[TimeSlot]:
         cal_id = calendar_id or self._default_calendar_id
         window_start = datetime.combine(
@@ -181,16 +182,18 @@ class CalendarService:
             window_end=window_end,
         )
 
+        cutoff = datetime.now(self._tz) + timedelta(minutes=max(0, min_lead_minutes))
         slots: list[TimeSlot] = []
         cursor = window_start
         delta = timedelta(minutes=slot_duration_minutes)
         while cursor + delta <= window_end:
             candidate_end = cursor + delta
-            overlaps = any(
-                b_start < candidate_end and b_end > cursor for b_start, b_end in busy
-            )
-            if not overlaps:
-                slots.append(TimeSlot(start=cursor, end=candidate_end))
+            if cursor >= cutoff:
+                overlaps = any(
+                    b_start < candidate_end and b_end > cursor for b_start, b_end in busy
+                )
+                if not overlaps:
+                    slots.append(TimeSlot(start=cursor, end=candidate_end))
             cursor += delta
         return slots
 
