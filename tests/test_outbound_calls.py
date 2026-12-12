@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Self
@@ -405,6 +405,7 @@ async def test_workflow_engine_voice_and_quiet_hours_fallback(
             return True
 
     # 1. During IST calling hours (14:00 IST = 08:30 UTC), voice_then_messaging places Plivo call
+    tomorrow = datetime.now(UTC) + timedelta(days=1)
     wf1, _ = submit_action_proposal(
         client_id="darion_demo_realty",
         proposal=StructuredActionProposal(
@@ -422,7 +423,7 @@ async def test_workflow_engine_voice_and_quiet_hours_fallback(
         telephony_store=t_store,
         client_id="darion_demo_realty",
         config_by_client={"darion_demo_realty": cfg},
-        reference_now=datetime(2026, 12, 11, 8, 30, tzinfo=UTC),
+        reference_now=tomorrow.replace(hour=8, minute=30),
     )
     assert res1["completed"] == 1
     assert len(plivo_calls) == 1
@@ -449,7 +450,7 @@ async def test_workflow_engine_voice_and_quiet_hours_fallback(
         telephony_store=t_store,
         client_id="darion_demo_realty",
         config_by_client={"darion_demo_realty": cfg},
-        reference_now=datetime(2026, 12, 11, 18, 0, tzinfo=UTC),
+        reference_now=tomorrow.replace(hour=18, minute=0),
     )
     assert res2["completed"] == 1
     assert len(plivo_calls) == 1

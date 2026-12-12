@@ -1,3 +1,4 @@
+import { CallConnections } from "../components/portal/CallConnections";
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { DashboardNavItem, DashboardShell } from '../components/DashboardShell';
@@ -159,7 +160,7 @@ export function ClientPortalPage() {
   const activeCalls = workspaceCalls.filter((call) => call.status === 'active');
   const selectedCallId = selectedCall?.clientId === clientId
     ? selectedCall.id
-    : activeCalls[0]?.id ?? workspaceCalls[0]?.id ?? null;
+    : workspaceCalls.find(call => call.id === searchParams.get('call'))?.id ?? activeCalls[0]?.id ?? workspaceCalls[0]?.id ?? null;
   const watchingLive = activeCalls.some((call) => call.id === selectedCallId);
   const [refreshFailed, setRefreshFailed] = useState(false);
   const currentTranscript = transcript?.clientId === clientId && transcript.callId === selectedCallId ? transcript : null;
@@ -1396,6 +1397,7 @@ export function ClientPortalPage() {
         />
       )}
 
+      {activeNav === "integrations" && <CallConnections key={data.client.client_id} clientId={data.client.client_id} />}
       {activeNav === 'integrations' && (
         <ClientIntegrationsPanel
           clientId={data.client.client_id}

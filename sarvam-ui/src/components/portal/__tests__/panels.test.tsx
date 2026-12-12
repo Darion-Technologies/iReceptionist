@@ -498,3 +498,26 @@ it('shows live caller needs and suppresses erased details', () => {
   rerender(panel('ERASED'));
   expect(screen.queryByText('Mokila')).toBeNull();
 });
+
+it('loads private call audio only on request and jumps to the selected turn', async () => {
+  const call = {
+    id: 'recording', client_id: 'demo', room_name: 'test', caller_number: '123', called_did: '',
+    telephony_provider: 'web', status: 'completed', started_at: '2026-01-01T00:00:00Z',
+  };
+  const access = vi.spyOn(apiModule,'apiFetch').mockResolvedValue({
+    started: Date.parse(call.started_at)/1000, url:'https://example.com/recording.ogg', downloads:false,
+  });
+  const play = vi.spyOn(HTMLMediaElement.prototype,'play').mockResolvedValue();
+  render(<MemoryRouter><ClientCallsPanel clientId="demo" timezone="Asia/Kolkata" calls={[call]}
+    allCalls={[call]} loading={false} unavailable={false} selectedCallId="recording"
+    transcriptEntries={[{id:1, call_session_id:'recording', speaker:'agent', created_at:'2026-01-01T00:00:10Z',content:'Hello'}]}
+    transcriptStatus="ready" busy={false} onSelectCall={vi.fn()} onRetryTranscript={vi.fn()}
+    onReportIssue={vi.fn()} onDeleteCall={vi.fn()} /></MemoryRouter>);
+  expect(access).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByText('Load recording'));
+  fireEvent.click(await screen.findByText('Play from here'));
+  expect(access).toHaveBeenCalledWith('/api/v1/calls/recording/recording');
+  expect(play).toHaveBeenCalledOnce();
+  expect(document.querySelector('audio')?.currentTime).toBe(9);
+  expect(screen.queryByText('Download')).toBeNull();
+});

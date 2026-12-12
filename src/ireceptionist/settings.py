@@ -47,6 +47,11 @@ class AppSettings(BaseSettings):
     smtp_from: str = "noreply@ireceptionist.in"
 
     # LiveKit & SIP
+    livekit_cloud_project: str = ""
+    livekit_session_token: str = ""
+    recording_bucket: str = ""
+    recording_directory: Path = Path("data/private-recordings")
+    call_connections_enabled: bool = False
     livekit_url: str = ""
     livekit_api_key: str = ""
     livekit_api_secret: str = ""

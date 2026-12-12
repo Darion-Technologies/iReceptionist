@@ -8,6 +8,7 @@ from typing import Any
 from uuid import uuid4
 
 from ireceptionist.config.schema import ClientConfig
+from ireceptionist.integrations.call_connections import lookup
 from ireceptionist.integrations.messaging import MessagingDispatcher
 from ireceptionist.operations.policies import (
     WORKFLOW_REGISTRY,
@@ -293,6 +294,14 @@ async def execute_due_workflows(
                 if not recipient:
                     raise RuntimeError("No target recipient phone available for outbound action.")
 
+                if payload.get("metadata", {}).get("crm_consent") and not settings.call_connections_enabled:
+                    raise RuntimeError("CRM integration is disabled.")
+                if settings.call_connections_enabled and wf.workflow_type in voice_eligible_workflows:
+                    profile = lookup(settings, wf.client_id, recipient)
+                    if payload.get("metadata", {}).get("crm_consent") and (not profile.get("voice_consent") or profile.get("event_id")!=payload["metadata"].get("crm_event")):
+                        raise RuntimeError("CRM callback consent unavailable.")
+                    if profile.get("closed") or profile.get("do_not_contact"):
+                        raise RuntimeError("CRM contact is suppressed or closed.")
                 channel = str(payload.get("channel") or "messaging").strip().lower()
                 outbound_call_id = ""
                 if channel in {"voice", "voice_then_messaging"} and wf.workflow_type in voice_eligible_workflows:

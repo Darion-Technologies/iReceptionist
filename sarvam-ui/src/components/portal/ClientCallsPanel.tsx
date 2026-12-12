@@ -1,3 +1,4 @@
+import { CallAudio } from './CallAudio';
 import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { formatSlotTime, type CallSessionRecord, type TranscriptEntry } from '../../lib/api';
@@ -60,6 +61,8 @@ export function ClientCallsPanel({
   transcriptStatus, busy, onSelectCall, onRetryTranscript, onReportIssue, onDeleteCall,
 }: Props) {
   const [filter, setFilter] = useState<(typeof filters)[number]['id']>('all');
+  const player = useRef<HTMLAudioElement>(null);
+  const [audio,setAudio] = useState<{id:string; time:number; start:number} | null>(null);
   const reader = useRef<HTMLHeadingElement>(null);
   const selected = allCalls.find((call) => call.id === selectedCallId);
   const live = selected?.status === 'active';
@@ -75,6 +78,7 @@ export function ClientCallsPanel({
     .sort((a, b) => Number(b.status === 'active') - Number(a.status === 'active'));
 
   useEffect(() => {
+    setAudio(null);
     followLatest.current = true;
     setActionsOnly(false);
   }, [selectedCallId]);
@@ -151,6 +155,10 @@ export function ClientCallsPanel({
             {selected && <p className="mt-1 wrap-break-word text-sm text-tx-secondary">{callerLabel(selected)} · {formatSlotTime(selected.started_at, timezone)}</p>}
           </header>
           <div className="space-y-4 p-4">
+            {selected && !live && selected.caller_number !== 'ERASED' && (
+              <CallAudio key={selected.id} id={selected.id} player={player} onTime={time => setAudio(prev =>
+                time === null ? null : {id:selected.id, time, start: prev?.id === selected.id ? prev.start : time})} />
+            )}
             {discovery && (
               <details className="rounded-lg border border-portal-border bg-portal-surface p-3 text-sm">
                 <summary className="cursor-pointer font-medium">
@@ -208,11 +216,16 @@ export function ClientCallsPanel({
                 aria-label={actionsOnly ? 'Agent actions' : 'Conversation'}
               >
                 {entries.map((entry, index) => {
+                  const seconds = Date.parse(entry.created_at) / 1000;
+                  const playing = audio && audio.id === selectedCallId && audio.time >= seconds && (!entries[index+1] || audio.time < Date.parse(entries[index+1].created_at)/1000);
                   const speaker = entry.speaker === 'tool' ? 'Agent action' : entry.speaker === 'agent' || entry.speaker === 'assistant' ? 'Receptionist' : ['user', 'caller'].includes(entry.speaker) ? 'Caller' : entry.speaker ? statusLabel(entry.speaker) : 'Call event';
                   return (
-                    <li key={entry.id ?? `${entry.created_at}-${index}`} className={`rounded-xl border px-3.5 py-3 ${entry.speaker === 'tool' ? 'border-portal-border border-l-4 border-l-sr-indigo-700 bg-white' : speaker === 'Receptionist' ? 'border-sr-indigo-200 bg-sr-indigo-50' : 'border-portal-border bg-portal-surface'}`}>
+                    <li aria-current={playing ? "true" : undefined} key={entry.id ?? `${entry.created_at}-${index}`} className={`aria-[current=true]:ring-2 aria-[current=true]:ring-inset aria-[current=true]:ring-sr-indigo-400 rounded-xl border px-3.5 py-3 ${entry.speaker === 'tool' ? 'border-portal-border border-l-4 border-l-sr-indigo-700 bg-white' : speaker === 'Receptionist' ? 'border-sr-indigo-200 bg-sr-indigo-50' : 'border-portal-border bg-portal-surface'}`}>
                       <p className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-xs text-tx-secondary">
                         <strong className="text-sm text-tx">{speaker}</strong>
+                        {audio && audio.id === selectedCallId && <button className="underline" onClick={() => {
+                          if(player.current) { player.current.currentTime = Math.max(0, seconds - audio.start - 1); void player.current.play(); }
+                        }}>Play from here</button>}
                         <time dateTime={entry.created_at}>{formatSlotTime(entry.created_at, timezone)}</time>
                       </p>
                       <p className="mt-1 whitespace-pre-wrap wrap-break-word text-sm leading-relaxed">{entry.content}</p>

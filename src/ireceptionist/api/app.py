@@ -51,8 +51,10 @@ from ireceptionist.api.routes import (
     telephony_router,
 )
 from ireceptionist.api.routes.brochure_routes import router as brochure_router
+from ireceptionist.api.routes.connections import router as connections_router
 from ireceptionist.api.support_routes import router as support_router
 from ireceptionist.config import list_client_configs, sync_yaml_tenants_to_db
+from ireceptionist.integrations import call_connections as cc
 from ireceptionist.integrations.google_oauth import (
     exchange_code_for_credentials as exchange_code_for_credentials,  # noqa: PLC0414
 )
@@ -225,10 +227,12 @@ def create_app() -> FastAPI:
             asyncio.create_task(run_brochure_worker(settings))
             if settings.app_env != "test" and brochure_enabled(settings) else None
         )
+        sync_task = asyncio.create_task(cc.worker(settings,get_storage(settings))) if settings.call_connections_enabled and settings.database_url and settings.auth_mode=="enforced" else None
+        import_task = asyncio.create_task(cc.imports(settings,get_storage(settings))) if sync_task and settings.livekit_session_token and settings.livekit_cloud_project else None
         try:
             yield
         finally:
-            for background_task in (task, brochure_task):
+            for background_task in (task, brochure_task, sync_task, import_task):
                 if background_task is not None:
                     background_task.cancel()
                     try:
@@ -363,6 +367,7 @@ def create_app() -> FastAPI:
     app.include_router(booking_router)
     app.include_router(integrations_router)
     app.include_router(crm_router)
+    app.include_router(connections_router)
     app.include_router(brochure_router)
 
     @app.get("/livez")

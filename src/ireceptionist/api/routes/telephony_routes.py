@@ -45,6 +45,7 @@ from ireceptionist.config import (
     resolve_client_by_did,
     save_client_config,
 )
+from ireceptionist.integrations import call_connections as cc
 from ireceptionist.integrations.billing_storage import PLAN_CATALOG, BillingStorage
 from ireceptionist.integrations.messaging import MessagingDispatcher
 from ireceptionist.integrations.telephony_provisioning import (
@@ -932,6 +933,10 @@ async def create_client_outbound_call(
     except (NoAvailableDIDError, TelephonyPoolError, ValueError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    if settings.call_connections_enabled:
+        profile=cc.lookup(settings,client_id,target_e164)
+        if profile.get("do_not_contact") or profile.get("closed"):
+            raise HTTPException(409,"CRM contact is suppressed or closed.")
     if normalize_did(target_e164) == normalize_did(from_did):
         raise HTTPException(status_code=422, detail="Target phone cannot match the outbound DID itself.")
 

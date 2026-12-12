@@ -40,6 +40,7 @@ from ireceptionist.config import (
     save_client_config,
     validate_unique_did,
 )
+from ireceptionist.integrations import call_connections as cc
 from ireceptionist.integrations.brochure_storage import BrochureStorage
 from ireceptionist.integrations.storage import LeadRecord, QualificationStatus
 from ireceptionist.integrations.whatsapp_brochure import enabled as brochure_enabled
@@ -440,6 +441,13 @@ def erase_dpdp_caller_data(
     ctx: SessionCtxDep,
 ) -> dict[str, Any]:
     _require_client_admin(client_id, settings, ctx)
+    if settings.call_connections_enabled:
+        try:
+            digest=cc.phone_hash(settings,client_id,payload.phone)
+        except ValueError:
+            digest=None
+        if digest:
+            cc.query(settings,client_id,"DELETE FROM crm_context WHERE client_id=%s AND phone_hash=%s",(client_id,digest))
     counts = storage.erase_caller_pii(client_id, payload.phone)
     messaging_erased = whatsapp_store.erase_phone_records(client_id, payload.phone)
     return {"erased": True, "client_id": client_id, "messaging_erased": messaging_erased, **counts}
