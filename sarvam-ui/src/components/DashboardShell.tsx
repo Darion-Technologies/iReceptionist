@@ -127,10 +127,10 @@ export function DashboardShell({
   const navigationGroups = [...new Set(navItems.map((item) => item.group ?? 'Workspace'))];
   const linkedWorkspace = clientId || authMe?.user?.default_client_id;
   const showPlatformLink = roleLabel === 'Client Portal' && authMe?.authenticated && authMe.user?.global_role === 'superadmin';
-  const shortcutClass = 'flex min-h-11 items-center gap-2.5 rounded-lg px-2.5 text-sm text-tx-secondary hover:bg-sf-secondary hover:text-tx';
+  const shortcutClass = 'flex min-h-11 lg:min-h-9 items-center gap-2.5 rounded-lg px-2.5 text-sm text-tx-secondary hover:bg-sf-secondary hover:text-tx';
 
   const sidebarBody = (
-    <div className="flex flex-col lg:min-h-screen border-r border-portal-border bg-white">
+    <div className="flex flex-col lg:min-h-dvh border-r border-portal-border bg-white">
       <div className="shrink-0 border-b border-portal-border px-5 py-3">
         <Link to="/" className="site-nav-link" aria-label="iReceptionist home">
           <BrandWordmark />
@@ -140,9 +140,9 @@ export function DashboardShell({
         {workspaceSwitcher && <div className="mt-3">{workspaceSwitcher}</div>}
       </div>
 
-      <nav className="flex-1 space-y-4 p-3" aria-label={`${roleLabel} sections`}>
+      <nav className="flex-1 space-y-4 p-3 lg:space-y-2 lg:py-2" aria-label={`${roleLabel} sections`}>
         {navigationGroups.map((group) => (
-          <ul key={group} aria-label={group} className="space-y-1">
+          <ul key={group} aria-label={group} className="space-y-1 lg:space-y-0">
             <li aria-hidden="true" className="px-2.5 pb-1 text-xs font-semibold text-tx-tertiary">{group}</li>
             {navItems.filter((item) => (item.group ?? 'Workspace') === group).map((item) => {
               const active = item.id === activeNavId;
@@ -221,7 +221,7 @@ export function DashboardShell({
   return (
     <div className="min-h-screen bg-portal-bg text-tx font-matter flex">
       <a className="skip-link" href="#main-content">Skip to main content</a>
-      <aside className="hidden lg:block w-[246px] shrink-0 bg-white">
+      <aside className="sticky top-0 hidden h-dvh w-[246px] shrink-0 overflow-y-auto bg-white [scrollbar-width:none] lg:block">
         {sidebarBody}
       </aside>
 
@@ -323,11 +323,14 @@ export function DashboardShell({
               </div>
             </div>
           )}
+          <div
+            id="mobile-workspace-nav"
+            hidden={!mobileSidebarOpen}
+            className="absolute inset-x-0 top-full max-h-[calc(100dvh-100%)] overflow-y-auto overscroll-contain border-b border-portal-border bg-white [scrollbar-width:none] lg:hidden"
+          >
+            {mobileSidebarOpen && sidebarBody}
+          </div>
         </header>
-
-        <div id="mobile-workspace-nav" hidden={!mobileSidebarOpen} className="lg:hidden border-b border-portal-border">
-          {mobileSidebarOpen && sidebarBody}
-        </div>
         <main id="main-content" tabIndex={-1} className="flex-1 p-4 md:p-6 space-y-5 max-w-[1600px] w-full mx-auto">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
