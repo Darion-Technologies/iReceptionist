@@ -175,7 +175,7 @@ describe('AuthProvider & Routing', () => {
     );
 
     await waitFor(() => {
-      expect(screen.getByText('Sign in to iReceptionist')).toBeInTheDocument();
+      expect(screen.getByRole('heading', { name: 'Sign in', level: 1 })).toBeInTheDocument();
     });
   });
 });

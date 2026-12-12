@@ -189,6 +189,7 @@ function VoiceDemo({ clientId }: { clientId: string }) {
 
   return (
     <PortalShell
+      audience="public"
       title="Try the receptionist"
       subtitle={config ? `You’re trying the receptionist for ${config.agency.name}.` : 'Try a live call or explore sample answers in text.'}
       headingClassName="rounded-2xl border border-portal-border bg-white bg-cover bg-right px-5 py-6 sm:px-8 sm:py-9 [background-image:linear-gradient(90deg,white,rgba(255,255,255,0.88)),url(/assets/pages/home/demo-blue-geometry.webp)] lg:[background-image:linear-gradient(90deg,white_45%,rgba(255,255,255,0.94)_65%,rgba(255,255,255,0.15)),url(/assets/pages/home/demo-blue-geometry.webp)]"

@@ -1131,7 +1131,6 @@ export function ClientPortalPage() {
       workspaceName={data.client.agency.name}
       workspaceSub={data.client.agency.city}
       sectionTitle={sectionTitle}
-      showSectionArtwork={activeNav === 'schedule'}
       navItems={navItems}
       activeNavId={activeNav}
       onSelectNav={setActiveNav}

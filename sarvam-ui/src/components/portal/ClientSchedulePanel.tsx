@@ -194,13 +194,13 @@ export function ClientSchedulePanel({
 
   return (
     <div className="min-w-0 space-y-5">
-      <section className="grid min-w-0 gap-5 rounded-2xl bg-[#171942] p-5 text-white lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)] sm:p-6" aria-labelledby="schedule-date-heading">
+      <section className="grid min-w-0 gap-4 rounded-xl bg-[#171942] p-4 text-white md:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)] sm:p-5" aria-labelledby="schedule-date-heading">
         <div className="min-w-0">
           <p className="text-sm font-medium text-indigo-100">
             {timelineDate === today ? 'Today' : timelineDate === tomorrow ? 'Tomorrow' : 'Schedule overview'}
           </p>
-          <h2 id="schedule-date-heading" className="mt-1 wrap-break-word text-[clamp(1.65rem,3.5vw,2.5rem)] font-semibold leading-tight tracking-tight">{dateLabel}</h2>
-          <div className="mt-4 flex flex-wrap items-center gap-2">
+          <h2 id="schedule-date-heading" className="mt-1 wrap-break-word text-xl sm:text-2xl font-semibold leading-tight tracking-tight">{dateLabel}</h2>
+          <div className="mt-3 flex flex-wrap items-center gap-2">
             <button type="button" onClick={() => onTimelineDateChange(today)} className="min-h-11 rounded-lg border border-indigo-300/60 px-3 text-sm font-semibold hover:bg-white/10">Today</button>
             <div className="inline-flex max-w-full items-center overflow-hidden rounded-lg bg-white text-[#171942]">
               <button type="button" aria-label="Previous day" disabled={!hasSelectedDate} onClick={() => onTimelineDateChange(shiftedDay(timelineDate, -1))} className="h-11 w-10 shrink-0 border-r border-portal-border text-lg hover:bg-indigo-50 focus-visible:-outline-offset-2 disabled:opacity-50">
@@ -221,18 +221,18 @@ export function ClientSchedulePanel({
           <p className="mt-3 text-sm text-indigo-100">{timezone.replaceAll('_', ' ')}</p>
         </div>
 
-        <div className="min-w-0 rounded-xl border border-indigo-300/30 bg-white/10 p-4">
+        <div className="min-w-0 border-t border-indigo-300/30 pt-3 md:border-t-0 md:border-l md:pt-0 md:pl-5">
           <dl className="grid grid-cols-2 gap-3">
             <div className="min-w-0">
               <dt className="text-sm text-indigo-100">Scheduled</dt>
-              <dd className="mt-1 text-3xl font-semibold tabular-nums">{timelineDate && !data.isFallback ? scheduled.length : '—'}</dd>
+              <dd className="mt-1 text-2xl font-semibold tabular-nums">{timelineDate && !data.isFallback ? scheduled.length : '—'}</dd>
             </div>
             <div className="min-w-0 border-l border-indigo-300/30 pl-3">
               <dt className="text-sm text-indigo-100">Open times</dt>
-              <dd aria-live="polite" className="mt-1 text-3xl font-semibold tabular-nums">{slotsForDay ? openSlots.length : '—'}</dd>
+              <dd aria-live="polite" className="mt-1 text-2xl font-semibold tabular-nums">{slotsForDay ? openSlots.length : '—'}</dd>
             </div>
           </dl>
-          <div className="mt-3 border-t border-indigo-300/30 pt-3 text-sm leading-relaxed">
+          <div className="mt-2 text-sm leading-relaxed">
             {nextBooking ? (
               <p className="wrap-break-word"><span className="font-semibold">Up next</span> <span className="text-indigo-100">{nextBooking.prospect_name} · {formatSlotTime(nextBooking.scheduled_start, timezone)}</span></p>
             ) : slotsForDay && openSlots.length > 0 ? (
@@ -288,7 +288,7 @@ export function ClientSchedulePanel({
                 {data.isFallback ? 'Agenda unavailable' : hasBookingsInRange ? 'No bookings match your filters' : range === 'day' ? 'Nothing booked for this date' : `No ${visitNoun.toLowerCase()} yet`}
               </p>
               <p className="mt-1 text-sm leading-relaxed text-tx-secondary">
-                {data.isFallback ? 'Check the workspace status above and try again.' : hasBookingsInRange ? 'Change the filters or clear your search.' : range === 'day' && data.bookings.length ? 'Choose another date or switch to All visits.' : 'Choose an open time to create a booking, or share your booking link.'}
+                {data.isFallback ? 'Check the workspace status above and try again.' : hasBookingsInRange ? 'Change the filters or clear your search.' : range === 'day' && data.bookings.length ? 'Choose another date or switch to All visits.' : openSlots.length ? 'Choose an open time to create a booking, or share your booking link.' : 'Check another date or share your booking link.'}
               </p>
             </div>
           )}

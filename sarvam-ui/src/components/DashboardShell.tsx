@@ -19,7 +19,6 @@ interface DashboardShellProps {
   workspaceName: string;
   workspaceSub: string;
   sectionTitle: string;
-  showSectionArtwork?: boolean;
   navItems: DashboardNavItem[];
   activeNavId: string;
   onSelectNav: (id: string) => void;
@@ -37,7 +36,6 @@ export function DashboardShell({
   workspaceName,
   workspaceSub,
   sectionTitle,
-  showSectionArtwork = false,
   navItems,
   activeNavId,
   onSelectNav,
@@ -331,11 +329,9 @@ export function DashboardShell({
           {mobileSidebarOpen && sidebarBody}
         </div>
         <main id="main-content" tabIndex={-1} className="flex-1 p-4 md:p-6 space-y-5 max-w-[1600px] w-full mx-auto">
-          <div className={`flex flex-wrap items-end justify-between gap-3 ${showSectionArtwork
-            ? 'rounded-xl border border-portal-border bg-portal-bg bg-cover bg-right px-4 py-5 sm:px-6 sm:py-7 [background-image:linear-gradient(90deg,var(--color-portal-bg)_30%,rgba(255,255,255,0.85)_65%,rgba(255,255,255,0.55)),url(/assets/pages/home/demo-blue-geometry.webp)]'
-            : 'border-b border-portal-border pb-4'}`}>
+          <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h1 ref={sectionRef} tabIndex={-1} className="page-heading">{sectionTitle}</h1>
+              <h1 ref={sectionRef} tabIndex={-1} className="text-2xl font-semibold tracking-tight text-tx sm:text-3xl">{sectionTitle}</h1>
             </div>
             {(showPlatformLink || actions) && (
               <div className="flex flex-wrap gap-2">

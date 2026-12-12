@@ -2,7 +2,6 @@ import { ScrollableTable } from '../components/ui/ScrollableTable';
 import React, { useEffect, useMemo, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { DashboardNavItem, DashboardShell } from '../components/DashboardShell';
-import { NavMenuIcon } from '../components/SarvamPrimitives';
 import { AdminFinancePanel } from '../components/portal/AdminFinancePanel';
 import { AdminIntegrationsPanel } from '../components/portal/AdminIntegrationsPanel';
 import { AdminUnitEconomicsPanel } from '../components/portal/AdminUnitEconomicsPanel';
@@ -256,7 +255,6 @@ export function AdminPortalPage() {
       workspaceName="Platform admin"
       workspaceSub={overview.environment === 'postgresql' ? '' : overview.environment}
       sectionTitle={activeNav === 'overview' ? 'Platform overview' : sectionLabel}
-      showSectionArtwork={activeNav === 'overview'}
       navItems={navItems}
       activeNavId={activeNav}
       onSelectNav={setActiveNav}
@@ -280,29 +278,8 @@ export function AdminPortalPage() {
         </div>
       )}
 
-      {activeNav === 'overview' && (
-        <nav aria-label="Platform tools" className="grid gap-2 rounded-xl border border-portal-border bg-white p-3 sm:grid-cols-2 xl:grid-cols-4">
-          {[
-            ['clients', 'building', 'Tenants', 'Manage and open client workspaces'],
-            ['integrations', 'plug', 'Integrations', 'Review provider connections and delivery'],
-            ['usage', 'pricing', 'Plans & usage', 'Review subscriptions and invoicing'],
-            ['audit', 'shield', 'Audit & maintenance', 'Review activity and platform operations'],
-          ].map(([id, iconKey, label, description]) => (
-            <Link key={id} to={`/admin?section=${id}`} className="flex items-start gap-3 rounded-lg border border-portal-border-strong px-3 py-2.5 hover:border-sr-indigo-400 hover:bg-sr-indigo-50">
-              <span aria-hidden="true" className="grid size-8 shrink-0 place-items-center rounded-md bg-sr-indigo-100 text-sr-indigo-800">
-                <NavMenuIcon iconKey={iconKey} className="size-4" />
-              </span>
-              <span className="min-w-0">
-                <span className="block text-sm font-semibold text-sr-indigo-900">{label}</span>
-                <span className="mt-1 block text-xs leading-relaxed text-tx-secondary">{description}</span>
-              </span>
-            </Link>
-          ))}
-        </nav>
-      )}
-
       {activeNav === 'overview' && !loadError && (
-        <dl className="grid grid-cols-2 gap-x-5 gap-y-4 rounded-xl border border-portal-border bg-white p-4 sm:grid-cols-4 sm:p-5">
+        <dl className="grid grid-cols-2 gap-5 rounded-xl border border-portal-border bg-white p-5 text-tx sm:grid-cols-4 sm:p-6">
           {[
             ['Tenants', overview.counts.clients],
             ['Calls in progress', overview.counts.active_calls],
@@ -311,7 +288,7 @@ export function AdminPortalPage() {
           ].map(([label, value]) => (
             <div key={label}>
               <dt className="text-sm text-tx-secondary">{label}</dt>
-              <dd className="mt-1 text-2xl font-semibold tabular-nums">{value}</dd>
+              <dd className="mt-1 text-3xl font-semibold tabular-nums">{value}</dd>
             </div>
           ))}
         </dl>
@@ -320,72 +297,56 @@ export function AdminPortalPage() {
       {/* OVERVIEW VIEW */}
       {activeNav === 'overview' && (
         <div className="grid grid-cols-1 xl:grid-cols-12 gap-4 items-start">
-          <div className="xl:col-span-7 rounded-xl border border-[#e4e6ef] bg-white overflow-hidden">
-            <div className="px-4 py-3 border-b border-[#e4e6ef] bg-[#fafbfe] flex items-center justify-between">
-              <h2 className="font-matter font-semibold text-sm text-tx">Tenant Fleet Status</h2>
-              <button
-                type="button"
-                onClick={() => setActiveNav('clients')}
-                className="text-xs text-sr-indigo-700 hover:underline cursor-pointer"
-              >
-                Manage Tenants →
+          <section className="min-w-0 rounded-xl border border-portal-border bg-white xl:col-span-7">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-portal-border px-4 py-2">
+              <h2 className="text-lg font-semibold">Tenant workspaces</h2>
+              <button type="button" onClick={() => setActiveNav('clients')} className="min-h-11 text-sm font-medium text-sr-indigo-700 hover:underline">
+                Manage tenants
               </button>
             </div>
-            <ScrollableTable label="Workspace overview" className="w-full text-left border-collapse text-sm">
-              <thead>
-                <tr className="border-b border-[#e4e6ef] text-xs text-tx-secondary bg-[#fafbfe]">
-                  <th scope="col" className="py-2.5 px-4">Tenant</th>
-                  <th scope="col" className="py-2.5 px-3">Vertical</th>
-                  <th scope="col" className="py-2.5 px-3">Inventory</th>
-                  <th scope="col" className="py-2.5 px-4 text-right">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#eef0f6]">
-                {filteredClients.map((c) => (
-                  <tr key={c.client_id} className="hover:bg-[#fafbfe]">
-                    <td className="py-3 px-4">
-                      <div className="flex items-center gap-2">
-                        <span className="font-medium text-tx">{c.name}</span>
-                        {c.is_active && (
-                          <span className="text-[10px] font-matter-semi-mono uppercase px-1.5 py-0.5 rounded bg-sr-indigo-700 text-white">
-                            Active
-                          </span>
-                        )}
-                      </div>
-                      <div className="text-[11px] font-mono text-tx-tertiary">
-                        {c.client_id} · {c.city}
-                      </div>
-                    </td>
-                    <td className="py-3 px-3 text-tx-secondary">{c.vertical}</td>
-                    <td className="py-3 px-3 tabular-nums text-tx-secondary">{c.projects_count} items</td>
-                    <td className="py-3 px-4 text-right whitespace-nowrap space-x-1.5">
-                      <Link
-                        to={`/client/${c.client_id}`}
-                        className="px-2.5 py-1 rounded border border-[#dcdfe9] hover:bg-[#f4f5f8] text-[11px] text-tx"
-                      >
-                        Portal ↗
-                      </Link>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          loadConfigForClient(c.client_id);
-                          setActiveNav('config');
-                        }}
-                        className="px-2.5 py-1 rounded border border-[#dcdfe9] hover:bg-[#f4f5f8] text-[11px] text-tx-secondary cursor-pointer"
-                      >
-                        Config
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </ScrollableTable>
-          </div>
+            <ul className="divide-y divide-portal-border">
+              {filteredClients.map((client) => (
+                <li key={client.client_id} className="flex flex-wrap items-center justify-between gap-3 p-4">
+                  <div className="min-w-0 wrap-anywhere">
+                    <h3 className="font-semibold">
+                      {client.name}
+                      {client.is_active && <span className="ml-2 text-sm font-medium text-emerald-800">Active</span>}
+                    </h3>
+                    <p className="mt-1 text-sm text-tx-secondary">
+                      {[client.city, client.vertical.replaceAll('_', ' '), `${client.projects_count} items`].filter(Boolean).join(' · ')}
+                    </p>
+                    <p className="mt-1 text-xs text-tx-tertiary">{client.client_id}</p>
+                  </div>
+                  <div className="flex flex-wrap gap-2 text-sm">
+                    <Link to={`/client/${client.client_id}`} aria-label={`Open workspace for ${client.name}`} className="action-link action-link-secondary">
+                      Open workspace
+                    </Link>
+                    <button
+                      type="button"
+                      aria-label={`Configure ${client.name}`}
+                      onClick={() => {
+                        loadConfigForClient(client.client_id);
+                        setActiveNav('config');
+                      }}
+                      className="min-h-11 px-2 font-medium text-sr-indigo-700 hover:underline"
+                    >
+                      Configure
+                    </button>
+                  </div>
+                </li>
+              ))}
+            </ul>
+            {!filteredClients.length && !loadError && (
+              <p className="p-4 text-sm text-tx-secondary" role="status">
+                {searchQuery.trim() ? 'No matching tenants. Try another name or city.' : 'No tenants to display.'}
+              </p>
+            )}
+          </section>
 
-          <div className="xl:col-span-5 space-y-4">
+          <div className="min-w-0 xl:col-span-5 space-y-4 [overflow-wrap:anywhere]">
             <div className="rounded-xl border border-[#e4e6ef] bg-white p-4 space-y-3">
               <div className="flex items-center justify-between border-b border-[#eef0f6] pb-2.5">
-                <h2 className="font-matter font-semibold text-sm text-tx">Telephony &amp; SIP Routing</h2>
+                <h2 className="font-matter font-semibold text-sm text-tx">Phone routing</h2>
                 <div className="flex items-center gap-2">
                   <span className="font-matter-semi-mono text-[10px] uppercase px-2 py-0.5 rounded bg-emerald-50 text-emerald-700">
                     {overview.telephony.provider}
@@ -393,9 +354,9 @@ export function AdminPortalPage() {
                   <button
                     type="button"
                     onClick={() => setActiveNav('integrations')}
-                    className="text-[11px] text-sr-indigo-700 hover:underline cursor-pointer"
+                    className="min-h-11 text-sm text-sr-indigo-700 hover:underline cursor-pointer"
                   >
-                    Configure →
+                    Configure
                   </button>
                 </div>
               </div>
@@ -421,7 +382,7 @@ export function AdminPortalPage() {
 
             <div className="rounded-xl border border-[#e4e6ef] bg-white p-4 space-y-3">
               <div className="flex items-center justify-between border-b border-[#eef0f6] pb-2.5">
-                <h2 className="font-matter font-semibold text-sm text-tx">Active Voice Pipeline</h2>
+                <h2 className="font-matter font-semibold text-sm text-tx">Active voice pipeline</h2>
                 <span className="font-mono text-[11px] text-sr-indigo-700">{overview.active_client_id}</span>
               </div>
               <dl className="space-y-2 text-xs">

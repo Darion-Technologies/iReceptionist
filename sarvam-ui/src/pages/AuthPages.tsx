@@ -5,6 +5,7 @@ import { ErrorBanner } from '../components/ui/StateViews';
 import { useAuth } from '../context/AuthContext';
 import { apiFetch, VerticalType } from '../lib/api';
 import { sanitizeNextPath } from '../lib/navigation';
+import { AuthFormLayout, AuthPasswordField } from './AuthFormLayout';
 
 function GoogleGIcon() {
   return (
@@ -28,6 +29,7 @@ export function LoginPage() {
   const [password, setPassword] = useState('');
   const [errorMsg, setErrorMsg] = useState<string | null>(urlError);
   const [submitting, setSubmitting] = useState(false);
+  const [googleSubmitting, setGoogleSubmitting] = useState(false);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -49,6 +51,7 @@ export function LoginPage() {
 
   const handleGoogleLogin = async () => {
     setErrorMsg(null);
+    setGoogleSubmitting(true);
     try {
       const target = nextPath || '/client';
       const res = await apiFetch<{ auth_url: string | null; detail?: string }>(
@@ -62,85 +65,60 @@ export function LoginPage() {
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not initiate Google sign-in.');
     }
+    setGoogleSubmitting(false);
   };
 
   return (
-    <PortalShell
-      width="form"
-      title="Sign in to iReceptionist"
-    >
-      <div className="app-panel space-y-5 ">
-        {errorMsg && (
-          <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700">
-            {errorMsg}
-          </div>
-        )}
-
-        {authMe?.oauth_configured && (
-          <>
-            <button type="button" onClick={handleGoogleLogin} className="action-link action-link-secondary w-full gap-2.5">
-              <GoogleGIcon />
-              Continue with Google
-            </button>
-            <p className="text-center text-sm text-tx-secondary">Or sign in with work email</p>
-          </>
-        )}
-
-        <form onSubmit={handleLogin} className="space-y-4 text-sm">
+    <AuthFormLayout title="Sign in" subtitle="Access your iReceptionist workspace.">
+      <div className="auth-form-card space-y-5 text-sm">
+        {errorMsg && <ErrorBanner message={errorMsg} />}
+        <form onSubmit={handleLogin} className="space-y-4">
           <div>
-            <label htmlFor="login-email" className="block font-medium text-tx mb-1">
-              Work Email
-            </label>
+            <label htmlFor="login-email" className="mb-1 block font-medium">Work email</label>
             <input
               id="login-email"
               autoComplete="username"
               type="email"
               required
               value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              placeholder="founder@signatureestates.in"
+              onChange={(event) => setEmail(event.target.value)}
               className="app-field"
             />
           </div>
-
           <div>
-            <div className="flex items-center justify-between mb-1">
-              <label htmlFor="login-password" className="block font-medium text-tx">
-                Password
-              </label>
-              <Link to="/forgot-password" className="text-[11px] text-sr-indigo-700 hover:underline">
-                Forgot password?
-              </Link>
+            <div className="mb-1 flex flex-wrap items-center justify-between gap-x-3">
+              <label htmlFor="login-password" className="font-medium">Password</label>
+              <Link to="/forgot-password" className="text-sr-indigo-700 hover:underline">Forgot password?</Link>
             </div>
-            <input
+            <AuthPasswordField
               id="login-password"
-              type="password"
               required
               autoComplete="current-password"
               value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              placeholder="Enter password"
-              className="app-field"
+              onChange={(event) => setPassword(event.target.value)}
             />
           </div>
-
-          <button
-            type="submit"
-            disabled={submitting}
-            className="action-link action-link-primary w-full"
-          >
-            {submitting ? 'Signing in…' : 'Sign In'}
+          <button type="submit" disabled={submitting || googleSubmitting} className="action-link action-link-primary w-full">
+            {submitting ? 'Signing in…' : 'Sign in'}
           </button>
         </form>
 
-        <p className="text-center text-xs text-tx-secondary pt-2 border-t border-[#eef0f6]">
-          Setting up a new office or clinic?{' '}
-          <Link to="/signup" className="font-semibold text-sr-indigo-700 hover:underline">
-            Create account
-          </Link>
-        </p>
+        {authMe?.oauth_configured && (
+          <>
+            <p className="auth-divider">or</p>
+            <button
+              type="button"
+              onClick={handleGoogleLogin}
+              disabled={submitting || googleSubmitting}
+              className="action-link action-link-secondary w-full gap-2.5"
+            >
+              <GoogleGIcon />
+              {googleSubmitting ? 'Connecting to Google…' : 'Continue with Google'}
+            </button>
+          </>
+        )}
       </div>
-    </PortalShell>
+    </AuthFormLayout>
   );
 }
 
@@ -156,16 +134,18 @@ export function SignupPage() {
   const [city, setCity] = useState('Hyderabad');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const [phoneError, setPhoneError] = useState(false);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setErrorMsg(null);
     const digits = phone.replace(/\D+/g, '');
     if (digits.length < 10 || digits.length > 15) {
-      setErrorMsg('Please enter a valid 10 to 15 digit mobile number (e.g. +919848011223).');
+      setPhoneError(true);
+      e.currentTarget.querySelector<HTMLInputElement>('#signup-phone')?.focus();
       return;
     }
     setSubmitting(true);
-    setErrorMsg(null);
     try {
       const res = await apiFetch<{
         redirect_to: string;
@@ -203,146 +183,86 @@ export function SignupPage() {
   };
 
   return (
-    <PortalShell
-      width="form"
+    <AuthFormLayout
+      mode="signup"
       title="Create your business account"
-      subtitle="After creating your account, you’ll verify your mobile number."
+      subtitle="Enter your details to set up your AI receptionist."
     >
-      <div className="app-panel space-y-5 ">
-        {errorMsg && (
-          <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700">
-            {errorMsg}
-          </div>
-        )}
+      <div className="auth-form-card space-y-5 text-sm">
+        {errorMsg && <ErrorBanner message={errorMsg} />}
+        <form onSubmit={handleSubmit} className="space-y-5">
+          <fieldset className="min-w-0">
+            <legend className="mb-3 text-base font-semibold">Your details</legend>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div>
+                <label htmlFor="signup-name" className="mb-1 block font-medium">Full name</label>
+                <input id="signup-name" autoComplete="name" required value={fullName}
+                  onChange={(event) => setFullName(event.target.value)} className="app-field" />
+              </div>
+              <div>
+                <label htmlFor="signup-phone" className="mb-1 block font-medium">Mobile number</label>
+                <input id="signup-phone" type="tel" autoComplete="tel" required minLength={10}
+                  aria-invalid={phoneError ? true : undefined}
+                  aria-describedby={phoneError ? 'signup-phone-error' : undefined}
+                  value={phone} onChange={(event) => {
+                    setPhone(event.target.value);
+                    setPhoneError(false);
+                  }} className="app-field" />
+                {phoneError && (
+                  <p id="signup-phone-error" role="alert" className="mt-1 text-xs text-red-700">
+                    Enter a mobile number with 10 to 15 digits, including the country code.
+                  </p>
+                )}
+              </div>
+              <div>
+                <label htmlFor="signup-email" className="mb-1 block font-medium">Work email</label>
+                <input id="signup-email" type="email" autoComplete="email" required value={email}
+                  onChange={(event) => setEmail(event.target.value)} className="app-field" />
+              </div>
+              <div>
+                <label htmlFor="signup-password" className="mb-1 block font-medium">Password</label>
+                <AuthPasswordField id="signup-password" required minLength={8} autoComplete="new-password"
+                  aria-describedby="signup-password-hint" value={password}
+                  onChange={(event) => setPassword(event.target.value)} />
+                <p id="signup-password-hint" className="mt-1 text-xs text-tx-secondary">Use at least 8 characters.</p>
+              </div>
+            </div>
+          </fieldset>
 
-        <form onSubmit={handleSubmit} className="space-y-4 text-sm">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div>
-              <label htmlFor="signup-name" className="block font-medium text-tx mb-1">
-                Your Full Name
-              </label>
-              <input
-                id="signup-name"
-                type="text"
-                required
-                value={fullName}
-                onChange={(e) => setFullName(e.target.value)}
-                placeholder="Ananya Rao"
-                className="app-field"
-              />
+          <fieldset className="min-w-0 border-t border-st pt-1">
+            <legend className="mb-3 pr-3 text-base font-semibold">Business details</legend>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="sm:col-span-2">
+                <label htmlFor="signup-agency" className="mb-1 block font-medium">Business or clinic name</label>
+                <input id="signup-agency" autoComplete="organization" required value={agencyName}
+                  onChange={(event) => setAgencyName(event.target.value)} className="app-field" />
+              </div>
+              <div>
+                <label htmlFor="signup-vertical" className="mb-1 block font-medium">Industry</label>
+                <select id="signup-vertical" value={vertical}
+                  onChange={(event) => setVertical(event.target.value as VerticalType)} className="app-field">
+                  <option value="real_estate">Real Estate &amp; Plots</option>
+                  <option value="clinic">Clinics &amp; Care Centers</option>
+                  <option value="service_firm">Service Firm &amp; Advisory</option>
+                </select>
+              </div>
+              <div>
+                <label htmlFor="signup-city" className="mb-1 block font-medium">Primary city</label>
+                <input id="signup-city" autoComplete="address-level2" required value={city}
+                  onChange={(event) => setCity(event.target.value)} className="app-field" />
+              </div>
             </div>
-            <div>
-              <label htmlFor="signup-phone" className="block font-medium text-tx mb-1">
-                Mobile Number <span className="text-red-600">*</span> (OTP Required)
-              </label>
-              <input
-                id="signup-phone"
-                type="tel"
-                required
-                minLength={10}
-                value={phone}
-                onChange={(e) => setPhone(e.target.value)}
-                placeholder="+919848011223"
-                className="app-field"
-              />
-            </div>
-          </div>
+          </fieldset>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div>
-              <label htmlFor="signup-agency" className="block font-medium text-tx mb-1">
-                Business / Clinic Name
-              </label>
-              <input
-                id="signup-agency"
-                type="text"
-                required
-                value={agencyName}
-                onChange={(e) => setAgencyName(e.target.value)}
-                placeholder="CarePlus Dental Studio"
-                className="app-field"
-              />
-            </div>
-            <div>
-              <label htmlFor="signup-vertical" className="block font-medium text-tx mb-1">
-                Industry
-              </label>
-              <select
-                id="signup-vertical"
-                value={vertical}
-                onChange={(e) => setVertical(e.target.value as VerticalType)}
-                className="app-field"
-              >
-                <option value="real_estate">Real Estate &amp; Plots</option>
-                <option value="clinic">Clinics &amp; Care Centers</option>
-                <option value="service_firm">Service Firm &amp; Advisory</option>
-              </select>
-            </div>
+          <div className="space-y-2">
+            <button type="submit" disabled={submitting} className="action-link action-link-primary w-full">
+              {submitting ? 'Creating account…' : 'Create account'}
+            </button>
+            <p className="text-center text-xs text-tx-secondary">Next, verify your mobile number.</p>
           </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <div>
-              <label htmlFor="signup-city" className="block font-medium text-tx mb-1">
-                Primary City
-              </label>
-              <input
-                id="signup-city"
-                type="text"
-                required
-                value={city}
-                onChange={(e) => setCity(e.target.value)}
-                className="app-field"
-              />
-            </div>
-            <div>
-              <label htmlFor="signup-email" className="block font-medium text-tx mb-1">
-                Work Email
-              </label>
-              <input
-                id="signup-email"
-                type="email"
-                required
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                placeholder="you@company.in"
-                className="app-field"
-              />
-            </div>
-          </div>
-
-          <div>
-            <label htmlFor="signup-password" className="block font-medium text-tx mb-1">
-              Password (minimum 8 characters)
-            </label>
-            <input
-              id="signup-password"
-              type="password"
-              required
-              minLength={8}
-              autoComplete="new-password"
-              value={password}
-              onChange={(e) => setPassword(e.target.value)}
-              className="app-field"
-            />
-          </div>
-
-          <button
-            type="submit"
-            disabled={submitting}
-            className="action-link action-link-primary w-full"
-          >
-            {submitting ? 'Creating workspace…' : 'Create Account & Start Setup →'}
-          </button>
         </form>
-
-        <p className="text-center text-xs text-tx-secondary pt-2 border-t border-[#eef0f6]">
-          Already have an account?{' '}
-          <Link to="/login" className="font-semibold text-sr-indigo-700 hover:underline">
-            Sign in here
-          </Link>
-        </p>
       </div>
-    </PortalShell>
+    </AuthFormLayout>
   );
 }
 
@@ -412,6 +332,7 @@ export function InviteAcceptPage() {
 
   return (
     <PortalShell
+      audience="public"
       width="form"
       title={inviteInfo ? `Join ${inviteInfo.agency_name}` : 'Accept Workspace Invite'}
       subtitle={inviteInfo ? `Invited as ${inviteInfo.role.replace(/_/g, ' ')} (${inviteInfo.email})` : ''}
@@ -503,52 +424,41 @@ export function ForgotPasswordPage() {
   };
 
   return (
-    <PortalShell
-      width="form"
-      title="Reset Your Password"
-      subtitle="Enter your work email and we will send a single-use reset link."
+    <AuthFormLayout
+      mode="recovery"
+      title={sentMsg ? 'Check your email' : 'Forgot your password?'}
+      subtitle={sentMsg ? undefined : 'Enter your work email to request a single-use reset link.'}
     >
-      <div className="app-panel space-y-5 text-sm">
+      <div className="auth-form-card space-y-5 text-sm">
         {sentMsg ? (
-          <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3.5 py-3 text-emerald-800 space-y-2">
-            <p>{sentMsg}</p>
-            <Link to="/login" className="inline-block font-semibold text-sr-indigo-700 hover:underline">
-              Back to sign in
-            </Link>
-          </div>
+          <>
+            <p role="status">{sentMsg}</p>
+            <button type="button" className="action-link action-link-secondary w-full" onClick={() => setSentMsg(null)}>
+              Request another link
+            </button>
+          </>
         ) : (
           <form onSubmit={handleSubmit} className="space-y-4">
-            {errorMsg && <ErrorBanner message={errorMsg} onDismiss={() => setErrorMsg(null)} />}
+            {errorMsg && <ErrorBanner message={errorMsg} />}
             <div>
-              <label htmlFor="recovery-email" className="block font-medium text-tx mb-1">Work Email</label>
+              <label htmlFor="recovery-email" className="mb-1 block font-medium">Work email</label>
               <input
                 id="recovery-email"
                 autoComplete="email"
                 type="email"
                 required
                 value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                placeholder="founder@signatureestates.in"
+                onChange={(event) => setEmail(event.target.value)}
                 className="app-field"
               />
             </div>
-            <button
-              type="submit"
-              disabled={submitting}
-              className="action-link action-link-primary w-full"
-            >
-              {submitting ? 'Sending link…' : 'Send Reset Instructions'}
+            <button type="submit" disabled={submitting} className="action-link action-link-primary w-full">
+              {submitting ? 'Sending link…' : 'Send reset link'}
             </button>
-            <p className="text-center text-tx-secondary">
-              Remembered your password?{' '}
-              <Link to="/login" className="text-sr-indigo-700 font-semibold hover:underline">
-                Sign In
-              </Link>
-            </p>
           </form>
         )}
       </div>
-    </PortalShell>
+    </AuthFormLayout>
   );
 }
 
@@ -569,7 +479,7 @@ export function ResetPasswordPage() {
         method: 'POST',
         body: JSON.stringify({ token, new_password: newPassword }),
       });
-      navigate('/login');
+      navigate('/login', { replace: true });
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to reset password.');
     } finally {
@@ -578,41 +488,40 @@ export function ResetPasswordPage() {
   };
 
   return (
-    <PortalShell
-      width="form"
-      title="Choose a New Password"
-      subtitle="All existing sessions on other devices will be signed out after reset."
+    <AuthFormLayout
+      mode="recovery"
+      title={token ? 'Choose a new password' : 'Reset link missing'}
+      subtitle={token ? 'Changing your password signs you out on other devices.' : 'Open the link in your email or request a new one.'}
     >
-      <div className="app-panel space-y-4 text-sm">
-        {errorMsg && (
-          <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-red-700">
-            {errorMsg}
-          </div>
+      <div className="auth-form-card space-y-4 text-sm">
+        {errorMsg && <ErrorBanner message={errorMsg} />}
+        {token && (
+          <form onSubmit={handleSubmit} className="space-y-4">
+            <div>
+              <label htmlFor="reset-password" className="mb-1 block font-medium">New password</label>
+              <AuthPasswordField
+                id="reset-password"
+                autoComplete="new-password"
+                required
+                minLength={8}
+                aria-describedby="reset-password-hint"
+                value={newPassword}
+                onChange={(event) => setNewPassword(event.target.value)}
+              />
+              <p id="reset-password-hint" className="mt-1 text-xs text-tx-secondary">Use at least 8 characters.</p>
+            </div>
+            <button type="submit" disabled={submitting} className="action-link action-link-primary w-full">
+              {submitting ? 'Updating password…' : 'Update password'}
+            </button>
+          </form>
         )}
-        <form onSubmit={handleSubmit} className="space-y-4">
-          <div>
-            <label htmlFor="reset-password" className="block font-medium text-tx mb-1">New Password (min 8 characters)</label>
-            <input
-              id="reset-password"
-              autoComplete="new-password"
-              type="password"
-              required
-              minLength={8}
-              value={newPassword}
-              onChange={(e) => setNewPassword(e.target.value)}
-              className="app-field"
-            />
-          </div>
-          <button
-            type="submit"
-            disabled={submitting || !token}
-            className="action-link action-link-primary w-full"
-          >
-            {submitting ? 'Updating password…' : 'Update Password & Sign In'}
-          </button>
-        </form>
+        {(!token || errorMsg) && (
+          <Link to="/forgot-password" className="action-link action-link-secondary w-full">
+            Request a new reset link
+          </Link>
+        )}
       </div>
-    </PortalShell>
+    </AuthFormLayout>
   );
 }
 
@@ -717,6 +626,7 @@ export function VerifyMobilePage() {
 
   return (
     <PortalShell
+      audience="public"
       width="form"
       title="Verify your mobile number"
       subtitle="Enter the code sent to your mobile number to continue."
@@ -822,6 +732,7 @@ export function VerifyEmailPage() {
 
   return (
     <PortalShell
+      audience="public"
       width="form"
       title="Verify your work email"
       subtitle="Confirming your email secures account recovery and GST billing receipts."
