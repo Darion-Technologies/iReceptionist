@@ -1,3 +1,4 @@
+import { ScrollableTable } from '../ui/ScrollableTable';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { localDateIso, localMonthIso } from '../../lib/navigation';
 import {
@@ -431,6 +432,7 @@ export function AdminFinancePanel({ onNotify }: Props) {
             className="h-8 px-2.5 rounded-lg border border-[#dcdfe9] bg-white"
           />
           <select
+            aria-label="Service category"
             value={serviceCat}
             onChange={(e) => setServiceCat(e.target.value)}
             className="h-8 px-2 rounded-lg border border-[#dcdfe9] bg-white"
@@ -449,6 +451,7 @@ export function AdminFinancePanel({ onNotify }: Props) {
             className="h-8 px-2.5 rounded-lg border border-[#dcdfe9] bg-white"
           />
           <select
+            aria-label="Billing cycle"
             value={billingCycle}
             onChange={(e) => setBillingCycle(e.target.value as ApiSubscriptionItem['billing_cycle'])}
             className="h-8 px-2 rounded-lg border border-[#dcdfe9] bg-white"
@@ -518,6 +521,7 @@ export function AdminFinancePanel({ onNotify }: Props) {
             className="h-8 px-2.5 rounded-lg border border-[#dcdfe9] bg-white"
           />
           <select
+            aria-label="Subscription status"
             value={subStatus}
             onChange={(e) => setSubStatus(e.target.value as ApiSubscriptionItem['status'])}
             className="h-8 px-2 rounded-lg border border-[#dcdfe9] bg-white"
@@ -550,18 +554,17 @@ export function AdminFinancePanel({ onNotify }: Props) {
           </button>
         </form>
 
-        <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse text-xs">
+        <ScrollableTable label="Provider budgets" className="w-full text-left border-collapse text-sm">
             <thead>
-              <tr className="border-b border-[#e4e6ef] text-[10.5px] font-matter-semi-mono uppercase text-tx-tertiary bg-[#fafbfe]">
-                <th className="py-2.5 px-4">Vendor &amp; Plan</th>
-                <th className="py-2.5 px-3">Category</th>
-                <th className="py-2.5 px-3">Billing</th>
-                <th className="py-2.5 px-3">Monthly Equiv.</th>
-                <th className="py-2.5 px-3">Credits</th>
-                <th className="py-2.5 px-3">Renewal</th>
-                <th className="py-2.5 px-3">Status</th>
-                <th className="py-2.5 px-4 text-right">Actions</th>
+              <tr className="border-b border-[#e4e6ef] text-xs text-tx-secondary bg-[#fafbfe]">
+                <th scope="col" className="py-2.5 px-4">Vendor &amp; Plan</th>
+                <th scope="col" className="py-2.5 px-3">Category</th>
+                <th scope="col" className="py-2.5 px-3">Billing</th>
+                <th scope="col" className="py-2.5 px-3">Monthly Equiv.</th>
+                <th scope="col" className="py-2.5 px-3">Credits</th>
+                <th scope="col" className="py-2.5 px-3">Renewal</th>
+                <th scope="col" className="py-2.5 px-3">Status</th>
+                <th scope="col" className="py-2.5 px-4 text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#eef0f6]">
@@ -630,8 +633,7 @@ export function AdminFinancePanel({ onNotify }: Props) {
                 </tr>
               )}
             </tbody>
-          </table>
-        </div>
+        </ScrollableTable>
       </div>
 
       {/* 2. MONTHLY BUDGETS & SPEND ALERTS */}
@@ -643,6 +645,7 @@ export function AdminFinancePanel({ onNotify }: Props) {
         </div>
         <form onSubmit={handleSaveBudget} className="p-4 border-b border-[#eef0f6] bg-[#fcfcfe] grid grid-cols-2 md:grid-cols-5 gap-2.5 text-xs">
           <select
+            aria-label="Budget category"
             value={budgetCat}
             onChange={(e) => setBudgetCat(e.target.value)}
             className="h-8 px-2 rounded-lg border border-[#dcdfe9] bg-white"
@@ -769,6 +772,7 @@ export function AdminFinancePanel({ onNotify }: Props) {
             className="h-8 px-2.5 rounded-lg border border-[#dcdfe9] bg-white"
           />
           <select
+            aria-label="Cost category"
             value={costCat}
             onChange={(e) => setCostCat(e.target.value)}
             className="h-8 px-2 rounded-lg border border-[#dcdfe9] bg-white"
@@ -812,17 +816,16 @@ export function AdminFinancePanel({ onNotify }: Props) {
           </button>
         </form>
 
-        <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse text-xs">
+        <ScrollableTable label="Financial records" className="w-full text-left border-collapse text-sm">
             <thead>
-              <tr className="border-b border-[#e4e6ef] text-[10.5px] font-matter-semi-mono uppercase text-tx-tertiary bg-[#fafbfe]">
-                <th className="py-2.5 px-4">Provider</th>
-                <th className="py-2.5 px-3">Category</th>
-                <th className="py-2.5 px-3">Scope</th>
-                <th className="py-2.5 px-3">Period</th>
-                <th className="py-2.5 px-3">Reference</th>
-                <th className="py-2.5 px-3">Amount (INR)</th>
-                <th className="py-2.5 px-4 text-right">Actions</th>
+              <tr className="border-b border-[#e4e6ef] text-xs text-tx-secondary bg-[#fafbfe]">
+                <th scope="col" className="py-2.5 px-4">Provider</th>
+                <th scope="col" className="py-2.5 px-3">Category</th>
+                <th scope="col" className="py-2.5 px-3">Scope</th>
+                <th scope="col" className="py-2.5 px-3">Period</th>
+                <th scope="col" className="py-2.5 px-3">Reference</th>
+                <th scope="col" className="py-2.5 px-3">Amount (INR)</th>
+                <th scope="col" className="py-2.5 px-4 text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#eef0f6]">
@@ -857,8 +860,7 @@ export function AdminFinancePanel({ onNotify }: Props) {
                 </tr>
               )}
             </tbody>
-          </table>
-        </div>
+        </ScrollableTable>
       </div>
     </div>
   );

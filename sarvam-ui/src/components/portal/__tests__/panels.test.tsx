@@ -1,7 +1,8 @@
-import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DashboardShell } from '../../DashboardShell';
+import { ClientSchedulePanel, isBookableSlot } from '../ClientSchedulePanel';
 import { RecoveryAndBiPanel } from '../RecoveryAndBiPanel';
 import { OrgSecurityPanel } from '../OrgSecurityPanel';
 import { AdminUnitEconomicsPanel } from '../AdminUnitEconomicsPanel';
@@ -13,6 +14,56 @@ import { operationsApi } from '../../../lib/operationsApi';
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+});
+
+it('never offers a booking shortcut when calendar availability failed to load', () => {
+  const retry = vi.fn();
+  render(
+    <MemoryRouter>
+      <ClientSchedulePanel
+        data={apiModule.createEmptyDashboard('test')}
+        visitNoun="Visits"
+        itemNoun="Property"
+        itemPlural="Properties"
+        filteredBookings={[]}
+        statusFilter="all"
+        projectFilter="all"
+        timelineDate="2027-01-04"
+        liveSlots={null}
+        slotsLoading={false}
+        actionBusy={false}
+        onStatusFilterChange={vi.fn()}
+        onProjectFilterChange={vi.fn()}
+        onTimelineDateChange={vi.fn()}
+        onRetrySlots={retry}
+        onEditBooking={vi.fn()}
+        onSelectCallTranscript={vi.fn()}
+        onBookingStatus={vi.fn()}
+        onDeleteBooking={vi.fn()}
+        onQuickBookSlot={vi.fn()}
+      />
+    </MemoryRouter>
+  );
+
+  expect(screen.getByRole('alert')).toHaveTextContent('We couldn’t load calendar availability.');
+  expect(screen.queryByRole('button', { name: /^Book at/i })).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+  expect(retry).toHaveBeenCalledOnce();
+});
+
+it('only offers future times marked available for booking by the calendar', () => {
+  const slot: apiModule.CalendarSlotItem = {
+    start_iso: '2027-01-04T09:00:00+05:30',
+    end_iso: '2027-01-04T09:30:00+05:30',
+    time_hhmm: '09:00',
+    label: '9:00 AM – 9:30 AM',
+    available: true,
+    reason: 'available',
+  };
+  const beforeStart = Date.parse('2027-01-04T03:29:00Z');
+  expect(isBookableSlot(slot, beforeStart)).toBe(true);
+  expect(isBookableSlot(slot, Date.parse('2027-01-04T03:30:00Z'))).toBe(false);
+  expect(isBookableSlot({ ...slot, available: false, reason: 'google_busy' }, beforeStart)).toBe(false);
 });
 
 describe('Portal Phase 14-21 Panels', () => {
@@ -259,7 +310,7 @@ describe('Portal Phase 14-21 Panels', () => {
     });
   });
 
-  it('hides Superadmin Console from regular client users in DashboardShell', async () => {
+  it('hides the platform admin link from regular workspace users', async () => {
     vi.spyOn(apiModule, 'apiFetch').mockResolvedValue({
       auth_mode: 'enforced',
       authenticated: true,
@@ -283,7 +334,7 @@ describe('Portal Phase 14-21 Panels', () => {
           clientId="careplus_clinic"
           workspaceName="CarePlus"
           workspaceSub="Hyderabad"
-          breadcrumbSection="CarePlus / Schedule"
+          sectionTitle="Schedule"
           navItems={[{ id: 'schedule', label: 'Schedule', iconKey: 'calendar' }]}
           activeNavId="schedule"
           onSelectNav={vi.fn()}
@@ -296,10 +347,10 @@ describe('Portal Phase 14-21 Panels', () => {
     await waitFor(() => {
       expect(screen.getByText('owner@clinic.in')).toBeInTheDocument();
     });
-    expect(screen.queryByText('Superadmin Console')).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Platform admin' })).not.toBeInTheDocument();
   });
 
-  it('keeps Superadmin Console hidden on Client Portal even when superadmin views a client dashboard', async () => {
+  it('links to platform admin when a superadmin views a client dashboard', async () => {
     vi.spyOn(apiModule, 'apiFetch').mockResolvedValue({
       auth_mode: 'enforced',
       authenticated: true,
@@ -323,7 +374,7 @@ describe('Portal Phase 14-21 Panels', () => {
           clientId="careplus_clinic"
           workspaceName="CarePlus"
           workspaceSub="Hyderabad"
-          breadcrumbSection="CarePlus / Schedule"
+          sectionTitle="Schedule"
           navItems={[{ id: 'schedule', label: 'Schedule', iconKey: 'calendar' }]}
           activeNavId="schedule"
           onSelectNav={vi.fn()}
@@ -336,7 +387,7 @@ describe('Portal Phase 14-21 Panels', () => {
     await waitFor(() => {
       expect(screen.getByText('admin@ireceptionist.in')).toBeInTheDocument();
     });
-    expect(screen.queryByText('Superadmin Console')).not.toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Platform admin' })).toHaveAttribute('href', '/admin');
   });
 
   it('renders API subscriptions, budget alerts, and finance ledger in AdminFinancePanel', async () => {

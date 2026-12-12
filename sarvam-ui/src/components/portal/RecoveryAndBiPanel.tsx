@@ -1,3 +1,4 @@
+import { ScrollableTable } from '../ui/ScrollableTable';
 import { useCallback, useEffect, useState } from 'react';
 import {
   ClientBiResponse,
@@ -284,16 +285,15 @@ export function RecoveryAndBiPanel({ clientId, onNotify }: Props) {
         {opps.length === 0 ? (
           <p className="text-xs text-tx-secondary">No opportunities queued. Click &ldquo;Scan Opportunities&rdquo; to evaluate recent calls, leads, bookings, and tickets.</p>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse text-xs">
+          <ScrollableTable label="Daily performance" className="w-full text-left border-collapse text-sm">
               <thead>
                 <tr className="border-b border-[#e4e6ef] text-tx-tertiary font-matter-semi-mono text-[10px] uppercase">
-                  <th className="py-2 pr-3">Event</th>
-                  <th className="py-2 pr-3">Customer</th>
-                  <th className="py-2 pr-3">Rule</th>
-                  <th className="py-2 pr-3">State</th>
-                  <th className="py-2 pr-3">Owner</th>
-                  <th className="py-2 text-right">Verify Outcome</th>
+                  <th scope="col" className="py-2 pr-3">Event</th>
+                  <th scope="col" className="py-2 pr-3">Customer</th>
+                  <th scope="col" className="py-2 pr-3">Rule</th>
+                  <th scope="col" className="py-2 pr-3">State</th>
+                  <th scope="col" className="py-2 pr-3">Owner</th>
+                  <th scope="col" className="py-2 text-right">Verify Outcome</th>
                 </tr>
               </thead>
               <tbody>
@@ -327,8 +327,7 @@ export function RecoveryAndBiPanel({ clientId, onNotify }: Props) {
                   </tr>
                 ))}
               </tbody>
-            </table>
-          </div>
+          </ScrollableTable>
         )}
       </div>
 
@@ -338,15 +337,14 @@ export function RecoveryAndBiPanel({ clientId, onNotify }: Props) {
         {workflows.length === 0 ? (
           <p className="text-xs text-tx-secondary">No workflow runs scheduled yet.</p>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse text-xs">
+          <ScrollableTable label="Lead conversion" className="w-full text-left border-collapse text-sm">
               <thead>
                 <tr className="border-b border-[#e4e6ef] text-tx-tertiary font-matter-semi-mono text-[10px] uppercase">
-                  <th className="py-2 pr-3">Workflow</th>
-                  <th className="py-2 pr-3">Tier</th>
-                  <th className="py-2 pr-3">State</th>
-                  <th className="py-2 pr-3">Attempts</th>
-                  <th className="py-2 text-right">Controls</th>
+                  <th scope="col" className="py-2 pr-3">Workflow</th>
+                  <th scope="col" className="py-2 pr-3">Tier</th>
+                  <th scope="col" className="py-2 pr-3">State</th>
+                  <th scope="col" className="py-2 pr-3">Attempts</th>
+                  <th scope="col" className="py-2 text-right">Controls</th>
                 </tr>
               </thead>
               <tbody>
@@ -403,8 +401,7 @@ export function RecoveryAndBiPanel({ clientId, onNotify }: Props) {
                   </tr>
                 ))}
               </tbody>
-            </table>
-          </div>
+          </ScrollableTable>
         )}
       </div>
     </div>

@@ -57,11 +57,14 @@ from ireceptionist.integrations.cashfree_client import (
     fetch_cashfree_order,
     is_cashfree_configured,
     is_direct_upi_configured,
-    render_gst_invoice_html,
-    render_gst_invoice_pdf,
     render_upi_qr_data_uri,
     resolve_cashfree_env,
     verify_cashfree_signature,
+)
+from ireceptionist.integrations.invoice_documents import (
+    build_invoice_document,
+    render_gst_invoice_html,
+    render_gst_invoice_pdf,
 )
 from ireceptionist.integrations.messaging import MessagingDispatcher
 from ireceptionist.settings import AppSettings, get_settings  # noqa: F401
@@ -787,22 +790,7 @@ def get_invoice_receipt(
         ).agency.name
     except ClientConfigNotFoundError:
         agency_name = inv.client_id
-    if format == "pdf":
-        pdf_bytes = render_gst_invoice_pdf(
-            invoice=inv,
-            subscription=sub,
-            agency_name=agency_name,
-            supplier_name=settings.supplier_legal_name,
-            supplier_gstin=settings.supplier_gstin,
-            supplier_state_code=settings.supplier_state_code,
-        )
-        safe_filename = inv.invoice_number.replace("/", "-") + ".pdf"
-        return Response(
-            content=pdf_bytes,
-            media_type="application/pdf",
-            headers={"Content-Disposition": f'attachment; filename="{safe_filename}"'},
-        )
-    html_body = render_gst_invoice_html(
+    document = build_invoice_document(
         invoice=inv,
         subscription=sub,
         agency_name=agency_name,
@@ -812,7 +800,15 @@ def get_invoice_receipt(
         upi_id=settings.merchant_upi_id.strip(),
         upi_payee_name=settings.merchant_upi_name.strip() or settings.supplier_legal_name,
     )
-    return HTMLResponse(content=html_body)
+    if format == "pdf":
+        pdf_bytes = render_gst_invoice_pdf(document)
+        safe_filename = inv.invoice_number.replace("/", "-") + ".pdf"
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={"Content-Disposition": f'attachment; filename="{safe_filename}"'},
+        )
+    return HTMLResponse(content=render_gst_invoice_html(document))
 
 
 class BillingSweepRequest(BaseModel):

@@ -1,0 +1,36 @@
+version: "1.0"
+client_id: ireceptionist_staging
+vertical: real_estate
+agency:
+  name: iReceptionist Staging
+  city: Test workspace
+  timezone: Asia/Kolkata
+  failover_agent_name: Staging coordinator
+  failover_agent_phone: ""
+voice_pipeline:
+  stt_provider: sarvam
+  stt_model: saaras:v4
+  stt_language: en-IN
+  llm_provider: sarvam
+  llm_model: sarvam-105b-conversations
+  tts_provider: sarvam
+  tts_model: bulbul:v4-flash
+  tts_voice: simran_en_sales
+  tts_language: en-IN
+qualification: {}
+inventory:
+  - project_id: staging-property
+    name: Staging test visit
+    asset_category: open_plots
+    locality: Test property
+    area_range_sqft: ""
+    price_band_inr: ""
+faqs: []
+integrations:
+  google_calendar_id: ""
+  google_credentials_file: ""
+  visit_duration_minutes: 30
+  slot_window_start_hour: 10
+  slot_window_end_hour: 18
+  whatsapp_enabled: true
+  sms_enabled: true

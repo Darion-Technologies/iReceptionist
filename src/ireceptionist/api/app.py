@@ -50,12 +50,15 @@ from ireceptionist.api.routes import (
     integrations_router,
     telephony_router,
 )
+from ireceptionist.api.routes.brochure_routes import router as brochure_router
 from ireceptionist.api.support_routes import router as support_router
 from ireceptionist.config import list_client_configs, sync_yaml_tenants_to_db
 from ireceptionist.integrations.google_oauth import (
     exchange_code_for_credentials as exchange_code_for_credentials,  # noqa: PLC0414
 )
 from ireceptionist.integrations.pg_pool import check_pg_health, close_all_pg_pools
+from ireceptionist.integrations.whatsapp_brochure import enabled as brochure_enabled
+from ireceptionist.integrations.whatsapp_brochure import run_brochure_worker
 from ireceptionist.observability import configure_logging, correlation_id_ctx
 from ireceptionist.settings import AppSettings, get_settings
 
@@ -218,15 +221,20 @@ def create_app() -> FastAPI:
                         _APP_LOGGER.exception("Periodic sweep failed")
 
             task = asyncio.create_task(_sweep_loop())
+        brochure_task = (
+            asyncio.create_task(run_brochure_worker(settings))
+            if settings.app_env != "test" and brochure_enabled(settings) else None
+        )
         try:
             yield
         finally:
-            if task is not None:
-                task.cancel()
-                try:
-                    await task
-                except asyncio.CancelledError:
-                    pass
+            for background_task in (task, brochure_task):
+                if background_task is not None:
+                    background_task.cancel()
+                    try:
+                        await background_task
+                    except asyncio.CancelledError:
+                        pass
             close_all_pg_pools()
 
     app = FastAPI(
@@ -355,6 +363,7 @@ def create_app() -> FastAPI:
     app.include_router(booking_router)
     app.include_router(integrations_router)
     app.include_router(crm_router)
+    app.include_router(brochure_router)
 
     @app.get("/livez")
     def livez() -> dict[str, str]:

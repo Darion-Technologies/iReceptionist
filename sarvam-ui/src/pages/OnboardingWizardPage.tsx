@@ -8,11 +8,11 @@ import { ClientTelephonyState, ClientWhatsAppState, integrationsApi } from '../l
 import { sanitizeNextPath } from '../lib/navigation';
 
 const STEP_TITLES = [
-  'Business & Hours',
-  'Voice & Languages',
-  'Projects & FAQs',
-  'Calendar & Alerts',
-  'Launch Checklist',
+  'Business hours',
+  'Voice & language',
+  'Catalog & FAQs',
+  'Calendar & alerts',
+  'Review setup',
 ];
 
 export function OnboardingWizardPage() {
@@ -22,6 +22,7 @@ export function OnboardingWizardPage() {
   const [searchParams] = useSearchParams();
   const [clientId, setClientId] = useState(searchParams.get('client_id') || '');
   const [step, setStep] = useState(0);
+  const [loadedConfig, setLoadedConfig] = useState<ClientConfig | null>(null);
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -72,14 +73,19 @@ export function OnboardingWizardPage() {
       navigate(`/verify-mobile?next=${nextEncoded}`);
       return;
     }
+    const request = new AbortController();
     const targetId = searchParams.get('client_id') || authMe.user?.default_client_id || '';
     if (!targetId) {
       setErrorMsg('No workspace found yet. Please create an account to initialize your workspace.');
       return;
     }
     setClientId(targetId);
-    apiFetch<ClientConfig>(`/api/v1/clients/${encodeURIComponent(targetId)}/config`)
+    setLoadedConfig(null);
+    setErrorMsg(null);
+    apiFetch<ClientConfig>(`/api/v1/clients/${encodeURIComponent(targetId)}/config`, { signal: request.signal })
       .then((cfg) => {
+        if (request.signal.aborted) return;
+        setLoadedConfig(cfg);
         setAgencyName(cfg.agency.name);
         setCity(cfg.agency.city);
         setVertical(cfg.vertical);
@@ -96,19 +102,16 @@ export function OnboardingWizardPage() {
         setEndHour(cfg.integrations.slot_window_end_hour);
         setWhatsappEnabled(cfg.integrations.whatsapp_enabled);
         setSmsEnabled(cfg.integrations.sms_enabled);
-        if (cfg.inventory[0]) {
-          setItemName(cfg.inventory[0].name);
-          setItemLocality(cfg.inventory[0].locality);
-          setItemPrice(cfg.inventory[0].price_band_inr);
-        }
-        if (cfg.faqs[0]) {
-          setFaqQuestion(cfg.faqs[0].question);
-          setFaqAnswer(cfg.faqs[0].answer);
-        }
+        setItemName(cfg.inventory[0]?.name ?? '');
+        setItemLocality(cfg.inventory[0]?.locality ?? '');
+        setItemPrice(cfg.inventory[0]?.price_band_inr ?? '');
+        setFaqQuestion(cfg.faqs[0]?.question ?? '');
+        setFaqAnswer(cfg.faqs[0]?.answer ?? '');
         Promise.all([
           integrationsApi.getClientTelephony(targetId).catch(() => null),
           integrationsApi.getClientWhatsApp(targetId).catch(() => null),
         ]).then(([telRes, waRes]) => {
+          if (request.signal.aborted) return;
           if (telRes) {
             setTelephonyState(telRes);
             if (telRes.available_pool[0]) {
@@ -119,15 +122,34 @@ export function OnboardingWizardPage() {
         });
       })
       .catch((err) => {
-        setErrorMsg(err instanceof Error ? err.message : 'Unable to load workspace settings.');
+        if (!request.signal.aborted) setErrorMsg(err instanceof Error ? err.message : 'Unable to load workspace settings.');
       });
+    return () => request.abort();
   }, [authLoading, authMe, location.pathname, location.search, navigate, searchParams]);
 
   const handleComplete = async () => {
+    if (!loadedConfig || loadedConfig.client_id !== clientId || saving) return;
+    if (!agencyName.trim()) {
+      setErrorMsg('Enter your business name before saving.');
+      setStep(0);
+      return;
+    }
+    if (endHour <= startHour) {
+      setErrorMsg('The calendar must close after it opens.');
+      setStep(3);
+      return;
+    }
     setSaving(true);
     setErrorMsg(null);
     try {
+      const [firstItem, ...remainingInventory] = loadedConfig.inventory;
+      const [firstFaq, ...remainingFaqs] = loadedConfig.faqs;
+      const originalItem = firstItem && [firstItem.name, firstItem.locality, firstItem.price_band_inr];
+      const itemChanged = !originalItem || [itemName, itemLocality, itemPrice].some((value, index) => value !== originalItem[index]);
+      const faqChanged = !firstFaq || faqQuestion !== firstFaq.question || faqAnswer !== firstFaq.answer;
       const payload = {
+        timezone: loadedConfig.agency.timezone,
+        agent_email: loadedConfig.agency.agent_email,
         agency_name: agencyName,
         city,
         vertical,
@@ -147,21 +169,22 @@ export function OnboardingWizardPage() {
         slot_window_end_hour: Number(endHour),
         whatsapp_enabled: whatsappEnabled,
         sms_enabled: smsEnabled,
-        inventory: itemName.trim()
+        inventory: itemChanged && itemName.trim()
           ? [
               {
-                project_id: `${clientId}-primary`,
+                project_id: firstItem?.project_id ?? `${clientId}-primary`,
                 name: itemName.trim(),
-                asset_category: vertical === 'clinic' ? 'consultation' : 'open_plots',
+                asset_category: firstItem?.asset_category ?? (vertical === 'clinic' ? 'consultation' : 'open_plots'),
                 locality: itemLocality.trim() || city,
-                area_range_sqft: vertical === 'clinic' ? '30 min slot' : '1800 - 3200 sq ft',
+                area_range_sqft: firstItem?.area_range_sqft ?? '',
                 price_band_inr: itemPrice.trim() || 'On request',
-                highlights: ['Verified listing', 'Instant calendar booking'],
+                highlights: firstItem?.highlights ?? [],
               },
+              ...remainingInventory,
             ]
           : [],
-        faqs: faqQuestion.trim() && faqAnswer.trim()
-          ? [{ question: faqQuestion.trim(), answer: faqAnswer.trim() }]
+        faqs: faqChanged && faqQuestion.trim() && faqAnswer.trim()
+          ? [{ question: faqQuestion.trim(), answer: faqAnswer.trim() }, ...remainingFaqs]
           : [],
       };
       const res = await apiFetch<{ redirect_to: string }>(
@@ -181,39 +204,22 @@ export function OnboardingWizardPage() {
 
   return (
     <PortalShell
-      badge={`Guided Workspace Setup · ${clientId}`}
-      title={`Set up ${agencyName}`}
-      subtitle="Configure your greeting, catalog, hours, and calendar rules in five quick steps."
-      rightSlot={
-        <div className="flex flex-wrap items-center gap-2">
-          <Link
-            to={clientId ? `/agent-builder/${encodeURIComponent(clientId)}` : '/agent-builder'}
-            className="h-9 px-4 rounded-xl bg-sr-indigo-700 hover:bg-sr-indigo-800 flex items-center text-xs font-medium text-white"
-          >
-            Prompt-to-Agent Studio →
-          </Link>
-          <Link
-            to={`/client/${clientId}`}
-            className="h-9 px-4 rounded-xl border border-[#dcdfe9] bg-white flex items-center text-xs font-medium text-tx hover:bg-[#f4f5f8]"
-          >
-            Skip to Portal →
-          </Link>
-        </div>
-      }
+      title={agencyName ? `Set up ${agencyName}` : 'Set up your workspace'}
+      subtitle="Set your business hours, voice, and booking preferences."
+      rightSlot={clientId && (
+        <Link to={`/client/${encodeURIComponent(clientId)}`} className="action-link action-link-secondary text-sm">
+          Open workspace
+        </Link>
+      )}
     >
-      <div className="max-w-3xl mx-auto space-y-5">
-        <div className="rounded-2xl border border-sr-indigo-200 bg-sr-indigo-50/60 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
-          <div>
-            <span className="font-semibold text-sr-indigo-950">Want fully autonomous 1-prompt setup?</span>
-            <span className="text-sr-indigo-900/80 ml-1.5">
-              Describe your business once and let AI plan, configure, verify, and launch your agent automatically.
-            </span>
-          </div>
+      <div className="max-w-4xl space-y-5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="text-sm font-semibold" role="status">Step {step + 1} of {STEP_TITLES.length}</p>
           <Link
             to={clientId ? `/agent-builder/${encodeURIComponent(clientId)}` : '/agent-builder'}
-            className="shrink-0 font-semibold text-sr-indigo-800 hover:underline"
+            className="site-nav-link font-medium text-sr-indigo-800 underline"
           >
-            Open Prompt-to-Agent →
+            Use Agent Studio
           </Link>
         </div>
         {/* Progress Stepper */}
@@ -222,51 +228,49 @@ export function OnboardingWizardPage() {
             <button
               key={label}
               type="button"
+              aria-current={step === idx ? 'step' : undefined}
               onClick={() => setStep(idx)}
-              className={`p-2.5 rounded-xl border text-left text-xs transition-all cursor-pointer ${
+              className={`min-h-11 p-2.5 rounded-lg border text-left text-sm transition-all cursor-pointer ${
                 step === idx
                   ? 'border-sr-indigo-500 bg-sr-indigo-50/70 text-sr-indigo-900 font-semibold'
-                  : idx < step
-                  ? 'border-emerald-200 bg-emerald-50/50 text-emerald-800'
-                  : 'border-[#e4e6ef] bg-white text-tx-secondary'
+                  : 'border-portal-border bg-white text-tx-secondary'
               }`}
             >
-              <div className="text-[10px] font-matter-semi-mono uppercase">Step {idx + 1}</div>
-              <div className="truncate">{label}</div>
+              <div>{label}</div>
             </button>
           ))}
         </div>
 
         {errorMsg && <ErrorBanner message={errorMsg} onDismiss={() => setErrorMsg(null)} />}
 
-        <div className="rounded-2xl border border-[#e4e6ef] bg-white p-6 space-y-4 text-xs">
+        <div className="app-panel space-y-4 text-sm">
           {step === 0 && (
             <div className="space-y-4">
               <h2 className="font-matter font-semibold text-base text-tx">Business Details &amp; Coordinator</h2>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block font-medium text-tx mb-1">Business Name</label>
-                  <input value={agencyName} onChange={(e) => setAgencyName(e.target.value)} className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9]" />
+                  <label htmlFor="setup-agencyName" className="block font-medium text-tx mb-1">Business Name</label>
+                  <input id="setup-agencyName" value={agencyName} onChange={(e) => setAgencyName(e.target.value)} className="w-full min-h-11 px-3 rounded-lg border border-form-control bg-white text-base" />
                 </div>
                 <div>
-                  <label className="block font-medium text-tx mb-1">City</label>
-                  <input value={city} onChange={(e) => setCity(e.target.value)} className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9]" />
+                  <label htmlFor="setup-city" className="block font-medium text-tx mb-1">City</label>
+                  <input id="setup-city" value={city} onChange={(e) => setCity(e.target.value)} className="w-full min-h-11 px-3 rounded-lg border border-form-control bg-white text-base" />
                 </div>
                 <div>
-                  <label className="block font-medium text-tx mb-1">Weekday Hours</label>
-                  <input value={weekdays} onChange={(e) => setWeekdays(e.target.value)} className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9]" />
+                  <label htmlFor="setup-weekdays" className="block font-medium text-tx mb-1">Weekday Hours</label>
+                  <input id="setup-weekdays" value={weekdays} onChange={(e) => setWeekdays(e.target.value)} className="w-full min-h-11 px-3 rounded-lg border border-form-control bg-white text-base" />
                 </div>
                 <div>
-                  <label className="block font-medium text-tx mb-1">Weekend Hours</label>
-                  <input value={weekends} onChange={(e) => setWeekends(e.target.value)} className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9]" />
+                  <label htmlFor="setup-weekends" className="block font-medium text-tx mb-1">Weekend Hours</label>
+                  <input id="setup-weekends" value={weekends} onChange={(e) => setWeekends(e.target.value)} className="w-full min-h-11 px-3 rounded-lg border border-form-control bg-white text-base" />
                 </div>
                 <div>
-                  <label className="block font-medium text-tx mb-1">Escalation Contact Name</label>
-                  <input value={rmName} onChange={(e) => setRmName(e.target.value)} className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9]" />
+                  <label htmlFor="setup-rmName" className="block font-medium text-tx mb-1">Escalation Contact Name</label>
+                  <input id="setup-rmName" value={rmName} onChange={(e) => setRmName(e.target.value)} className="w-full min-h-11 px-3 rounded-lg border border-form-control bg-white text-base" />
                 </div>
                 <div>
-                  <label className="block font-medium text-tx mb-1">Escalation Contact Phone</label>
-                  <input value={rmPhone} onChange={(e) => setRmPhone(e.target.value)} className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9]" />
+                  <label htmlFor="setup-rmPhone" className="block font-medium text-tx mb-1">Escalation Contact Phone</label>
+                  <input id="setup-rmPhone" value={rmPhone} onChange={(e) => setRmPhone(e.target.value)} className="w-full min-h-11 px-3 rounded-lg border border-form-control bg-white text-base" />
                 </div>
               </div>
             </div>
@@ -277,16 +281,16 @@ export function OnboardingWizardPage() {
               <h2 className="font-matter font-semibold text-base text-tx">Receptionist Voice &amp; Language</h2>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block font-medium text-tx mb-1">Primary Language</label>
-                  <select value={language} onChange={(e) => setLanguage(e.target.value)} className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9] bg-white">
+                  <label htmlFor="setup-language" className="block font-medium text-tx mb-1">Primary Language</label>
+                  <select id="setup-language" value={language} onChange={(e) => setLanguage(e.target.value)} className="w-full min-h-11 px-3 rounded-lg border border-form-control bg-white text-base">
                     <option value="en-IN">Indian English (en-IN) — with Telugu &amp; Hindi switch</option>
                     <option value="te-IN">Telugu Primary (te-IN)</option>
                     <option value="hi-IN">Hindi Primary (hi-IN)</option>
                   </select>
                 </div>
                 <div>
-                  <label className="block font-medium text-tx mb-1">Voice Persona</label>
-                  <select value={voice} onChange={(e) => setVoice(e.target.value)} className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9] bg-white">
+                  <label htmlFor="setup-voice" className="block font-medium text-tx mb-1">Voice Persona</label>
+                  <select id="setup-voice" value={voice} onChange={(e) => setVoice(e.target.value)} className="w-full min-h-11 px-3 rounded-lg border border-form-control bg-white text-base">
                     <option value="priya">Kavya / Priya (Warm &amp; Clear)</option>
                     <option value="simran">Simran (Professional Desk)</option>
                   </select>
@@ -300,26 +304,26 @@ export function OnboardingWizardPage() {
               <h2 className="font-matter font-semibold text-base text-tx">Featured Listing / Service &amp; Top FAQ</h2>
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
-                  <label className="block font-medium text-tx mb-1">Primary Project / Service</label>
-                  <input value={itemName} onChange={(e) => setItemName(e.target.value)} className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9]" />
+                  <label htmlFor="setup-itemName" className="block font-medium text-tx mb-1">Primary Project / Service</label>
+                  <input id="setup-itemName" value={itemName} onChange={(e) => setItemName(e.target.value)} className="w-full min-h-11 px-3 rounded-lg border border-form-control bg-white text-base" />
                 </div>
                 <div>
-                  <label className="block font-medium text-tx mb-1">Locality / Branch</label>
-                  <input value={itemLocality} onChange={(e) => setItemLocality(e.target.value)} className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9]" />
+                  <label htmlFor="setup-itemLocality" className="block font-medium text-tx mb-1">Locality / Branch</label>
+                  <input id="setup-itemLocality" value={itemLocality} onChange={(e) => setItemLocality(e.target.value)} className="w-full min-h-11 px-3 rounded-lg border border-form-control bg-white text-base" />
                 </div>
                 <div>
-                  <label className="block font-medium text-tx mb-1">Price / Fee Band</label>
-                  <input value={itemPrice} onChange={(e) => setItemPrice(e.target.value)} className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9]" />
+                  <label htmlFor="setup-itemPrice" className="block font-medium text-tx mb-1">Price / Fee Band</label>
+                  <input id="setup-itemPrice" value={itemPrice} onChange={(e) => setItemPrice(e.target.value)} className="w-full min-h-11 px-3 rounded-lg border border-form-control bg-white text-base" />
                 </div>
               </div>
               <div className="space-y-2 pt-2 border-t border-[#eef0f6]">
                 <div>
-                  <label className="block font-medium text-tx mb-1">Top Caller Question</label>
-                  <input value={faqQuestion} onChange={(e) => setFaqQuestion(e.target.value)} className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9]" />
+                  <label htmlFor="setup-faqQuestion" className="block font-medium text-tx mb-1">Top Caller Question</label>
+                  <input id="setup-faqQuestion" value={faqQuestion} onChange={(e) => setFaqQuestion(e.target.value)} className="w-full min-h-11 px-3 rounded-lg border border-form-control bg-white text-base" />
                 </div>
                 <div>
-                  <label className="block font-medium text-tx mb-1">Approved Receptionist Answer</label>
-                  <textarea value={faqAnswer} onChange={(e) => setFaqAnswer(e.target.value)} rows={2} className="w-full p-2.5 rounded-lg border border-[#dcdfe9]" />
+                  <label htmlFor="setup-faqAnswer" className="block font-medium text-tx mb-1">Approved Receptionist Answer</label>
+                  <textarea id="setup-faqAnswer" value={faqAnswer} onChange={(e) => setFaqAnswer(e.target.value)} rows={2} className="w-full p-2.5 rounded-lg border border-[#dcdfe9]" />
                 </div>
               </div>
             </div>
@@ -330,26 +334,26 @@ export function OnboardingWizardPage() {
               <h2 className="font-matter font-semibold text-base text-tx">Qualification, Visit Hours &amp; Notifications</h2>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block font-medium text-tx mb-1">Minimum Budget (₹ INR, 0 for any)</label>
-                  <input type="number" min={0} value={minBudget} onChange={(e) => setMinBudget(Number(e.target.value))} className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9]" />
+                  <label htmlFor="setup-minBudget" className="block font-medium text-tx mb-1">Minimum Budget (₹ INR, 0 for any)</label>
+                  <input type="number" min={0} id="setup-minBudget" value={minBudget} onChange={(e) => setMinBudget(Number(e.target.value))} className="w-full min-h-11 px-3 rounded-lg border border-form-control bg-white text-base" />
                 </div>
                 <div>
-                  <label className="block font-medium text-tx mb-1">Target Localities (comma-separated)</label>
-                  <input value={localitiesCsv} onChange={(e) => setLocalitiesCsv(e.target.value)} className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9]" />
+                  <label htmlFor="setup-localitiesCsv" className="block font-medium text-tx mb-1">Target Localities (comma-separated)</label>
+                  <input id="setup-localitiesCsv" value={localitiesCsv} onChange={(e) => setLocalitiesCsv(e.target.value)} className="w-full min-h-11 px-3 rounded-lg border border-form-control bg-white text-base" />
                 </div>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
                 <div>
-                  <label className="block font-medium text-tx mb-1">Visit Duration (mins)</label>
-                  <input type="number" min={15} max={180} step={15} value={durationMins} onChange={(e) => setDurationMins(Number(e.target.value))} className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9]" />
+                  <label htmlFor="setup-durationMins" className="block font-medium text-tx mb-1">Visit Duration (mins)</label>
+                  <input type="number" min={15} max={180} step={15} id="setup-durationMins" value={durationMins} onChange={(e) => setDurationMins(Number(e.target.value))} className="w-full min-h-11 px-3 rounded-lg border border-form-control bg-white text-base" />
                 </div>
                 <div>
-                  <label className="block font-medium text-tx mb-1">Opening Hour (0–23)</label>
-                  <input type="number" min={0} max={22} value={startHour} onChange={(e) => setStartHour(Number(e.target.value))} className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9]" />
+                  <label htmlFor="setup-startHour" className="block font-medium text-tx mb-1">Opening Hour (0–23)</label>
+                  <input type="number" min={0} max={22} id="setup-startHour" value={startHour} onChange={(e) => setStartHour(Number(e.target.value))} className="w-full min-h-11 px-3 rounded-lg border border-form-control bg-white text-base" />
                 </div>
                 <div>
-                  <label className="block font-medium text-tx mb-1">Closing Hour (1–24)</label>
-                  <input type="number" min={1} max={24} value={endHour} onChange={(e) => setEndHour(Number(e.target.value))} className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9]" />
+                  <label htmlFor="setup-endHour" className="block font-medium text-tx mb-1">Closing Hour (1–24)</label>
+                  <input type="number" min={1} max={24} id="setup-endHour" value={endHour} onChange={(e) => setEndHour(Number(e.target.value))} className="w-full min-h-11 px-3 rounded-lg border border-form-control bg-white text-base" />
                 </div>
               </div>
               <div className="flex flex-wrap gap-4 pt-1">
@@ -367,22 +371,22 @@ export function OnboardingWizardPage() {
 
           {step === 4 && (
             <div className="space-y-4">
-              <h2 className="font-matter font-semibold text-base text-tx">Ready to Launch {agencyName}</h2>
+              <h2 className="font-matter font-semibold text-base text-tx">Review your setup</h2>
               <div className="rounded-xl border border-[#e4e6ef] bg-[#fafbfe] p-4 space-y-2 text-tx-secondary">
-                <p>✓ <strong>Business:</strong> {agencyName} ({city}) · RM: {rmName}</p>
-                <p>✓ <strong>Visit Windows:</strong> {durationMins} min slots from {startHour}:00 to {endHour}:00</p>
-                <p>✓ <strong>Featured Listing:</strong> {itemName || 'Default catalog'}</p>
-                <p>✓ <strong>Next step inside Portal:</strong> Click <strong>Sign in with Google</strong> under <strong>Calendar Sync</strong> to connect your team calendar.</p>
+                <p><strong>Business:</strong> {agencyName} ({city}) · Coordinator: {rmName}</p>
+                <p><strong>Visit Windows:</strong> {durationMins} min slots from {startHour}:00 to {endHour}:00</p>
+                <p><strong>Featured Listing:</strong> {itemName || 'Default catalog'}</p>
+                <p><strong>Next step inside Portal:</strong> Click <strong>Sign in with Google</strong> under <strong>Calendar</strong> to connect your team calendar.</p>
               </div>
 
               {/* Instant Go-Live: AI Phone Number & WhatsApp */}
               <div className="rounded-xl border border-[#e4e6ef] bg-white p-4 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <h3 className="font-matter font-semibold text-sm text-tx">
-                    Instant Phone Line &amp; WhatsApp
+                    Phone and WhatsApp
                   </h3>
-                  <span className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200 font-matter-semi-mono text-[10px] uppercase">
-                    WhatsApp {waState?.platform_shared_ready ? 'Ready (Platform Verified)' : 'Configured'}
+                  <span className="text-sm text-tx-secondary">
+                    {waState?.platform_shared_ready ? 'Shared WhatsApp sender available' : 'Shared WhatsApp sender unavailable'}
                   </span>
                 </div>
 
@@ -395,7 +399,7 @@ export function OnboardingWizardPage() {
                 {telephonyState?.primary_did ? (
                   <div className="rounded-lg border border-emerald-200 bg-emerald-50/60 p-3 space-y-1.5 text-xs">
                     <p className="text-emerald-950">
-                      <strong>Active AI Number:</strong>{' '}
+                      <strong>Assigned phone number:</strong>{' '}
                       <span className="font-mono font-semibold">{telephonyState.primary_did}</span>
                     </p>
                     {telephonyState.forwarding_codes.unconditional && (
@@ -479,7 +483,7 @@ export function OnboardingWizardPage() {
                       }}
                       className="h-8 px-3 rounded-lg border border-[#dcdfe9] bg-white hover:bg-[#f4f5f8] text-xs font-medium text-tx cursor-pointer"
                     >
-                      Send Sample WhatsApp
+                      Send a test WhatsApp message
                     </button>
                   </div>
                 )}
@@ -487,31 +491,31 @@ export function OnboardingWizardPage() {
             </div>
           )}
 
-          <div className="pt-4 border-t border-[#eef0f6] flex items-center justify-between">
+          <div className="pt-4 border-t border-portal-border flex flex-wrap items-center justify-between gap-2">
             <button
               type="button"
               disabled={step === 0}
               onClick={() => setStep((s) => Math.max(0, s - 1))}
-              className="h-9 px-4 rounded-lg border border-[#dcdfe9] disabled:opacity-40 text-tx-secondary cursor-pointer"
+              className="min-h-11 px-4 rounded-lg border border-[#dcdfe9] disabled:opacity-40 text-tx-secondary cursor-pointer"
             >
-              ← Previous
+              Previous
             </button>
             {step < STEP_TITLES.length - 1 ? (
               <button
                 type="button"
                 onClick={() => setStep((s) => Math.min(STEP_TITLES.length - 1, s + 1))}
-                className="h-9 px-4 rounded-lg bg-sr-indigo-700 hover:bg-sr-indigo-800 text-white font-medium cursor-pointer"
+                className="min-h-11 px-4 rounded-lg bg-sr-indigo-700 hover:bg-sr-indigo-800 text-white font-medium cursor-pointer"
               >
-                Continue →
+                Continue
               </button>
             ) : (
               <button
                 type="button"
-                disabled={saving}
+                disabled={saving || !loadedConfig || loadedConfig.client_id !== clientId}
                 onClick={handleComplete}
-                className="h-9 px-5 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white font-semibold cursor-pointer"
+                className="min-h-11 px-5 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white font-semibold cursor-pointer"
               >
-                {saving ? 'Saving Workspace…' : 'Launch Receptionist & Open Portal →'}
+                {saving ? 'Saving…' : 'Save setup'}
               </button>
             )}
           </div>

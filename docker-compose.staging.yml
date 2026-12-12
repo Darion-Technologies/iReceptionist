@@ -1,0 +1,60 @@
+name: ireceptionist-staging
+
+x-app: &app
+  image: ireceptionist-staging-app:local
+  build: .
+  env_file:
+    - ./secrets/staging/staging.env
+  environment:
+    APP_ENV: staging
+    AUTH_MODE: enforced
+    ACTIVE_CLIENT_ID: ireceptionist_staging
+    CLIENT_CONFIGS_DIR: /app/staging-clients
+    PUBLIC_BASE_URL: http://localhost:8417
+    GOOGLE_TOKENS_DIR: /app/secrets/google_oauth
+    LIVEKIT_NUM_IDLE_PROCESSES: "0"
+    DATABASE_URL: postgresql://staging:${STAGING_DB_PASSWORD:?Set STAGING_DB_PASSWORD in the Compose environment}@database:5432/ireceptionist_staging?sslmode=disable
+  volumes:
+    - ./deploy/staging/clients:/app/staging-clients:ro
+    - ./secrets/staging/provider:/run/ireceptionist/provider:ro
+    - calendar_tokens:/app/secrets/google_oauth
+  depends_on:
+    database:
+      condition: service_healthy
+
+services:
+  database:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ireceptionist_staging
+      POSTGRES_USER: staging
+      POSTGRES_PASSWORD: ${STAGING_DB_PASSWORD:?Set STAGING_DB_PASSWORD in the Compose environment}
+    volumes:
+      - staging_postgres:/var/lib/postgresql/data
+      - ./migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "staging", "-d", "ireceptionist_staging"]
+      interval: 5s
+      timeout: 4s
+      retries: 24
+
+  api:
+    <<: *app
+    ports:
+      - "127.0.0.1:8417:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/readyz')"]
+      interval: 5s
+      timeout: 4s
+      retries: 24
+
+  voice-worker:
+    <<: *app
+    profiles: ["voice"]
+    command: ["python", "-m", "ireceptionist.agent.voice_agent", "start"]
+    healthcheck:
+      disable: true
+
+volumes:
+  staging_postgres:
+  calendar_tokens:

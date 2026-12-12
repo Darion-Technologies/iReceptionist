@@ -55,6 +55,7 @@ from ireceptionist.integrations.google_oauth import (
     save_client_oauth_credentials,
     verify_signed_state_with_pkce,
 )
+from ireceptionist.integrations.messaging import visit_reference
 from ireceptionist.settings import AppSettings
 
 router = APIRouter()
@@ -121,6 +122,7 @@ def enrich_bookings(
     enriched: list[dict[str, Any]] = []
     for booking in bookings:
         item = asdict(booking)
+        item["visit_id"] = visit_reference(booking.id)
         lead = leads_by_id.get(booking.lead_id) if booking.lead_id else None
         session = (
             sessions_by_id.get(booking.call_session_id)
@@ -319,6 +321,8 @@ async def create_manual_booking(
         webhook_url=config.integrations.notification_webhook_url,
         whatsapp_enabled=config.integrations.whatsapp_enabled,
         sms_enabled=config.integrations.sms_enabled,
+        booking_id=booking.id,
+        confirmation_status=final_status,
     )
     booking = storage.update_booking_details(
         booking.id,

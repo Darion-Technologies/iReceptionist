@@ -20,7 +20,9 @@ _SECRET_KV_RE = re.compile(
     r"exotel[-_]?api[-_]?token|msg91[-_]?auth[-_]?key|token)\s*[:=]\s*[\"']?)"
     r"([^\s,\"';&]+)"
 )
-_QUERY_TOKEN_RE = re.compile(r"(?i)([?&](?:token|authkey|api_key|secret)=)([^&\s]+)")
+_QUERY_TOKEN_RE = re.compile(
+    r"(?i)([?&](?:token|authkey|api_key|secret|client_secret|input_token|code|appsecret_proof)=)([^&\s]+)"
+)
 
 
 def redact_sensitive_text(text: str) -> str:

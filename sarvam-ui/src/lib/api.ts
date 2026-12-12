@@ -1,6 +1,6 @@
 export type VerticalType = 'real_estate' | 'clinic' | 'service_firm';
 export type QualificationStatus = 'qualified' | 'nurture' | 'unqualified';
-export type BookingConfirmationStatus = 'confirmed' | 'completed' | 'cancelled' | 'rescheduled';
+export type BookingConfirmationStatus = 'confirmed' | 'completed' | 'cancelled' | 'rescheduled' | 'reconciliation_required';
 
 export interface PropertyListing {
   project_id: string;
@@ -70,6 +70,7 @@ export interface EnrichedBooking {
   scheduled_end: string;
   calendar_event_id: string;
   confirmation_status: BookingConfirmationStatus;
+  visit_id?: string;
   whatsapp_dispatched: boolean;
   sms_dispatched: boolean;
   prospect_name: string;
@@ -93,6 +94,7 @@ export interface LeadRecord {
   acquisition_timeline: string;
   qualification_status: QualificationStatus;
   qualification_notes: string;
+  whatsapp_brochure_status?: string;
   created_at?: string;
 }
 
@@ -355,12 +357,25 @@ export interface InvoiceItem {
   created_at: string;
 }
 
+export type BillingPlanCode = 'pilot' | 'starter' | 'growth' | 'enterprise';
+export type BillingCycle = 'monthly' | 'annual';
+
+export interface BillingPlan {
+  name: string;
+  monthly_price_inr: number;
+  annual_monthly_inr: number;
+  included_voice_minutes: number;
+  included_notifications: number;
+  included_dids: number;
+  overage_rate_inr: number;
+}
+
 export interface ClientUsageSummary {
   client_id: string;
   subscription: {
-    plan_code: 'pilot' | 'starter' | 'growth' | 'enterprise';
+    plan_code: BillingPlanCode;
     plan_name: string;
-    billing_cycle: 'monthly' | 'annual';
+    billing_cycle: BillingCycle;
     status: string;
     monthly_price_inr: number;
     overage_rate_inr: number;
@@ -387,6 +402,7 @@ export interface ClientUsageSummary {
     quota_alert: 'ok' | 'warning_80' | 'overage_active' | 'failover_cap_reached';
     should_failover: boolean;
   };
+  plan_catalog?: Record<BillingPlanCode, BillingPlan>;
   recent_events: UsageEventItem[];
 }
 

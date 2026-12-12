@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import time
 from typing import Any, Literal
+from uuid import UUID
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
@@ -31,6 +33,7 @@ from ireceptionist.config import (
     save_client_config,
     validate_unique_did,
 )
+from ireceptionist.integrations.brochure_storage import BrochureStorage
 from ireceptionist.integrations.calendar import CalendarService
 from ireceptionist.integrations.crypto import CredentialEncryptionError, encrypt_secret
 from ireceptionist.integrations.google_oauth import (
@@ -47,6 +50,7 @@ from ireceptionist.integrations.registry import (
     persist_env_updates,
     test_provider_connection,
 )
+from ireceptionist.integrations.whatsapp_brochure import enabled as brochure_enabled
 from ireceptionist.integrations.whatsapp_provisioning import (
     STANDARD_META_TEMPLATES,
     bootstrap_meta_templates,
@@ -791,9 +795,14 @@ async def whatsapp_status_webhook(
 
     updated = 0
     opt_outs = 0
+    brochures = BrochureStorage(settings.database_url) if brochure_enabled(settings) else None
+    if not isinstance(payload, dict):
+        return {"ok": True, "updated": 0, "opt_outs": 0}
     for entry in payload.get("entry") or []:
         for change in entry.get("changes") or []:
             value = change.get("value") or {}
+            waba_id = str(entry.get("id") or "")
+            phone_id = str((value.get("metadata") or {}).get("phone_number_id") or "")
             for st in value.get("statuses") or []:
                 msg_id = str(st.get("id") or "").strip()
                 raw_status = str(st.get("status") or "").strip().lower()
@@ -803,6 +812,22 @@ async def whatsapp_status_webhook(
                 err_txt = ""
                 if errs and isinstance(errs[0], dict):
                     err_txt = str(errs[0].get("title") or errs[0].get("message") or "")
+                if brochures and msg_id and waba_id and phone_id:
+                    try:
+                        job_id = str(UUID(str(st.get("biz_opaque_callback_data", ""))))
+                    except ValueError:
+                        job_id = None
+                    try:
+                        receipt_time = int(st.get("timestamp") or 0)
+                    except (TypeError, ValueError):
+                        receipt_time = 0
+                    error_code = errs[0].get("code") if errs and isinstance(errs[0], dict) else None
+                    if await asyncio.to_thread(
+                        brochures.receipt, waba_id, phone_id, msg_id, job_id, raw_status,
+                        receipt_time, str(error_code) if isinstance(error_code, int) else "",
+                    ):
+                        updated += 1
+                        continue
                 if whatsapp_store.update_message_status(msg_id, raw_status, error_detail=err_txt):
                     updated += 1
 
@@ -810,7 +835,15 @@ async def whatsapp_status_webhook(
                 sender = str(msg.get("from") or "").strip()
                 text_body = str(((msg.get("text") or {}).get("body")) or "").strip().upper()
                 if sender and text_body in {"STOP", "UNSUBSCRIBE", "STOP ALL"}:
-                    # Scope opt-out to matching tenant logs if found, or '*' fallback
-                    whatsapp_store.set_opt_out("*", sender, opted_out=True, reason="whatsapp_stop")
+                    opt_out_tenant = "*"
+                    if brochures and phone_id and waba_id:
+                        owners = await asyncio.to_thread(brochures.execute, "*", """
+                            SELECT client_id FROM tenant_whatsapp_brochures
+                             WHERE waba_id = %s AND phone_number_id = %s
+                            """, (waba_id, phone_id))
+                        if owners:
+                            opt_out_tenant = owners[0]["client_id"]
+                    await asyncio.to_thread(whatsapp_store.set_opt_out, opt_out_tenant, sender,
+                                            opted_out=True, reason="whatsapp_stop")
                     opt_outs += 1
     return {"ok": True, "updated": updated, "opt_outs": opt_outs}

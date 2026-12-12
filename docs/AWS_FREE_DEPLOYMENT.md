@@ -150,7 +150,7 @@ GOOGLE_OAUTH_CLIENT_SECRET=...
 
 # Payments: Option A — Direct UPI QR (0% Fee, Zero KYC)
 MERCHANT_UPI_ID=yourname@okaxis
-MERCHANT_UPI_NAME=Darion Group Technologies
+MERCHANT_UPI_NAME=Darion Technologies
 MERCHANT_ALERT_PHONE=+9198XXXXXXXX
 
 # Payments: Option B — Cashfree Payment Gateway (Optional if using Direct UPI above)
@@ -158,7 +158,7 @@ MERCHANT_ALERT_PHONE=+9198XXXXXXXX
 # CASHFREE_SECRET_KEY=...
 # CASHFREE_ENV=production
 # CASHFREE_API_VERSION=2026-01-01
-SUPPLIER_LEGAL_NAME=Darion Group Technologies Pvt Ltd
+SUPPLIER_LEGAL_NAME=Darion Technologies
 SUPPLIER_GSTIN=36XXXXXXXXXXXXX
 SUPPLIER_STATE_CODE=36
 

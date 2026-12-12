@@ -27,6 +27,7 @@ from ireceptionist.integrations import (
     SimulatedCalendarError,
 )
 from ireceptionist.integrations.billing_storage import BillingStorage
+from ireceptionist.integrations.messaging import visit_reference
 from ireceptionist.integrations.storage import QualificationStatus, is_placeholder_value
 from ireceptionist.knowledge import KnowledgeStorage
 from ireceptionist.settings import AppSettings
@@ -40,6 +41,7 @@ class CallContextState:
     caller_phone: str = ""
     caller_name: str = ""
     last_lead_id: str | None = None
+    brochure_lead_id: str | None = None
     hangup_requested: bool = False
     hangup_reason: str = ""
 
@@ -173,6 +175,7 @@ class ReceptionistToolset:
             asset_category: str = "",
             acquisition_timeline: str = "",
             notes: str = "",
+            whatsapp_brochure_opt_in: bool = False,
         ) -> str:
             """Record or update prospect qualification details in the CRM/database.
 
@@ -185,6 +188,8 @@ class ReceptionistToolset:
                 asset_category: Property type such as open_plots, gated_villas, or high_rise_apartments.
                 acquisition_timeline: Timeline such as immediate_0_3_months or short_term_3_6_months.
                 notes: Additional context from the conversation.
+                whatsapp_brochure_opt_in: True only if the caller explicitly agreed to receive
+                    this business's brochure on WhatsApp at the recorded phone number.
             """
             locations = preferred_locations or []
             raw_phone = "" if is_placeholder_value(caller_phone) else caller_phone.strip()
@@ -219,6 +224,7 @@ class ReceptionistToolset:
                 call_session_id=state.call_session_id,
             )
             state.last_lead_id = lead.id
+            state.brochure_lead_id = lead.id if whatsapp_brochure_opt_in else None
 
             return json.dumps(
                 {
@@ -406,6 +412,8 @@ class ReceptionistToolset:
                 webhook_url=config.integrations.notification_webhook_url,
                 whatsapp_enabled=config.integrations.whatsapp_enabled,
                 sms_enabled=config.integrations.sms_enabled,
+                booking_id=booking.id,
+                confirmation_status=final_status,
             )
 
             booking = storage.update_booking_details(
@@ -428,13 +436,14 @@ class ReceptionistToolset:
             return json.dumps(
                 {
                     "booking_id": booking.id,
+                    "visit_id": visit_reference(booking.id),
                     "confirmation_status": final_status,
                     "calendar_event_id": cal_event_id,
                     "project_name": project_name,
                     "visit_time": visit_time_display,
                     "whatsapp_dispatched": report.whatsapp_sent,
                     "sms_dispatched": report.sms_sent,
-                    "instruction": "Confirm only project_name and visit_time politely. Do NOT read booking_id or UUID codes aloud.",
+                    "instruction": "Confirm only project_name and visit_time politely. Do NOT read booking_id, visit_id or UUID codes aloud; tell the caller the visit ID is sent on WhatsApp/SMS.",
                 }
             )
 

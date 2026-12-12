@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { PortalShell } from '../components/PortalShell';
+import { EmptyState, ErrorBanner } from '../components/ui/StateViews';
 import { useAuth } from '../context/AuthContext';
 import { formatInr } from '../lib/api';
 import {
@@ -12,28 +13,18 @@ const SAMPLE_PROMPTS = [
   {
     label: 'Dental Clinic (Bengaluru)',
     prompt:
-      'Build an autonomous 24/7 receptionist named Maya for Horizon Dental Studio in Bengaluru, open 9am-8pm weekdays and 10am-4pm weekends. Lead doctor is Dr. Meera Nair (+91 9845011223). Services: Dental Implants (₹28,000 - ₹45,000), Root Canal (₹5,500 - ₹9,000), Smile Aligners (₹65,000+). Use warm voice Simran, 30 min slots, mention 0% EMI and strict no-discount policy.',
+      'Build an autonomous 24/7 receptionist named Maya for Horizon Dental Studio in Bengaluru, open 9am-8pm weekdays and 10am-4pm weekends. Lead doctor is Dr. Meera Nair ([your coordinator’s number]). Services: Dental Implants (₹28,000 - ₹45,000), Root Canal (₹5,500 - ₹9,000), Smile Aligners (₹65,000+). Use warm voice Simran, 30 min slots, mention 0% EMI and strict no-discount policy.',
   },
   {
     label: 'Luxury Real Estate (Hyderabad)',
     prompt:
-      'Create an AI receptionist for Crestline Realty in Hyderabad, open 9:30am-7:30pm weekdays and 10am-6pm weekends. Escalation manager Arjun Reddy (+91 9849022334). Minimum budget ₹75 Lakhs. Projects: Crestline Meadows (₹75L - ₹1.2 Cr), Crestline Villas (₹2.2 Cr - ₹3.1 Cr). Support English and Telugu, 45 min site visits, RERA approved.',
+      'Create an AI receptionist for Crestline Realty in Hyderabad, open 9:30am-7:30pm weekdays and 10am-6pm weekends. Escalation manager Arjun Reddy ([your coordinator’s number]). Minimum budget ₹75 Lakhs. Projects: Crestline Meadows (₹75L - ₹1.2 Cr), Crestline Villas (₹2.2 Cr - ₹3.1 Cr). Support English and Telugu, 45 min site visits, RERA approved.',
   },
   {
     label: 'CA & Tax Advisory (Mumbai)',
     prompt:
-      'Launch a professional front-desk receptionist for Meridian Tax & Legal Advisory in Mumbai, open 10am-7pm weekdays. Escalation partner Rohan Kulkarni (+91 9820112233). Services: Startup Incorporation (₹15,000), GST Compliance Retainer (₹8,000/mo), Tax Audit Consultation (₹12,000). 45 min discovery slots, WhatsApp confirmations.',
+      'Launch a professional front-desk receptionist for Meridian Tax & Legal Advisory in Mumbai, open 10am-7pm weekdays. Escalation partner Rohan Kulkarni ([your coordinator’s number]). Services: Startup Incorporation (₹15,000), GST Compliance Retainer (₹8,000/mo), Tax Audit Consultation (₹12,000). 45 min discovery slots, WhatsApp confirmations.',
   },
-];
-
-const PIPELINE_STEPS = [
-  'Analyze Prompt & Intent',
-  'Architect Agent Blueprint',
-  'Provision Tenant & Voice Config',
-  'Seed & Approve Knowledge Base',
-  'Configure Autonomous Recovery Policies',
-  'Run Digital Twin Safety Evals',
-  'Activate Live Voice Agent',
 ];
 
 const STEP_BADGE: Record<string, string> = {
@@ -52,10 +43,9 @@ export function AgentBuilderPage() {
 
   const initialClientId = routeClientId || searchParams.get('client_id') || '';
   const [targetClientId, setTargetClientId] = useState<string>(initialClientId);
-  const [prompt, setPrompt] = useState(SAMPLE_PROMPTS[0].prompt);
-  const [autoExecute, setAutoExecute] = useState(true);
+  const [prompt, setPrompt] = useState('');
+  const [autoExecute, setAutoExecute] = useState(false);
   const [running, setRunning] = useState(false);
-  const [activePhaseIdx, setActivePhaseIdx] = useState<number>(-1);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [activeRun, setActiveRun] = useState<PromptToAgentRunRecord | null>(null);
   const [history, setHistory] = useState<PromptToAgentRunRecord[]>([]);
@@ -89,20 +79,9 @@ export function AgentBuilderPage() {
     void loadHistory(initialClientId || undefined);
   }, [authLoading, authMe, initialClientId, location.pathname, location.search, navigate]);
 
-  useEffect(() => {
-    if (!running) {
-      setActivePhaseIdx(-1);
-      return;
-    }
-    setActivePhaseIdx(0);
-    const id = window.setInterval(() => {
-      setActivePhaseIdx((prev) => (prev < PIPELINE_STEPS.length - 1 ? prev + 1 : prev));
-    }, 380);
-    return () => window.clearInterval(id);
-  }, [running]);
-
   const handleRunAutonomous = async (e?: React.FormEvent) => {
-    if (e) e.preventDefault();
+    e?.preventDefault();
+    if (running) return;
     if (prompt.trim().length < 10) {
       setErrorMsg('Please enter at least 10 characters describing the agent to build.');
       return;
@@ -125,7 +104,7 @@ export function AgentBuilderPage() {
   };
 
   const handleExecutePlanned = async () => {
-    if (!activeRun) return;
+    if (!activeRun || running) return;
     setRunning(true);
     setErrorMsg(null);
     try {
@@ -143,26 +122,15 @@ export function AgentBuilderPage() {
 
   return (
     <PortalShell
-      badge="Autonomous Prompt-to-Agent Studio"
-      title="Prompt to Live AI Receptionist"
-      subtitle="Describe your business, hours, services, voice persona, and rules in one prompt. The planner architects, configures, verifies, and launches your agent autonomously."
+      title="Agent Studio"
+      subtitle="Describe the calls your receptionist should handle. Review the plan before applying it to a workspace."
       rightSlot={
-        <>
-          <Link
-            to={targetClientId ? `/onboarding?client_id=${encodeURIComponent(targetClientId)}` : '/onboarding'}
-            className="h-9 px-3.5 rounded-xl border border-[#dcdfe9] bg-white flex items-center text-xs font-medium text-tx hover:bg-[#f4f5f8]"
-          >
-            5-Step Wizard
-          </Link>
-          {activeRun?.links?.portal && (
-            <Link
-              to={activeRun.links.portal}
-              className="h-9 px-3.5 rounded-xl bg-sr-indigo-700 hover:bg-sr-indigo-800 text-white flex items-center text-xs font-medium"
-            >
-              Open Launched Portal →
-            </Link>
-          )}
-        </>
+        <Link
+          to={targetClientId ? `/onboarding?client_id=${encodeURIComponent(targetClientId)}` : '/onboarding'}
+          className="action-link action-link-secondary text-sm"
+        >
+          Guided setup
+        </Link>
       }
     >
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
@@ -170,46 +138,44 @@ export function AgentBuilderPage() {
         <div className="lg:col-span-5 space-y-5">
           <form
             onSubmit={handleRunAutonomous}
-            className="rounded-2xl border border-[#e4e6ef] bg-white p-5 space-y-4 text-xs"
+            className="app-panel space-y-4 text-sm"
           >
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="font-matter font-semibold text-base text-tx">1. Describe Your Agent</h2>
-              <span className="px-2 py-0.5 rounded-md bg-sr-indigo-50 text-sr-indigo-800 font-matter-semi-mono text-[10px] uppercase">
-                {autoExecute ? 'Full Auto Mode' : 'Plan Preview Mode'}
-              </span>
-            </div>
+            <h2 className="text-lg font-semibold">Describe your receptionist</h2>
 
-            <div className="flex flex-wrap gap-1.5">
+            <details>
+              <summary className="min-h-11 cursor-pointer py-3 text-sm font-medium text-sr-indigo-800">Use an example</summary>
+              <div className="flex flex-wrap gap-2">
               {SAMPLE_PROMPTS.map((sample) => (
                 <button
                   key={sample.label}
                   type="button"
                   onClick={() => setPrompt(sample.prompt)}
-                  className="px-2.5 py-1 rounded-lg border border-[#dcdfe9] bg-[#fafbfe] hover:border-sr-indigo-400 hover:bg-sr-indigo-50/60 text-[11px] text-tx-secondary cursor-pointer transition-colors"
+                  className="action-link action-link-secondary text-sm"
                 >
                   {sample.label}
                 </button>
               ))}
-            </div>
+              </div>
+            </details>
 
             <div>
               <label htmlFor="agent-prompt-input" className="block font-medium text-tx mb-1.5">
-                Agent Prompt (Business, Offerings, Hours, Voice &amp; Guardrails)
+                Business, hours, services, and call rules
               </label>
               <textarea
                 id="agent-prompt-input"
                 value={prompt}
                 onChange={(e) => setPrompt(e.target.value)}
                 rows={7}
-                placeholder="e.g. Build an autonomous receptionist for Horizon Dental Studio in Bengaluru..."
-                className="w-full p-3 rounded-xl border border-[#dcdfe9] bg-[#fcfcfd] text-xs text-tx leading-relaxed focus:outline-none focus:border-sr-indigo-500"
+                placeholder="Example: Answer appointment questions for my dental clinic and offer 30-minute visits."
+                className="app-field leading-relaxed"
               />
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
               <div>
                 <label htmlFor="target-workspace-select" className="block font-medium text-tx mb-1">
-                  Target Workspace
+                  Workspace
                 </label>
                 {workspaces.length > 0 ? (
                   <select
@@ -218,10 +184,10 @@ export function AgentBuilderPage() {
                     onChange={(e) => setTargetClientId(e.target.value)}
                     className="w-full h-9 px-2.5 rounded-lg border border-[#dcdfe9] bg-white text-xs"
                   >
-                    <option value="">+ Auto-create new workspace</option>
+                    <option value="">Create a workspace when applied</option>
                     {workspaces.map((cid) => (
                       <option key={cid} value={cid}>
-                        Update existing: {cid}
+                        {cid}
                       </option>
                     ))}
                   </select>
@@ -230,7 +196,7 @@ export function AgentBuilderPage() {
                     id="target-workspace-select"
                     value={targetClientId}
                     onChange={(e) => setTargetClientId(e.target.value)}
-                    placeholder="Blank = auto-create new workspace"
+                    placeholder="Leave blank for a new workspace"
                     className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9] text-xs"
                   />
                 )}
@@ -243,39 +209,25 @@ export function AgentBuilderPage() {
                     checked={autoExecute}
                     onChange={(e) => setAutoExecute(e.target.checked)}
                   />
-                  <span>Run fully autonomously (plan + build + eval + launch)</span>
+                  <span>Apply immediately after planning</span>
                 </label>
               </div>
             </div>
 
-            {errorMsg && (
-              <div className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700">
-                {errorMsg}
-              </div>
-            )}
-
-            <button
-              type="submit"
-              disabled={running}
-              className="w-full h-10 rounded-xl bg-sr-indigo-700 hover:bg-sr-indigo-800 disabled:opacity-60 text-white font-semibold text-xs cursor-pointer transition-colors"
-            >
-              {running
-                ? 'Autonomous Agent Architect Running…'
-                : autoExecute
-                ? 'Plan & Autonomously Launch Agent →'
-                : 'Generate Architecture Plan First →'}
+            {errorMsg && <ErrorBanner message={errorMsg} />}
+            <button type="submit" disabled={running} className="action-link action-link-primary w-full text-sm">
+              {running ? 'Working…' : autoExecute ? 'Generate and apply' : 'Generate plan'}
             </button>
           </form>
 
           {/* Recent Runs */}
-          <div className="rounded-2xl border border-[#e4e6ef] bg-white p-5 space-y-3 text-xs">
+          <div className="app-panel space-y-3 text-sm">
             <div className="flex items-center justify-between">
-              <h3 className="font-matter font-semibold text-sm text-tx">Recent Autonomous Builds</h3>
-              <span className="text-[11px] text-tx-secondary">{history.length} saved</span>
+              <h3 className="font-matter font-semibold text-sm text-tx">Recent runs</h3>
             </div>
             {history.length === 0 ? (
               <p className="text-tx-secondary text-xs">
-                Your autonomous Prompt-to-Agent plans and launches will appear here.
+                No runs yet.
               </p>
             ) : (
               <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
@@ -319,29 +271,23 @@ export function AgentBuilderPage() {
         {/* Right Column: Live Execution Plan & Blueprint Verification */}
         <div className="lg:col-span-7 space-y-5">
           {/* 7-Step Autonomous Execution Plan */}
-          <div className="rounded-2xl border border-[#e4e6ef] bg-white p-5 space-y-4 text-xs">
+          <div className="app-panel space-y-4 text-sm">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h2 className="font-matter font-semibold text-base text-tx">
-                  2. Autonomous Plan &amp; Execution Trace
+                  Plan and results
                 </h2>
-                <p className="text-[11px] text-tx-secondary mt-0.5">
-                  Multi-step plan with automatic Knowledge Base approval, policy validation, and Digital Twin self-repair.
-                </p>
               </div>
-              {activeRun && (
+              {activeRun && !running && (
                 <div className="flex items-center gap-2">
-                  <span className="px-2.5 py-1 rounded-md bg-[#f4f5f8] border border-[#e4e6ef] font-matter-semi-mono text-[10px] uppercase text-tx">
-                    Planner: {activeRun.planner_mode}
-                  </span>
                   {activeRun.status === 'planned' && (
                     <button
                       type="button"
                       disabled={running}
                       onClick={handleExecutePlanned}
-                      className="h-8 px-3 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-semibold cursor-pointer"
+                      className="action-link action-link-primary text-sm"
                     >
-                      Execute Plan Autonomously →
+                      Apply plan
                     </button>
                   )}
                 </div>
@@ -349,34 +295,7 @@ export function AgentBuilderPage() {
             </div>
 
             {running ? (
-              <div className="space-y-2">
-                {PIPELINE_STEPS.map((title, idx) => {
-                  const done = idx < activePhaseIdx;
-                  const current = idx === activePhaseIdx;
-                  return (
-                    <div
-                      key={title}
-                      className={`p-3 rounded-xl border flex items-center justify-between ${
-                        current
-                          ? 'border-sr-indigo-400 bg-sr-indigo-50/70'
-                          : done
-                          ? 'border-emerald-200 bg-emerald-50/40'
-                          : 'border-[#e4e6ef] bg-[#fafbfe] opacity-60'
-                      }`}
-                    >
-                      <div className="flex items-center gap-2.5">
-                        <span className="font-matter-semi-mono text-[11px] text-tx-secondary">
-                          0{idx + 1}
-                        </span>
-                        <span className="font-medium text-tx">{title}</span>
-                      </div>
-                      <span className="text-[11px] font-matter-semi-mono uppercase">
-                        {current ? 'Running…' : done ? 'Done' : 'Queued'}
-                      </span>
-                    </div>
-                  );
-                })}
-              </div>
+              <p role="status" className="py-6 text-sm text-tx-secondary">Working on your request. Results will appear here when ready.</p>
             ) : activeRun ? (
               <div className="space-y-2">
                 {activeRun.steps.map((step, idx) => (
@@ -413,15 +332,13 @@ export function AgentBuilderPage() {
                 ))}
               </div>
             ) : (
-              <div className="rounded-xl border border-dashed border-[#dcdfe9] bg-[#fafbfe] p-6 text-center text-tx-secondary">
-                Submit a business prompt on the left to watch the autonomous planner architect, seed, evaluate, and launch your AI receptionist.
-              </div>
+              <EmptyState title="No plan yet" description="Describe your receptionist and generate a plan to review." />
             )}
           </div>
 
           {/* Blueprint & Launch Summary */}
-          {activeRun && (
-            <div className="rounded-2xl border border-[#e4e6ef] bg-white p-5 space-y-4 text-xs">
+          {activeRun && !running && (
+            <div className="app-panel space-y-4 text-sm">
               <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-[#eef0f6]">
                 <div>
                   <div className="text-[10px] font-matter-semi-mono uppercase text-sr-indigo-700">
@@ -462,25 +379,25 @@ export function AgentBuilderPage() {
                   {activeRun.links.voice_demo && (
                     <Link
                       to={activeRun.links.voice_demo}
-                      className="h-9 px-4 rounded-xl bg-emerald-700 hover:bg-emerald-800 text-white font-semibold flex items-center"
+                      className="action-link action-link-primary text-sm"
                     >
-                      Test Live Voice Agent →
+                      Try the voice demo
                     </Link>
                   )}
                   {activeRun.links.portal && (
                     <Link
                       to={activeRun.links.portal}
-                      className="h-9 px-4 rounded-xl bg-sr-indigo-700 hover:bg-sr-indigo-800 text-white font-medium flex items-center"
+                      className="action-link action-link-secondary text-sm"
                     >
-                      Open Client Portal →
+                      Open workspace
                     </Link>
                   )}
                   {activeRun.links.public_booking && (
                     <Link
                       to={activeRun.links.public_booking}
-                      className="h-9 px-4 rounded-xl border border-[#dcdfe9] bg-white hover:bg-[#f4f5f8] text-tx font-medium flex items-center"
+                      className="action-link action-link-secondary text-sm"
                     >
-                      Public Booking Page
+                      Public booking page
                     </Link>
                   )}
                 </div>

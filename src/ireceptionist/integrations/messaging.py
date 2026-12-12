@@ -56,6 +56,24 @@ def validate_outbound_webhook_url(url: str) -> str:
     return raw
 
 
+def visit_reference(booking_id: str) -> str:
+    """Short human-readable visit ID (e.g. VIS-1A2B3C4D) derived from the booking UUID."""
+    compact = re.sub(r"[^0-9A-Za-z]", "", booking_id or "")[:8].upper()
+    return f"VIS-{compact}" if compact else ""
+
+
+def visit_status_label(status: str) -> str:
+    """Prospect-facing wording for a booking confirmation status."""
+    return {
+        "confirmed": "Confirmed",
+        "rescheduled": "Rescheduled",
+        "completed": "Completed",
+        "cancelled": "Cancelled",
+        "reconciliation_required": "Received, awaiting calendar confirmation",
+        "synchronization_pending": "Received, awaiting calendar confirmation",
+    }.get(status, "Confirmed")
+
+
 def _msg91_mobile(phone: str) -> str:
     """Normalize a phone number to digits-only international format expected by MSG91."""
     digits = "".join(ch for ch in phone.strip() if ch.isdigit())
@@ -178,6 +196,9 @@ class MessagingDispatcher:
         msg91_whatsapp_visit_template: str = "",
         msg91_whatsapp_agent_template: str = "",
         msg91_whatsapp_alert_template: str = "",
+        msg91_whatsapp_brochure_template: str = "",
+        msg91_whatsapp_brochure_url: str = "",
+        msg91_whatsapp_brochure_filename: str = "brochure.pdf",
         msg91_whatsapp_otp_template: str = "",
         msg91_whatsapp_otp_copy_button: bool = False,
         msg91_whatsapp_language_code: str = "en",
@@ -218,6 +239,9 @@ class MessagingDispatcher:
         self._msg91_wa_visit_template = msg91_whatsapp_visit_template.strip()
         self._msg91_wa_agent_template = msg91_whatsapp_agent_template.strip()
         self._msg91_wa_alert_template = msg91_whatsapp_alert_template.strip()
+        self._msg91_wa_brochure_template = msg91_whatsapp_brochure_template.strip()
+        self._msg91_wa_brochure_url = msg91_whatsapp_brochure_url.strip()
+        self._msg91_wa_brochure_filename = msg91_whatsapp_brochure_filename.strip() or "brochure.pdf"
         self._msg91_wa_otp_template = msg91_whatsapp_otp_template.strip()
         self._msg91_wa_otp_copy_button = bool(msg91_whatsapp_otp_copy_button)
         self._msg91_wa_lang = msg91_whatsapp_language_code.strip() or "en"
@@ -270,6 +294,9 @@ class MessagingDispatcher:
             msg91_whatsapp_visit_template=settings.msg91_whatsapp_visit_template,
             msg91_whatsapp_agent_template=settings.msg91_whatsapp_agent_template,
             msg91_whatsapp_alert_template=settings.msg91_whatsapp_alert_template,
+            msg91_whatsapp_brochure_template=settings.msg91_whatsapp_brochure_template,
+            msg91_whatsapp_brochure_url=settings.msg91_whatsapp_brochure_url,
+            msg91_whatsapp_brochure_filename=settings.msg91_whatsapp_brochure_filename,
             msg91_whatsapp_otp_template=settings.msg91_whatsapp_otp_template,
             msg91_whatsapp_otp_copy_button=settings.msg91_whatsapp_otp_copy_button,
             msg91_whatsapp_language_code=settings.msg91_whatsapp_language_code,
@@ -474,6 +501,7 @@ class MessagingDispatcher:
         to_number: str,
         template_name: str,
         body_values: list[str],
+        header_components: dict[str, dict[str, str]] | None = None,
         button_components: dict[str, dict[str, str]] | None = None,
     ) -> bool:
         if not (self._msg91_auth_key and self._msg91_wa_number and template_name):
@@ -486,7 +514,10 @@ class MessagingDispatcher:
         if not (mobile and integrated):
             self.last_error = "Invalid recipient or integrated WhatsApp number for MSG91."
             return False
-        components = _build_wa_body_components(body_values)
+        components: dict[str, dict[str, str]] = {}
+        if header_components:
+            components.update(header_components)
+        components.update(_build_wa_body_components(body_values))
         if button_components:
             components.update(button_components)
         payload = {
@@ -601,18 +632,33 @@ class MessagingDispatcher:
         webhook_url: str = "",
         whatsapp_enabled: bool = True,
         sms_enabled: bool = True,
+        booking_id: str = "",
+        confirmation_status: str = "confirmed",
     ) -> ConfirmationReport:
+        visit_id = visit_reference(booking_id)
+        status_text = visit_status_label(confirmation_status)
+        id_suffix = f" Visit ID: {visit_id}." if visit_id else ""
         manage_suffix = f" Manage or reschedule: {manage_url}" if manage_url else ""
+        is_confirmed = confirmation_status in {"confirmed", "rescheduled", "completed"}
+        state_phrase = (
+            f"is {status_text.lower()} for {visit_time_display}"
+            if is_confirmed
+            else f"was received for {visit_time_display} and is awaiting final confirmation"
+        )
         prospect_msg = (
             f"Hi {prospect_name}, your site visit for {project_name} with {agency_name} "
-            f"is confirmed for {visit_time_display}. Relationship Manager: {agent_name} ({agent_phone}).{manage_suffix}"
+            f"{state_phrase}.{id_suffix} Relationship Manager: {agent_name} ({agent_phone}).{manage_suffix}"
         )
         agent_msg = (
-            f"New Qualified Site Visit ({agency_name}): {prospect_name} ({prospect_phone}) "
-            f"booked {project_name} at {visit_time_display}. {calendar_link}"
+            f"New Site Visit ({agency_name}, {status_text}{', ' + visit_id if visit_id else ''}): "
+            f"{prospect_name} ({prospect_phone}) booked {project_name} at {visit_time_display}. {calendar_link}"
         ).strip()
+        id_prefix = f"ID {visit_id} · " if visit_id else ""
 
         prospect_fields = {
+            "visit_id": visit_id,
+            "visit_status": status_text,
+            "booking_id": booking_id,
             "agency_name": agency_name,
             "project_name": project_name,
             "visit_time": visit_time_display,
@@ -622,7 +668,7 @@ class MessagingDispatcher:
             "agent_phone": agent_phone,
             "calendar_link": calendar_link,
             "manage_url": manage_url,
-            "manage_or_calendar": manage_url or calendar_link or "Confirmed",
+            "manage_or_calendar": f"{id_prefix}{manage_url or calendar_link or status_text}",
             "message": prospect_msg,
         }
         agent_fields = {
@@ -766,7 +812,12 @@ class MessagingDispatcher:
                 resp = await client.post(
                     safe_webhook_url,
                     json={
-                        "event": "site_visit.confirmed",
+                        "event": (
+                            "site_visit.confirmed" if is_confirmed else "site_visit.pending_confirmation"
+                        ),
+                        "visit_id": visit_id,
+                        "booking_id": booking_id,
+                        "confirmation_status": confirmation_status,
                         "agency_name": agency_name,
                         "project_name": project_name,
                         "visit_time": visit_time_display,
@@ -788,6 +839,70 @@ class MessagingDispatcher:
             )
 
         return report
+
+    async def send_brochure_message(
+        self,
+        *,
+        prospect_name: str,
+        prospect_phone: str,
+        listing_details: str,
+        brochure_url: str = "",
+        brochure_filename: str = "",
+        template_name: str = "",
+        booking_id: str = "",
+        confirmation_status: str = "",
+        visit_time_display: str = "",
+        whatsapp_enabled: bool = True,
+    ) -> DispatchResult | None:
+        """Send a post-call WhatsApp brochure document with visit status and ID."""
+        if not whatsapp_enabled or not prospect_phone.strip():
+            return None
+        doc_url = (brochure_url or self._msg91_wa_brochure_url).strip()
+        tpl_name = (template_name or self._msg91_wa_brochure_template).strip()
+        filename = (brochure_filename or self._msg91_wa_brochure_filename or "brochure.pdf").strip()
+        if not doc_url:
+            self.last_error = "Brochure PDF URL (MSG91_WHATSAPP_BROCHURE_URL) is missing."
+            return None
+        if visit_time_display.strip():
+            parts = [visit_status_label(confirmation_status or "confirmed")]
+            visit_id = visit_reference(booking_id)
+            if visit_id:
+                parts.append(f"ID {visit_id}")
+            parts.append(visit_time_display.strip())
+            visit_text = " · ".join(parts)
+        else:
+            visit_text = "No visit booked"
+        name_text = _sanitize_wa_text(prospect_name or "there", max_len=120)
+        details_text = _sanitize_wa_text(listing_details or "Your enquiry", max_len=300)
+        body_values = [name_text, _sanitize_wa_text(visit_text, max_len=200), details_text]
+        message = (
+            f"Hi {name_text}, thanks for speaking with us. "
+            f"Your site visit: {visit_text}. Your enquiry: {details_text}. "
+            f"Brochure: {doc_url}"
+        )
+        header_components = {
+            "header_1": {
+                "type": "document",
+                "value": doc_url,
+                "filename": filename,
+            }
+        }
+        delivered = await self._dispatch_channel(
+            channel="whatsapp",
+            recipient=prospect_phone.strip(),
+            message=message,
+            purpose="post_call_brochure",
+            wa_template_name=tpl_name,
+            wa_body_values=body_values,
+            wa_header_components=header_components,
+        )
+        return DispatchResult(
+            channel="whatsapp",
+            recipient=prospect_phone.strip(),
+            delivered=delivered,
+            provider=self._provider,
+            detail="post_call_brochure",
+        )
 
     async def send_system_alert(
         self,
@@ -863,6 +978,7 @@ class MessagingDispatcher:
         sms_vars: dict[str, str] | None = None,
         wa_template_name: str = "",
         wa_body_values: list[str] | None = None,
+        wa_header_components: dict[str, dict[str, str]] | None = None,
     ) -> bool:
         self.last_error = ""
         self._last_provider_msg_id = ""
@@ -978,6 +1094,7 @@ class MessagingDispatcher:
                             to_number=recipient,
                             template_name=wa_template_name or self._msg91_wa_visit_template,
                             body_values=wa_body_values if wa_body_values is not None else [message],
+                            header_components=wa_header_components,
                         )
                     )
                 return _log_result(

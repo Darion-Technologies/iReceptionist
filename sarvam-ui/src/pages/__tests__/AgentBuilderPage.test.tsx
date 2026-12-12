@@ -125,8 +125,13 @@ describe('AgentBuilderPage', () => {
       </MemoryRouter>
     );
 
+    fireEvent.change(screen.getByLabelText(/Business, hours, services, and call rules/i), {
+      target: { value: 'Answer appointment questions for my dental clinic.' },
+    });
+    fireEvent.click(screen.getByLabelText(/Apply immediately after planning/i));
+
     const submitBtn = await screen.findByRole('button', {
-      name: /Plan & Autonomously Launch Agent/i,
+      name: /Generate and apply/i,
     });
     fireEvent.click(submitBtn);
 
@@ -134,8 +139,8 @@ describe('AgentBuilderPage', () => {
       expect(createSpy).toHaveBeenCalledTimes(1);
       expect(screen.getAllByText('Horizon Dental Studio').length).toBeGreaterThan(0);
       expect(screen.getByText(/Digital Twin: 5\/5 Passed/i)).toBeInTheDocument();
-      expect(screen.getByText(/Test Live Voice Agent/i)).toBeInTheDocument();
-      expect(screen.getByText(/Open Client Portal/i)).toBeInTheDocument();
+      expect(screen.getByText(/Try the voice demo/i)).toBeInTheDocument();
+      expect(screen.getByText(/Open workspace/i)).toBeInTheDocument();
     });
   });
 
@@ -165,16 +170,18 @@ describe('AgentBuilderPage', () => {
       </MemoryRouter>
     );
 
-    const toggle = screen.getByLabelText(/Run fully autonomously/i);
-    fireEvent.click(toggle);
+    expect(screen.getByLabelText(/Apply immediately after planning/i)).not.toBeChecked();
+    fireEvent.change(screen.getByLabelText(/Business, hours, services, and call rules/i), {
+      target: { value: 'Answer appointment questions for my dental clinic.' },
+    });
 
     const planBtn = screen.getByRole('button', {
-      name: /Generate Architecture Plan First/i,
+      name: /Generate plan/i,
     });
     fireEvent.click(planBtn);
 
     const execBtn = await screen.findByRole('button', {
-      name: /Execute Plan Autonomously/i,
+      name: /Apply plan/i,
     });
     fireEvent.click(execBtn);
 

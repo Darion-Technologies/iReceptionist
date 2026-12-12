@@ -39,21 +39,7 @@ export function SmartLink({
 export function BrandWordmark({ className = '' }: { className?: string }) {
   return (
     <span className={`inline-flex items-center gap-2 select-none ${className}`}>
-      <svg
-        width="20"
-        height="20"
-        viewBox="0 0 24 24"
-        fill="none"
-        xmlns="http://www.w3.org/2000/svg"
-        aria-hidden="true"
-        className="shrink-0"
-      >
-        <rect x="2.5" y="9" width="2.6" height="6" rx="1.3" fill="var(--color-brand-mark)" />
-        <rect x="7" y="5" width="2.6" height="14" rx="1.3" fill="var(--color-brand-accent)" />
-        <rect x="11.5" y="2.5" width="2.6" height="19" rx="1.3" fill="var(--color-brand-mark)" />
-        <rect x="16" y="6.5" width="2.6" height="11" rx="1.3" fill="var(--color-brand-accent)" />
-        <rect x="20.5" y="9.5" width="2.2" height="5" rx="1.1" fill="var(--color-brand-mark)" />
-      </svg>
+      <img src="/favicon.svg" width={20} height={20} alt="" className="shrink-0" />
       <span className="font-matter font-semibold text-[18px] tracking-[-0.04em] text-brand-wordmark leading-none">
         ireceptionist
       </span>

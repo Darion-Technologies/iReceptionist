@@ -1,3 +1,4 @@
+import { ScrollableTable } from '../ui/ScrollableTable';
 import React, { useCallback, useEffect, useState } from 'react';
 import { localDateIso } from '../../lib/navigation';
 import {
@@ -198,6 +199,7 @@ export function AdminUnitEconomicsPanel({ mode, onNotify }: Props) {
                 className="h-8 px-2.5 rounded-lg border border-[#dcdfe9]"
               />
               <select
+                aria-label="Cost category"
                 value={costCat}
                 onChange={(e) => setCostCat(e.target.value)}
                 className="h-8 px-2 rounded-lg border border-[#dcdfe9] bg-white"
@@ -251,17 +253,16 @@ export function AdminUnitEconomicsPanel({ mode, onNotify }: Props) {
 
           <div className="rounded-xl border border-[#e4e6ef] bg-white p-5">
             <h3 className="font-matter font-semibold text-sm text-tx mb-3">Tenant Profitability Matrix</h3>
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse text-xs">
+            <ScrollableTable label="Workspace economics" className="w-full text-left border-collapse text-sm">
                 <thead>
                   <tr className="border-b border-[#e4e6ef] text-tx-tertiary font-matter-semi-mono text-[10px] uppercase">
-                    <th className="py-2 pr-3">Tenant</th>
-                    <th className="py-2 pr-3">Plan</th>
-                    <th className="py-2 pr-3">Cost Basis</th>
-                    <th className="py-2 pr-3">Revenue</th>
-                    <th className="py-2 pr-3">COGS</th>
-                    <th className="py-2 pr-3">Margin %</th>
-                    <th className="py-2">Alerts</th>
+                    <th scope="col" className="py-2 pr-3">Tenant</th>
+                    <th scope="col" className="py-2 pr-3">Plan</th>
+                    <th scope="col" className="py-2 pr-3">Cost Basis</th>
+                    <th scope="col" className="py-2 pr-3">Revenue</th>
+                    <th scope="col" className="py-2 pr-3">COGS</th>
+                    <th scope="col" className="py-2 pr-3">Margin %</th>
+                    <th scope="col" className="py-2">Alerts</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -277,8 +278,7 @@ export function AdminUnitEconomicsPanel({ mode, onNotify }: Props) {
                     </tr>
                   ))}
                 </tbody>
-              </table>
-            </div>
+            </ScrollableTable>
           </div>
         </>
       )}

@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { safeHref } from '../../lib/api';
+import { WhatsAppBrochureSettings } from './WhatsAppBrochureSettings';
 import {
   ClientIntegrationsSummary,
   ClientTelephonyState,
@@ -725,6 +726,8 @@ export function ClientIntegrationsPanel({
                   </div>
                 </div>
               )}
+
+              <WhatsAppBrochureSettings key={clientId} clientId={clientId} />
 
               {/* Sample WhatsApp Test */}
               <div className="flex flex-wrap items-center gap-2">

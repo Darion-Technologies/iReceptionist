@@ -19,7 +19,7 @@ function GoogleGIcon() {
 
 export function LoginPage() {
   const navigate = useNavigate();
-  const { refreshAuth } = useAuth();
+  const { authMe, refreshAuth } = useAuth();
   const [searchParams] = useSearchParams();
   const nextPath = sanitizeNextPath(searchParams.get('next'), '');
   const urlError = searchParams.get('auth_error');
@@ -66,45 +66,40 @@ export function LoginPage() {
 
   return (
     <PortalShell
-      badge="Workspace Sign In"
+      width="form"
       title="Sign in to iReceptionist"
-      subtitle="Access your Client Portal, live call summaries, and Google Calendar sync."
     >
-      <div className="max-w-md mx-auto rounded-2xl border border-[#e4e6ef] bg-white p-6 md:p-8 space-y-5 shadow-xs">
+      <div className="app-panel space-y-5 ">
         {errorMsg && (
-          <div className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700">
+          <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700">
             {errorMsg}
           </div>
         )}
 
-        <button
-          type="button"
-          onClick={handleGoogleLogin}
-          className="w-full h-10 rounded-xl border border-[#dcdfe9] bg-white hover:bg-[#f7f8fc] flex items-center justify-center gap-2.5 text-xs font-semibold text-tx cursor-pointer transition-colors"
-        >
-          <GoogleGIcon />
-          <span>Continue with Google</span>
-        </button>
+        {authMe?.oauth_configured && (
+          <>
+            <button type="button" onClick={handleGoogleLogin} className="action-link action-link-secondary w-full gap-2.5">
+              <GoogleGIcon />
+              Continue with Google
+            </button>
+            <p className="text-center text-sm text-tx-secondary">Or sign in with work email</p>
+          </>
+        )}
 
-        <div className="flex items-center gap-3 text-[11px] text-tx-tertiary">
-          <div className="flex-1 h-px bg-[#eef0f6]" />
-          <span>or sign in with work email</span>
-          <div className="flex-1 h-px bg-[#eef0f6]" />
-        </div>
-
-        <form onSubmit={handleLogin} className="space-y-4 text-xs">
+        <form onSubmit={handleLogin} className="space-y-4 text-sm">
           <div>
             <label htmlFor="login-email" className="block font-medium text-tx mb-1">
               Work Email
             </label>
             <input
               id="login-email"
+              autoComplete="username"
               type="email"
               required
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               placeholder="founder@signatureestates.in"
-              className="w-full h-10 px-3 rounded-lg border border-[#dcdfe9] text-xs"
+              className="app-field"
             />
           </div>
 
@@ -125,14 +120,14 @@ export function LoginPage() {
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               placeholder="Enter password"
-              className="w-full h-10 px-3 rounded-lg border border-[#dcdfe9] text-xs"
+              className="app-field"
             />
           </div>
 
           <button
             type="submit"
             disabled={submitting}
-            className="w-full h-10 rounded-xl bg-sr-indigo-700 hover:bg-sr-indigo-800 disabled:opacity-60 text-white text-xs font-semibold cursor-pointer transition-colors"
+            className="action-link action-link-primary w-full"
           >
             {submitting ? 'Signing in…' : 'Sign In'}
           </button>
@@ -141,7 +136,7 @@ export function LoginPage() {
         <p className="text-center text-xs text-tx-secondary pt-2 border-t border-[#eef0f6]">
           Setting up a new office or clinic?{' '}
           <Link to="/signup" className="font-semibold text-sr-indigo-700 hover:underline">
-            Create Business Account
+            Create account
           </Link>
         </p>
       </div>
@@ -209,18 +204,18 @@ export function SignupPage() {
 
   return (
     <PortalShell
-      badge="New Workspace · Step 1 of 3"
+      width="form"
       title="Create your business account"
-      subtitle="Verify your mobile number and configure your AI receptionist from scratch."
+      subtitle="After creating your account, you’ll verify your mobile number."
     >
-      <div className="max-w-lg mx-auto rounded-2xl border border-[#e4e6ef] bg-white p-6 md:p-8 space-y-5 shadow-xs">
+      <div className="app-panel space-y-5 ">
         {errorMsg && (
-          <div className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700">
+          <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700">
             {errorMsg}
           </div>
         )}
 
-        <form onSubmit={handleSubmit} className="space-y-4 text-xs">
+        <form onSubmit={handleSubmit} className="space-y-4 text-sm">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>
               <label htmlFor="signup-name" className="block font-medium text-tx mb-1">
@@ -233,7 +228,7 @@ export function SignupPage() {
                 value={fullName}
                 onChange={(e) => setFullName(e.target.value)}
                 placeholder="Ananya Rao"
-                className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9] text-xs"
+                className="app-field"
               />
             </div>
             <div>
@@ -248,7 +243,7 @@ export function SignupPage() {
                 value={phone}
                 onChange={(e) => setPhone(e.target.value)}
                 placeholder="+919848011223"
-                className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9] text-xs"
+                className="app-field"
               />
             </div>
           </div>
@@ -265,7 +260,7 @@ export function SignupPage() {
                 value={agencyName}
                 onChange={(e) => setAgencyName(e.target.value)}
                 placeholder="CarePlus Dental Studio"
-                className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9] text-xs"
+                className="app-field"
               />
             </div>
             <div>
@@ -276,7 +271,7 @@ export function SignupPage() {
                 id="signup-vertical"
                 value={vertical}
                 onChange={(e) => setVertical(e.target.value as VerticalType)}
-                className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9] bg-white text-xs"
+                className="app-field"
               >
                 <option value="real_estate">Real Estate &amp; Plots</option>
                 <option value="clinic">Clinics &amp; Care Centers</option>
@@ -296,7 +291,7 @@ export function SignupPage() {
                 required
                 value={city}
                 onChange={(e) => setCity(e.target.value)}
-                className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9] text-xs"
+                className="app-field"
               />
             </div>
             <div>
@@ -310,7 +305,7 @@ export function SignupPage() {
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 placeholder="you@company.in"
-                className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9] text-xs"
+                className="app-field"
               />
             </div>
           </div>
@@ -327,14 +322,14 @@ export function SignupPage() {
               autoComplete="new-password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9] text-xs"
+              className="app-field"
             />
           </div>
 
           <button
             type="submit"
             disabled={submitting}
-            className="w-full h-10 rounded-xl bg-sr-indigo-700 hover:bg-sr-indigo-800 disabled:opacity-60 text-white text-xs font-semibold cursor-pointer transition-colors"
+            className="action-link action-link-primary w-full"
           >
             {submitting ? 'Creating workspace…' : 'Create Account & Start Setup →'}
           </button>
@@ -417,57 +412,63 @@ export function InviteAcceptPage() {
 
   return (
     <PortalShell
-      badge="Team Invitation"
+      width="form"
       title={inviteInfo ? `Join ${inviteInfo.agency_name}` : 'Accept Workspace Invite'}
       subtitle={inviteInfo ? `Invited as ${inviteInfo.role.replace(/_/g, ' ')} (${inviteInfo.email})` : ''}
     >
-      <div className="max-w-md mx-auto rounded-2xl border border-[#e4e6ef] bg-white p-6 space-y-4 text-xs">
+      <div className="app-panel space-y-4 text-sm">
         {errorMsg && (
-          <div className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-red-700">
+          <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-red-700">
             {errorMsg}
           </div>
         )}
         {inviteInfo && (
           <form onSubmit={handleAccept} className="space-y-3.5">
             <div>
-              <label className="block font-medium text-tx mb-1">Full Name</label>
+              <label htmlFor="invite-name" className="block font-medium text-tx mb-1">Full Name</label>
               <input
+                id="invite-name"
+                autoComplete="name"
                 type="text"
                 required
                 value={fullName}
                 onChange={(e) => setFullName(e.target.value)}
-                className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9]"
+                className="app-field"
               />
             </div>
             <div>
-              <label className="block font-medium text-tx mb-1">
+              <label htmlFor="invite-phone" className="block font-medium text-tx mb-1">
                 Mobile Number <span className="text-red-600">*</span>
               </label>
               <input
+                id="invite-phone"
+                autoComplete="tel"
                 type="tel"
                 required
                 minLength={10}
                 value={phone}
                 onChange={(e) => setPhone(e.target.value)}
                 placeholder="+919848011223"
-                className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9]"
+                className="app-field"
               />
             </div>
             <div>
-              <label className="block font-medium text-tx mb-1">Set Password (min 8 chars)</label>
+              <label htmlFor="invite-password" className="block font-medium text-tx mb-1">Set Password (min 8 chars)</label>
               <input
+                id="invite-password"
+                autoComplete="new-password"
                 type="password"
                 required
                 minLength={8}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9]"
+                className="app-field"
               />
             </div>
             <button
               type="submit"
               disabled={submitting}
-              className="w-full h-10 rounded-xl bg-sr-indigo-700 hover:bg-sr-indigo-800 disabled:opacity-60 text-white font-semibold cursor-pointer"
+              className="action-link action-link-primary w-full"
             >
               {submitting ? 'Accepting…' : 'Accept & Open Portal'}
             </button>
@@ -556,7 +557,7 @@ export function AccountPage() {
 
   return (
     <PortalShell
-      badge="Personal Account & Security"
+      width="form"
       title="Account Settings"
       subtitle={me?.user ? `${me.user.email} · Role: ${me.user.global_role}` : 'Sign in to manage personal security settings'}
       rightSlot={
@@ -578,7 +579,7 @@ export function AccountPage() {
       }
     >
       {!me?.user ? (
-        <div className="max-w-md mx-auto rounded-2xl border border-[#e4e6ef] bg-white p-6 text-center space-y-3 text-xs">
+        <div className="app-panel text-center space-y-3 text-xs">
           <p className="text-tx-secondary">
             You are browsing in open preview mode. Sign in or create a business account to manage team seats and security settings.
           </p>
@@ -595,52 +596,60 @@ export function AccountPage() {
         <div className="max-w-2xl mx-auto space-y-4">
           {errorMsg && <ErrorBanner message={errorMsg} onDismiss={() => setErrorMsg(null)} />}
           {notice && (
-            <div className="rounded-xl border border-sr-indigo-200 bg-sr-indigo-50 px-4 py-2.5 text-xs text-sr-indigo-900">
+            <div role="status" className="rounded-xl border border-sr-indigo-200 bg-sr-indigo-50 px-4 py-2.5 text-xs text-sr-indigo-900">
               {notice}
             </div>
           )}
-          <form onSubmit={handleSaveProfile} className="rounded-2xl border border-[#e4e6ef] bg-white p-6 space-y-4 text-xs">
+          <form onSubmit={handleSaveProfile} className="rounded-2xl border border-[#e4e6ef] bg-white p-6 space-y-4 text-sm">
             <h2 className="font-matter font-semibold text-sm text-tx">Profile &amp; Password</h2>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
-                <label className="block font-medium text-tx mb-1">Full Name</label>
+                <label htmlFor="account-name" className="block font-medium text-tx mb-1">Full Name</label>
                 <input
+                  id="account-name"
+                  autoComplete="name"
                   type="text"
                   required
                   value={fullName}
                   onChange={(e) => setFullName(e.target.value)}
-                  className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9]"
+                  className="app-field"
                 />
               </div>
               <div>
-                <label className="block font-medium text-tx mb-1">Mobile Number</label>
+                <label htmlFor="account-phone" className="block font-medium text-tx mb-1">Mobile Number</label>
                 <input
+                  id="account-phone"
+                  autoComplete="tel"
                   type="tel"
                   value={phone}
                   onChange={(e) => setPhone(e.target.value)}
-                  className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9]"
+                  className="app-field"
                 />
               </div>
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-[#eef0f6]">
               <div>
-                <label className="block font-medium text-tx mb-1">Current Password</label>
+                <label htmlFor="account-current-password" className="block font-medium text-tx mb-1">Current Password</label>
                 <input
+                  id="account-current-password"
+                  autoComplete="current-password"
                   type="password"
                   value={currentPassword}
                   onChange={(e) => setCurrentPassword(e.target.value)}
                   placeholder="Required only if changing password"
-                  className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9]"
+                  className="app-field"
                 />
               </div>
               <div>
-                <label className="block font-medium text-tx mb-1">New Password (Optional)</label>
+                <label htmlFor="account-new-password" className="block font-medium text-tx mb-1">New Password (Optional)</label>
                 <input
+                  id="account-new-password"
+                  autoComplete="new-password"
                   type="password"
                   minLength={8}
                   value={newPassword}
                   onChange={(e) => setNewPassword(e.target.value)}
-                  className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9]"
+                  className="app-field"
                 />
               </div>
             </div>
@@ -703,36 +712,38 @@ export function ForgotPasswordPage() {
 
   return (
     <PortalShell
-      badge="Account Recovery"
+      width="form"
       title="Reset Your Password"
       subtitle="Enter your work email and we will send a single-use reset link."
     >
-      <div className="max-w-md mx-auto rounded-2xl border border-[#e4e6ef] bg-white p-6 md:p-8 space-y-5 text-xs">
+      <div className="app-panel space-y-5 text-sm">
         {sentMsg ? (
           <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3.5 py-3 text-emerald-800 space-y-2">
             <p>{sentMsg}</p>
             <Link to="/login" className="inline-block font-semibold text-sr-indigo-700 hover:underline">
-              Back to Sign In →
+              Back to sign in
             </Link>
           </div>
         ) : (
           <form onSubmit={handleSubmit} className="space-y-4">
             {errorMsg && <ErrorBanner message={errorMsg} onDismiss={() => setErrorMsg(null)} />}
             <div>
-              <label className="block font-medium text-tx mb-1">Work Email</label>
+              <label htmlFor="recovery-email" className="block font-medium text-tx mb-1">Work Email</label>
               <input
+                id="recovery-email"
+                autoComplete="email"
                 type="email"
                 required
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 placeholder="founder@signatureestates.in"
-                className="w-full h-10 px-3 rounded-lg border border-[#dcdfe9]"
+                className="app-field"
               />
             </div>
             <button
               type="submit"
               disabled={submitting}
-              className="w-full h-10 rounded-xl bg-sr-indigo-700 hover:bg-sr-indigo-800 disabled:opacity-60 text-white font-semibold cursor-pointer"
+              className="action-link action-link-primary w-full"
             >
               {submitting ? 'Sending link…' : 'Send Reset Instructions'}
             </button>
@@ -776,32 +787,34 @@ export function ResetPasswordPage() {
 
   return (
     <PortalShell
-      badge="Set New Password"
+      width="form"
       title="Choose a New Password"
       subtitle="All existing sessions on other devices will be signed out after reset."
     >
-      <div className="max-w-md mx-auto rounded-2xl border border-[#e4e6ef] bg-white p-6 md:p-8 space-y-4 text-xs">
+      <div className="app-panel space-y-4 text-sm">
         {errorMsg && (
-          <div className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-red-700">
+          <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-red-700">
             {errorMsg}
           </div>
         )}
         <form onSubmit={handleSubmit} className="space-y-4">
           <div>
-            <label className="block font-medium text-tx mb-1">New Password (min 8 characters)</label>
+            <label htmlFor="reset-password" className="block font-medium text-tx mb-1">New Password (min 8 characters)</label>
             <input
+              id="reset-password"
+              autoComplete="new-password"
               type="password"
               required
               minLength={8}
               value={newPassword}
               onChange={(e) => setNewPassword(e.target.value)}
-              className="w-full h-10 px-3 rounded-lg border border-[#dcdfe9]"
+              className="app-field"
             />
           </div>
           <button
             type="submit"
             disabled={submitting || !token}
-            className="w-full h-10 rounded-xl bg-sr-indigo-700 hover:bg-sr-indigo-800 disabled:opacity-60 text-white font-semibold cursor-pointer"
+            className="action-link action-link-primary w-full"
           >
             {submitting ? 'Updating password…' : 'Update Password & Sign In'}
           </button>
@@ -912,13 +925,13 @@ export function VerifyMobilePage() {
 
   return (
     <PortalShell
-      badge="Mandatory Mobile Verification"
+      width="form"
       title="Verify your mobile number"
-      subtitle="A verified mobile number is required to secure notifications, call failover, and workspace access."
+      subtitle="Enter the code sent to your mobile number to continue."
     >
-      <div className="max-w-md mx-auto rounded-2xl border border-[#e4e6ef] bg-white p-6 md:p-8 space-y-5 text-xs shadow-xs">
+      <div className="app-panel space-y-5 text-sm ">
         {errorMsg && (
-          <div className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-red-700">
+          <div role="alert" className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-red-700">
             {errorMsg}
           </div>
         )}
@@ -973,13 +986,13 @@ export function VerifyMobilePage() {
               value={otp}
               onChange={(e) => setOtp(e.target.value)}
               placeholder="Enter 6-digit OTP"
-              className="w-full h-10 px-3 rounded-lg border border-[#dcdfe9] font-mono tracking-widest text-sm"
+              className="app-field font-mono tracking-widest text-sm"
             />
           </div>
           <button
             type="submit"
             disabled={verifying}
-            className="w-full h-10 rounded-xl bg-sr-indigo-700 hover:bg-sr-indigo-800 disabled:opacity-60 text-white font-semibold cursor-pointer"
+            className="action-link action-link-primary w-full"
           >
             {verifying ? 'Verifying…' : 'Verify Mobile & Continue'}
           </button>
@@ -1017,11 +1030,11 @@ export function VerifyEmailPage() {
 
   return (
     <PortalShell
-      badge="Email Verification"
+      width="form"
       title="Verify your work email"
       subtitle="Confirming your email secures account recovery and GST billing receipts."
     >
-      <div className="max-w-md mx-auto rounded-2xl border border-[#e4e6ef] bg-white p-6 md:p-8 space-y-4 text-xs shadow-xs">
+      <div className="app-panel space-y-4 text-sm ">
         <div
           className={`rounded-lg border px-3.5 py-3 ${
             status === 'verified'

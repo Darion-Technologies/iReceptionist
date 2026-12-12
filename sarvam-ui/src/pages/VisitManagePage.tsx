@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { PortalShell } from '../components/PortalShell';
-import { GlowButton } from '../components/SarvamPrimitives';
+import { Modal } from '../components/ui/Modal';
+import { ErrorBanner } from '../components/ui/StateViews';
 import {
   apiFetch,
   CalendarSlotItem,
@@ -10,7 +11,7 @@ import {
   safeHref,
   SingleBookingDetailResponse,
 } from '../lib/api';
-import { localTomorrowIso } from '../lib/navigation';
+import { localDateIso, localTomorrowIso } from '../lib/navigation';
 
 function downloadIcsInvite(detail: SingleBookingDetailResponse) {
   const b = detail.booking;
@@ -42,11 +43,14 @@ export function VisitManagePage() {
   const { bookingId = 'bk-demo-101' } = useParams();
   const [searchParams] = useSearchParams();
   const manageToken = searchParams.get('token') || '';
+  return <VisitDetails key={`${bookingId}?${manageToken}`} bookingId={bookingId} manageToken={manageToken} />;
+}
+
+function VisitDetails({ bookingId, manageToken }: { bookingId: string; manageToken: string }) {
   const [phoneLast4, setPhoneLast4] = useState('');
   const [needsPhoneVerify, setNeedsPhoneVerify] = useState(false);
 
   const [detail, setDetail] = useState<SingleBookingDetailResponse | null>(null);
-  const [isFallback, setIsFallback] = useState(false);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -55,8 +59,23 @@ export function VisitManagePage() {
   // Reschedule state
   const [reschedOpen, setReschedOpen] = useState(false);
   const [reschedDate, setReschedDate] = useState(() => localTomorrowIso());
-  const [slots, setSlots] = useState<CalendarSlotItem[]>([]);
-  const [selectedSlot, setSelectedSlot] = useState('11:30');
+  const [slots, setSlots] = useState<CalendarSlotItem[] | null>(null);
+  const [slotsFailed, setSlotsFailed] = useState(false);
+  const [slotAttempt, setSlotAttempt] = useState(0);
+  const [selectedSlot, setSelectedSlot] = useState('');
+  const [cancelOpen, setCancelOpen] = useState(false);
+  const slotClientId = detail?.booking.client_id;
+
+  const resetSlots = () => {
+    setSlots(null);
+    setSlotsFailed(false);
+    setSelectedSlot('');
+  };
+
+  const retrySlots = () => {
+    resetSlots();
+    setSlotAttempt((attempt) => attempt + 1);
+  };
 
   const authQuerySuffix = (overrideLast4?: string) => {
     const p = new URLSearchParams();
@@ -75,7 +94,6 @@ export function VisitManagePage() {
         `/api/v1/bookings/${encodeURIComponent(bookingId)}${authQuerySuffix(overrideLast4)}`
       );
       setDetail(res);
-      setIsFallback(false);
       setNeedsPhoneVerify(false);
       setReschedDate(res.booking.scheduled_start.slice(0, 10));
     } catch (err) {
@@ -83,11 +101,10 @@ export function VisitManagePage() {
       if (msg.includes('401') || msg.toLowerCase().includes('last 4 digits')) {
         setNeedsPhoneVerify(true);
         setDetail(null);
-        setIsFallback(false);
+        if (overrideLast4) setErrorMsg('Those digits didn’t match. Check the number used for booking.');
         return;
       }
       setDetail(null);
-      setIsFallback(false);
       setErrorMsg(msg || 'Booking not found or server unavailable.');
     } finally {
       setLoading(false);
@@ -99,24 +116,24 @@ export function VisitManagePage() {
   }, [bookingId, manageToken]);
 
   useEffect(() => {
-    if (!reschedOpen || !detail) return;
-    (async () => {
-      try {
-        const res = await apiFetch<ClientSlotsResponse>(
-          `/api/v1/clients/${encodeURIComponent(detail.booking.client_id)}/slots?date=${encodeURIComponent(reschedDate)}`
-        );
-        setSlots(res.slots);
-        const firstFree = res.slots.find((s) => s.available);
-        if (firstFree) setSelectedSlot(firstFree.time_hhmm);
-      } catch {
-        setSlots([]);
-      }
-    })();
-  }, [reschedOpen, reschedDate, detail?.booking.client_id]);
+    if (!reschedOpen || !slotClientId || !reschedDate) return;
+    const request = new AbortController();
+    apiFetch<ClientSlotsResponse>(
+      `/api/v1/clients/${encodeURIComponent(slotClientId)}/slots?date=${encodeURIComponent(reschedDate)}`,
+      { signal: request.signal },
+    )
+      .then((res) => {
+        if (!request.signal.aborted) setSlots(res.slots.filter((slot) => slot.available));
+      })
+      .catch(() => {
+        if (!request.signal.aborted) setSlotsFailed(true);
+      });
+    return () => request.abort();
+  }, [reschedOpen, reschedDate, slotClientId, slotAttempt]);
 
   const handleReschedule = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!detail || busy) return;
+    if (!detail || busy || !slots?.some((slot) => slot.time_hhmm === selectedSlot)) return;
     setBusy(true);
     setErrorMsg(null);
     const newIso = `${reschedDate}T${selectedSlot}:00`;
@@ -129,10 +146,12 @@ export function VisitManagePage() {
         }
       );
       setReschedOpen(false);
+      resetSlots();
       await loadDetail();
-      setToast(`Rescheduled to ${reschedDate} at ${selectedSlot}. Calendar updated.`);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Unable to reschedule slot.');
+      setToast(`Rescheduled to ${reschedDate} at ${selectedSlot}.`);
+    } catch {
+      setErrorMsg('We couldn’t change this visit. Check the refreshed times and try again.');
+      retrySlots();
     } finally {
       setBusy(false);
     }
@@ -150,10 +169,12 @@ export function VisitManagePage() {
           body: JSON.stringify({ confirmation_status: 'cancelled' }),
         }
       );
+      setCancelOpen(false);
       await loadDetail();
-      setToast('Visit cancelled and removed from Google Calendar.');
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Cancel failed.');
+      setToast('Visit cancelled.');
+    } catch {
+      setCancelOpen(false);
+      setErrorMsg('We couldn’t cancel your visit. Try again.');
     } finally {
       setBusy(false);
     }
@@ -164,16 +185,13 @@ export function VisitManagePage() {
 
   return (
     <PortalShell
-      badge="Prospect Itinerary & Manage Visit"
+      audience="visitor"
       title={loading ? 'Loading visit...' : `${b?.project_name || 'Visit'} — ${detail?.agency.name || ''}`}
       subtitle={`Booking Reference #${bookingId.slice(0, 12)} · Timezone: ${detail?.agency.timezone || 'Asia/Kolkata'}`}
-      isFallback={isFallback}
       rightSlot={
         b && (
-          <Link to={`/book/${b.client_id}`}>
-            <GlowButton variant="secondary" className="!text-xs !min-h-[36px] !px-4">
-              Book Another Visit
-            </GlowButton>
+          <Link to={`/book/${encodeURIComponent(b.client_id)}`} className="action-link action-link-secondary">
+            Book another visit
           </Link>
         )
       }
@@ -190,7 +208,9 @@ export function VisitManagePage() {
           <p className="text-tx-secondary">
             To protect your visit itinerary, enter the last 4 digits of the phone number used when booking.
           </p>
+          <label htmlFor="visit-phone-last-four" className="block text-sm font-medium">Last 4 digits</label>
           <input
+            id="visit-phone-last-four"
             type="text"
             inputMode="numeric"
             maxLength={4}
@@ -211,24 +231,24 @@ export function VisitManagePage() {
         </form>
       )}
       {toast && (
-        <div className="mb-4 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs text-emerald-900">
+        <div role="status" className="mb-4 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs text-emerald-900">
           {toast}
         </div>
       )}
       {errorMsg && (
-        <div className="mb-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-900">
+        <div role="alert" className="mb-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs text-red-900">
           {errorMsg}
         </div>
       )}
 
       {detail && b && (
-        <div className="max-w-3xl mx-auto space-y-5">
+        <div className="max-w-3xl space-y-5">
           {/* Status + Summary Card */}
-          <div className="rounded-2xl border border-[#e4e6ef] bg-white p-6 space-y-5">
+          <div className="app-panel space-y-5">
             <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-[#eef0f6]">
               <div>
-                <p className="font-matter-semi-mono text-[10px] uppercase tracking-wider text-tx-tertiary">
-                  Visit Status
+                <p className="text-sm font-medium text-tx-secondary">
+                  Visit status
                 </p>
                 <span
                   className={`inline-block mt-1 px-3 py-1 rounded-full text-xs font-matter-semi-mono uppercase border ${
@@ -239,7 +259,7 @@ export function VisitManagePage() {
                       : 'bg-red-50 text-red-800 border-red-200'
                   }`}
                 >
-                  {b.confirmation_status}
+                  {b.confirmation_status === 'reconciliation_required' ? 'Awaiting calendar confirmation' : b.confirmation_status}
                 </span>
               </div>
 
@@ -251,7 +271,7 @@ export function VisitManagePage() {
                     rel="noopener noreferrer"
                     className="h-9 px-3.5 rounded-lg border border-[#dcdfe9] hover:bg-[#f4f5f8] text-xs font-medium text-tx inline-flex items-center"
                   >
-                    Open in Google Calendar ↗
+                    Open in Google Calendar
                   </a>
                 )}
                 <button
@@ -259,7 +279,7 @@ export function VisitManagePage() {
                   onClick={() => downloadIcsInvite(detail)}
                   className="h-9 px-3.5 rounded-lg border border-[#dcdfe9] hover:bg-[#f4f5f8] text-xs font-medium text-tx cursor-pointer"
                 >
-                  Download .ics
+                  Download calendar file
                 </button>
               </div>
             </div>
@@ -297,20 +317,26 @@ export function VisitManagePage() {
 
             {!isLocked && (
               <div className="pt-4 border-t border-[#eef0f6] flex flex-wrap items-center justify-between gap-3">
-                <GlowButton
-                  variant="primary"
-                  className="!text-xs !min-h-[38px] !px-4"
-                  onClick={() => setReschedOpen((o) => !o)}
+                <button
+                  type="button"
+                  className="action-link action-link-primary"
+                  aria-expanded={reschedOpen}
+                  aria-controls={reschedOpen ? 'reschedule-form' : undefined}
+                  disabled={busy}
+                  onClick={() => {
+                    resetSlots();
+                    setReschedOpen((open) => !open);
+                  }}
                 >
-                  {reschedOpen ? 'Hide Reschedule Picker' : 'Reschedule Time'}
-                </GlowButton>
+                  {reschedOpen ? 'Hide available times' : 'Reschedule visit'}
+                </button>
                 <button
                   type="button"
                   disabled={busy}
-                  onClick={handleCancel}
-                  className="h-9 px-4 rounded-full border border-red-200 text-red-700 hover:bg-red-50 disabled:opacity-60 text-xs font-medium cursor-pointer"
+                  onClick={() => setCancelOpen(true)}
+                  className="min-h-11 px-4 rounded-full border border-red-200 text-red-700 hover:bg-red-50 disabled:opacity-60 text-xs font-medium cursor-pointer"
                 >
-                  {busy ? 'Cancelling…' : 'Cancel Visit'}
+                  Cancel visit
                 </button>
               </div>
             )}
@@ -319,69 +345,75 @@ export function VisitManagePage() {
           {/* Interactive Reschedule Picker */}
           {reschedOpen && !isLocked && (
             <form
+              id="reschedule-form"
               onSubmit={handleReschedule}
               className="rounded-2xl border border-[#e4e6ef] bg-white p-6 space-y-4"
             >
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div>
-                  <h2 className="font-matter font-semibold text-base text-tx">Select New Visit Time</h2>
-                  <p className="text-xs text-tx-tertiary">Synced directly with agency calendar</p>
-                </div>
+              <h2 className="font-semibold text-lg">Choose a new visit time</h2>
+              <label className="block text-sm font-medium">
+                New visit date
                 <input
                   type="date"
                   required
+                  disabled={busy}
+                  min={localDateIso(0, detail.agency.timezone)}
                   value={reschedDate}
-                  onChange={(e) => setReschedDate(e.target.value)}
-                  className="h-9 px-3 rounded-lg border border-[#dcdfe9] text-xs bg-white"
+                  onChange={(event) => {
+                    resetSlots();
+                    setReschedDate(event.target.value);
+                  }}
+                  className="mt-1 block min-h-11 rounded-lg border border-form-control bg-white px-3 text-base"
                 />
-              </div>
+              </label>
 
-              <div className="grid grid-cols-3 sm:grid-cols-4 gap-2">
-                {slots.length > 0
-                  ? slots.map((s) => (
-                      <button
-                        key={s.time_hhmm}
-                        type="button"
-                        disabled={!s.available}
-                        onClick={() => setSelectedSlot(s.time_hhmm)}
-                        className={`py-2 rounded-lg border text-xs font-medium transition-colors ${
-                          !s.available
-                            ? 'bg-[#f4f5f8] text-tx-tertiary border-[#e4e6ef] line-through cursor-not-allowed'
-                            : selectedSlot === s.time_hhmm
-                            ? 'bg-sr-indigo-700 text-white border-sr-indigo-700 cursor-pointer'
-                            : 'bg-white border-[#dcdfe9] text-tx hover:bg-[#fafbfe] cursor-pointer'
-                        }`}
-                      >
-                        {s.time_hhmm}
-                      </button>
-                    ))
-                  : ['10:00', '11:30', '14:30', '16:00'].map((hhmm) => (
-                      <button
-                        key={hhmm}
-                        type="button"
-                        onClick={() => setSelectedSlot(hhmm)}
-                        className={`py-2 rounded-lg border text-xs font-medium cursor-pointer ${
-                          selectedSlot === hhmm
-                            ? 'bg-sr-indigo-700 text-white border-sr-indigo-700'
-                            : 'bg-white border-[#dcdfe9] text-tx'
-                        }`}
-                      >
-                        {hhmm}
-                      </button>
-                    ))}
-              </div>
+              <fieldset disabled={busy} className="space-y-2">
+                <legend className="text-sm font-semibold">Available times ({detail.agency.timezone})</legend>
+                {slotsFailed ? (
+                  <ErrorBanner message="We couldn’t load times for this date." onRetry={retrySlots} />
+                ) : (
+                  <p role="status" className="text-sm text-tx-secondary">
+                    {!reschedDate ? 'Choose a date to see available times.' : !slots ? 'Checking availability…' :
+                      slots.length === 0 ? 'No times available. Choose another date.' :
+                      `${slots.length} ${slots.length === 1 ? 'time' : 'times'} available.`}
+                  </p>
+                )}
+                <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                  {slots?.map((slot) => (
+                    <label key={slot.time_hhmm} className="flex min-h-11 cursor-pointer items-center gap-2 rounded-lg border border-form-control bg-white px-3 text-sm has-checked:border-sr-indigo-700 has-checked:bg-sr-indigo-100">
+                      <input required type="radio" name="reschedule-time" className="accent-sr-indigo-700"
+                        checked={selectedSlot === slot.time_hhmm} onChange={() => setSelectedSlot(slot.time_hhmm)} />
+                      {slot.time_hhmm}
+                    </label>
+                  ))}
+                </div>
+              </fieldset>
 
               <button
                 type="submit"
-                disabled={busy}
-                className="w-full h-10 rounded-full bg-sr-slate hover:opacity-90 disabled:opacity-60 text-white text-xs font-medium cursor-pointer"
+                disabled={busy || !selectedSlot}
+                className="action-link action-link-primary"
               >
-                {busy ? 'Rescheduling…' : `Confirm Reschedule to ${reschedDate} at ${selectedSlot}`}
+                {busy ? 'Rescheduling…' : 'Confirm new time'}
               </button>
             </form>
           )}
         </div>
       )}
+      <Modal
+        open={cancelOpen}
+        onClose={() => { if (!busy) setCancelOpen(false); }}
+        title="Cancel this visit?"
+        subtitle="The scheduled time will be released. You can book another visit later."
+      >
+        <div className="flex flex-wrap gap-2">
+          <button type="button" disabled={busy} onClick={() => setCancelOpen(false)} className="action-link action-link-secondary">
+            Keep visit
+          </button>
+          <button type="button" disabled={busy} onClick={handleCancel} className="action-link border-red-700 text-red-800 hover:bg-red-50">
+            {busy ? 'Cancelling…' : 'Yes, cancel visit'}
+          </button>
+        </div>
+      </Modal>
     </PortalShell>
   );
 }

@@ -1,3 +1,4 @@
+import { ScrollableTable } from '../ui/ScrollableTable';
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   EvaluationRunItem,
@@ -155,6 +156,7 @@ export function KnowledgeEvalPanel({ clientId, onNotify }: Props) {
               className="md:col-span-2 h-8 px-2.5 rounded-lg border border-[#dcdfe9]"
             />
             <select
+              aria-label="Knowledge source type"
               value={sourceType}
               onChange={(e) => setSourceType(e.target.value)}
               className="h-8 px-2.5 rounded-lg border border-[#dcdfe9] bg-white"
@@ -183,16 +185,15 @@ export function KnowledgeEvalPanel({ clientId, onNotify }: Props) {
           </button>
         </form>
 
-        <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse text-xs">
+        <ScrollableTable label="Evaluation results" className="w-full text-left border-collapse text-sm">
             <thead>
               <tr className="border-b border-[#e4e6ef] text-tx-tertiary font-matter-semi-mono text-[10px] uppercase">
-                <th className="py-2 pr-3">Title</th>
-                <th className="py-2 pr-3">Type</th>
-                <th className="py-2 pr-3">Version</th>
-                <th className="py-2 pr-3">Status</th>
-                <th className="py-2 pr-3">Security Scan</th>
-                <th className="py-2 text-right">Action</th>
+                <th scope="col" className="py-2 pr-3">Title</th>
+                <th scope="col" className="py-2 pr-3">Type</th>
+                <th scope="col" className="py-2 pr-3">Version</th>
+                <th scope="col" className="py-2 pr-3">Status</th>
+                <th scope="col" className="py-2 pr-3">Security Scan</th>
+                <th scope="col" className="py-2 text-right">Action</th>
               </tr>
             </thead>
             <tbody>
@@ -285,8 +286,7 @@ export function KnowledgeEvalPanel({ clientId, onNotify }: Props) {
                 </tr>
               )}
             </tbody>
-          </table>
-        </div>
+        </ScrollableTable>
       </div>
 
       {/* Phase 22 Digital Twin Evaluation */}

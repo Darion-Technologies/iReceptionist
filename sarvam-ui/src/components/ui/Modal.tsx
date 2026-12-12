@@ -1,4 +1,4 @@
-import React, { useEffect, useId } from 'react';
+import React, { useEffect, useId, useRef } from 'react';
 
 export interface ModalProps {
   open: boolean;
@@ -18,53 +18,61 @@ export function Modal({
   children,
 }: ModalProps) {
   const titleId = useId();
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const closeRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
     if (!open) return;
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        e.stopPropagation();
-        onClose();
-      }
+    const dialog = dialogRef.current;
+    if (!dialog) return;
+    const opener = document.activeElement;
+    dialog.showModal();
+    closeRef.current?.focus();
+
+    return () => {
+      dialog.close();
+      if (opener instanceof HTMLElement && opener.isConnected) opener.focus();
     };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [open, onClose]);
+  }, [open]);
 
   if (!open) return null;
 
   return (
-    <div
-      role="dialog"
+    <dialog
+      ref={dialogRef}
       aria-modal="true"
       aria-labelledby={titleId}
-      className="fixed inset-0 z-50 bg-black/40 backdrop-blur-xs flex items-center justify-center p-4"
-      onClick={onClose}
+      onCancel={(event) => {
+        event.preventDefault();
+        onClose();
+      }}
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+      className={`m-auto max-h-[calc(100dvh-2rem)] w-[calc(100%-2rem)] ${maxWidthClass} overflow-auto rounded-xl border border-portal-border-strong bg-white text-tx shadow-2xl backdrop:bg-black/50`}
     >
-      <div
-        className={`w-full ${maxWidthClass} rounded-xl bg-white border border-portal-border-strong shadow-2xl p-5 space-y-3.5 text-xs`}
-        onClick={(e) => e.stopPropagation()}
-      >
+      <div className="p-5 space-y-3.5 text-sm">
         <div className="flex items-start justify-between gap-3 pb-2 border-b border-portal-subtle">
           <div>
-            <h3 id={titleId} className="font-matter font-semibold text-base text-tx">
+            <h2 id={titleId} className="font-matter font-semibold text-lg">
               {title}
-            </h3>
-            {subtitle && <p className="text-[11px] text-tx-tertiary mt-0.5">{subtitle}</p>}
+            </h2>
+            {subtitle && <p className="mt-1 text-sm text-tx-secondary">{subtitle}</p>}
           </div>
           <button
+            ref={closeRef}
             type="button"
             onClick={onClose}
             aria-label="Close"
-            className="p-1 rounded-lg text-tx-tertiary hover:text-tx hover:bg-portal-bg cursor-pointer transition-colors"
+            className="flex h-11 w-11 shrink-0 cursor-pointer items-center justify-center rounded-lg text-tx-secondary hover:bg-portal-bg"
           >
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+            <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
               <path d="M18 6 6 18M6 6l12 12" />
             </svg>
           </button>
         </div>
         {children}
       </div>
-    </div>
+    </dialog>
   );
 }

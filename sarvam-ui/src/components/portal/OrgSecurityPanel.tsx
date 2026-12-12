@@ -1,3 +1,4 @@
+import { ScrollableTable } from '../ui/ScrollableTable';
 import React, { useCallback, useEffect, useState } from 'react';
 import { integrationsApi } from '../../lib/integrationsApi';
 import {
@@ -236,6 +237,7 @@ export function OrgSecurityPanel({ clientId, onNotify }: Props) {
               className="h-8 px-2.5 rounded-lg border border-[#dcdfe9]"
             />
             <select
+              aria-label="Department branch"
               value={deptBranchId}
               onChange={(e) => setDeptBranchId(e.target.value)}
               className="h-8 px-2 rounded-lg border border-[#dcdfe9] bg-white"
@@ -291,14 +293,13 @@ export function OrgSecurityPanel({ clientId, onNotify }: Props) {
         {invites.length === 0 ? (
           <p className="text-xs text-tx-secondary">No team invites issued yet.</p>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse text-xs">
+          <ScrollableTable label="Audit events" className="w-full text-left border-collapse text-sm">
               <thead>
                 <tr className="border-b border-[#e4e6ef] text-tx-tertiary font-matter-semi-mono text-[10px] uppercase">
-                  <th className="py-2 pr-3">Email</th>
-                  <th className="py-2 pr-3">Role</th>
-                  <th className="py-2 pr-3">Status</th>
-                  <th className="py-2 text-right">Action</th>
+                  <th scope="col" className="py-2 pr-3">Email</th>
+                  <th scope="col" className="py-2 pr-3">Role</th>
+                  <th scope="col" className="py-2 pr-3">Status</th>
+                  <th scope="col" className="py-2 text-right">Action</th>
                 </tr>
               </thead>
               <tbody>
@@ -323,8 +324,7 @@ export function OrgSecurityPanel({ clientId, onNotify }: Props) {
                   </tr>
                 ))}
               </tbody>
-            </table>
-          </div>
+          </ScrollableTable>
         )}
       </div>
 

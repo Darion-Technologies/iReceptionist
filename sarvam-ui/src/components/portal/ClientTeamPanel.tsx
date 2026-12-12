@@ -96,10 +96,11 @@ export function ClientTeamPanel({
         </div>
         <div className="p-4 space-y-3 text-xs">
           <div>
-            <label className="block font-medium text-tx mb-1">Teammate Work Email</label>
+            <label htmlFor="client-team-panel-inviteEmail" className="block font-medium text-tx mb-1">Teammate Work Email</label>
             <input
               type="email"
               required
+              id="client-team-panel-inviteEmail"
               value={inviteEmail}
               onChange={(e) => onInviteEmailChange(e.target.value)}
               placeholder="coordinator@company.in"
@@ -107,8 +108,9 @@ export function ClientTeamPanel({
             />
           </div>
           <div>
-            <label className="block font-medium text-tx mb-1">Portal Role</label>
+            <label htmlFor="client-team-panel-inviteRole" className="block font-medium text-tx mb-1">Portal Role</label>
             <select
+              id="client-team-panel-inviteRole"
               value={inviteRole}
               onChange={(e) => onInviteRoleChange(e.target.value as TeamMember['role'])}
               className="w-full h-9 px-3 rounded-lg border border-portal-border-strong bg-white"

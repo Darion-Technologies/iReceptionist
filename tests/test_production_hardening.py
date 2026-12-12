@@ -214,7 +214,10 @@ def test_pdf_invoice_dunning_sweep_and_dpdp_erasure(tmp_path: Path) -> None:
     assert pdf_res.status_code == 200
     assert pdf_res.headers["content-type"] == "application/pdf"
     assert pdf_res.content.startswith(b"%PDF-1.4")
-    assert inv.invoice_number.encode("ascii") in pdf_res.content
+    assert pdf_res.headers["content-disposition"] == (
+        f'attachment; filename="{inv.invoice_number.replace("/", "-")}.pdf"'
+    )
+    assert pdf_res.content.rstrip().endswith(b"%%EOF")
 
     # Push usage over 80% on Starter (400 mins -> 330 mins) & verify dunning Day 14 pause
     billing_store.update_subscription("darion_demo_realty", plan_code="starter")

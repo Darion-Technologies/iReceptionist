@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { DashboardNavItem, DashboardShell } from '../components/DashboardShell';
 import { ClientBillingPanel } from '../components/portal/ClientBillingPanel';
@@ -8,7 +8,7 @@ import { ClientIntegrationsPanel } from '../components/portal/ClientIntegrations
 import { ClientInventoryPanel } from '../components/portal/ClientInventoryPanel';
 import { ClientLeadsPanel } from '../components/portal/ClientLeadsPanel';
 import { ClientPortalModals } from '../components/portal/ClientPortalModals';
-import { ClientSchedulePanel } from '../components/portal/ClientSchedulePanel';
+import { ClientSchedulePanel, isBookableSlot } from '../components/portal/ClientSchedulePanel';
 import { ClientSupportPanel } from '../components/portal/ClientSupportPanel';
 import { ClientTeamPanel } from '../components/portal/ClientTeamPanel';
 import { KnowledgeEvalPanel } from '../components/portal/KnowledgeEvalPanel';
@@ -58,17 +58,7 @@ const VERTICAL_LABELS = {
   },
 };
 
-function generateDaySlots(startHour: number, endHour: number, stepMin: number): string[] {
-  const out: string[] = [];
-  let mins = startHour * 60;
-  while (mins < endHour * 60) {
-    const h = String(Math.floor(mins / 60)).padStart(2, '0');
-    const m = String(mins % 60).padStart(2, '0');
-    out.push(`${h}:${m}`);
-    mins += stepMin;
-  }
-  return out;
-}
+const clientSections = ['schedule', 'recovery', 'knowledge', 'leads', 'calls', 'inventory', 'calendar', 'integrations', 'team', 'security', 'usage', 'support'] as const;
 
 export function ClientPortalPage() {
   const { clientId = '' } = useParams();
@@ -80,20 +70,13 @@ export function ClientPortalPage() {
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [actionBusy, setActionBusy] = useState(false);
-  const [activeNav, setActiveNav] = useState<
-    | 'schedule'
-    | 'recovery'
-    | 'knowledge'
-    | 'leads'
-    | 'calls'
-    | 'inventory'
-    | 'calendar'
-    | 'integrations'
-    | 'team'
-    | 'security'
-    | 'usage'
-    | 'support'
-  >('schedule');
+  const activeNav = clientSections.find((section) => section === searchParams.get('section')) ?? 'schedule';
+  const setActiveNav = (id: string) => {
+    if (id === activeNav || !clientSections.some((section) => section === id)) return;
+    const next = new URLSearchParams(searchParams);
+    next.set('section', id);
+    setSearchParams(next, { preventScrollReset: true });
+  };
 
   // Support state
   const [supportData, setSupportData] = useState<ClientSupportResponse | null>(null);
@@ -134,8 +117,13 @@ export function ClientPortalPage() {
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [projectFilter, setProjectFilter] = useState<string>('all');
   const [timelineDate, setTimelineDate] = useState(() => localTomorrowIso());
-  const [liveSlots, setLiveSlots] = useState<ClientSlotsResponse | null>(null);
-  const [slotsLoading, setSlotsLoading] = useState(false);
+  const [slotResult, setSlotResult] = useState<{ key: string; data: ClientSlotsResponse | null } | null>(null);
+  const slotRequest = useRef(0);
+  const timelineKey = `${clientId}/${timelineDate}`;
+  const activeTimelineKey = useRef(timelineKey);
+  const completedSlots = slotResult?.key === timelineKey ? slotResult : null;
+  const liveSlots = completedSlots?.data ?? null;
+  const slotsLoading = Boolean(timelineDate && !completedSlots);
   const [copiedLink, setCopiedLink] = useState(false);
 
   // Calendar sync form
@@ -148,8 +136,17 @@ export function ClientPortalPage() {
   const [oauthNotice, setOauthNotice] = useState<string | null>(null);
 
   // Transcript inspector
-  const [selectedCallId, setSelectedCallId] = useState<string | null>(null);
-  const [transcriptEntries, setTranscriptEntries] = useState<TranscriptEntry[]>([]);
+  const dashboardRequest = useRef(0);
+  const [selectedCall, setSelectedCall] = useState<{ clientId: string; id: string } | null>(null);
+  const [transcript, setTranscript] = useState<{
+    clientId: string;
+    callId: string;
+    status: 'loading' | 'ready' | 'error';
+    entries: TranscriptEntry[];
+  } | null>(null);
+  const [transcriptAttempt, setTranscriptAttempt] = useState(0);
+  const selectedCallId = selectedCall?.clientId === clientId ? selectedCall.id : null;
+  const currentTranscript = transcript?.clientId === clientId && transcript.callId === selectedCallId ? transcript : null;
 
   // Modals & workspace profile state
   const [bookOpen, setBookOpen] = useState(false);
@@ -200,6 +197,11 @@ export function ClientPortalPage() {
   const [cfgSaving, setCfgSaving] = useState(false);
 
   const isSuperadmin = authMe?.user?.global_role === 'superadmin';
+  const canManageBilling = isSuperadmin || authMe?.auth_mode === 'open' || Boolean(
+    authMe?.user?.memberships.some((membership) =>
+      membership.client_id === clientId && (membership.role === 'client_owner' || membership.role === 'client_manager')
+    )
+  );
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -207,38 +209,48 @@ export function ClientPortalPage() {
   };
 
   const loadSlots = async (id: string, dateStr: string) => {
-    setSlotsLoading(true);
+    const key = `${id}/${dateStr}`;
+    if (!dateStr || key !== activeTimelineKey.current) return;
+    const request = ++slotRequest.current;
+    setSlotResult(null);
     try {
       const res = await apiFetch<ClientSlotsResponse>(
         `/api/v1/clients/${encodeURIComponent(id)}/slots?date=${encodeURIComponent(dateStr)}`
       );
-      setLiveSlots(res);
+      if (request === slotRequest.current) setSlotResult({ key, data: res });
     } catch {
-      setLiveSlots(null);
-    } finally {
-      setSlotsLoading(false);
+      if (request === slotRequest.current) setSlotResult({ key, data: null });
     }
   };
 
-  const selectCallTranscript = async (callSessionId: string, switchTab = true) => {
-    setSelectedCallId(callSessionId);
+  const selectCallTranscript = (callId: string, switchTab = true) => {
+    setSelectedCall({ clientId, id: callId });
     if (switchTab) setActiveNav('calls');
-    try {
-      const entries = await apiFetch<TranscriptEntry[]>(`/api/v1/calls/${callSessionId}/transcript`);
-      setTranscriptEntries(entries);
-    } catch (err) {
-      setTranscriptEntries([]);
-      showToast(err instanceof Error ? err.message : 'Failed to load transcript from PostgreSQL.');
-    }
   };
+
+  useEffect(() => {
+    if (activeNav !== 'calls' || !selectedCallId) return;
+    const request = new AbortController();
+    setTranscript({ clientId, callId: selectedCallId, status: 'loading', entries: [] });
+    apiFetch<TranscriptEntry[]>(`/api/v1/calls/${encodeURIComponent(selectedCallId)}/transcript`, { signal: request.signal })
+      .then((entries) => {
+        if (!request.signal.aborted) setTranscript({ clientId, callId: selectedCallId, status: 'ready', entries });
+      })
+      .catch(() => {
+        if (!request.signal.aborted) setTranscript({ clientId, callId: selectedCallId, status: 'error', entries: [] });
+      });
+    return () => request.abort();
+  }, [activeNav, clientId, selectedCallId, transcriptAttempt]);
 
   const loadDashboard = async (id: string) => {
+    const request = ++dashboardRequest.current;
     setLoading(true);
     setLoadError(null);
     try {
       const res = await apiFetch<ClientDashboardResponse>(
         `/api/v1/clients/${encodeURIComponent(id)}/dashboard`
       );
+      if (request !== dashboardRequest.current) return;
       setData({ ...res, isFallback: false });
       setBookProject(res.client.inventory[0]?.name ?? '');
       setWsName(res.client.agency.name);
@@ -252,19 +264,19 @@ export function ClientPortalPage() {
       setCalDuration(res.client.integrations.visit_duration_minutes || 60);
       setCalStartHour(res.client.integrations.slot_window_start_hour ?? 9);
       setCalEndHour(res.client.integrations.slot_window_end_hour ?? 19);
-      if (res.calls.length > 0 && !selectedCallId) {
-        void selectCallTranscript(res.calls[0].id, false);
-      }
+      setSelectedCall((current) =>
+        current?.clientId === id ? current : (res.calls[0] ? { clientId: id, id: res.calls[0].id } : null)
+      );
     } catch (err) {
+      if (request !== dashboardRequest.current) return;
       setData(createEmptyDashboard(id));
       setBookProject('');
-      setSelectedCallId(null);
-      setTranscriptEntries([]);
+      setSelectedCall((current) => current?.clientId === id ? null : current);
       setLoadError(
         err instanceof Error ? err.message : 'Unable to load dashboard from PostgreSQL API.'
       );
     } finally {
-      setLoading(false);
+      if (request === dashboardRequest.current) setLoading(false);
     }
   };
 
@@ -329,6 +341,7 @@ export function ClientPortalPage() {
   }, [clientId]);
 
   useEffect(() => {
+    activeTimelineKey.current = timelineKey;
     void loadSlots(clientId, timelineDate);
   }, [clientId, timelineDate]);
 
@@ -336,8 +349,11 @@ export function ClientPortalPage() {
     const connected = searchParams.get('google_connected');
     const googleEmail = searchParams.get('google_email');
     const googleError = searchParams.get('google_error');
+    const cfOrderId = searchParams.get('cf_order_id');
+    if (!connected && !googleError && !cfOrderId) return;
+    const next = new URLSearchParams(searchParams);
     if (connected || googleError) {
-      setActiveNav('calendar');
+      next.set('section', 'calendar');
       if (connected === '1') {
         showToast(
           googleEmail
@@ -348,18 +364,13 @@ export function ClientPortalPage() {
       } else if (googleError) {
         setOauthNotice(googleError);
       }
-      const next = new URLSearchParams(searchParams);
       next.delete('google_connected');
       next.delete('google_email');
       next.delete('google_error');
-      setSearchParams(next, { replace: true });
     }
-    const cfOrderId = searchParams.get('cf_order_id');
     if (cfOrderId) {
-      setActiveNav('usage');
-      const next = new URLSearchParams(searchParams);
+      next.set('section', 'usage');
       next.delete('cf_order_id');
-      setSearchParams(next, { replace: true });
       apiFetch<{ verified: boolean; order_status: string }>(
         `/api/v1/clients/${encodeURIComponent(clientId)}/billing/cashfree/verify`,
         { method: 'POST', body: JSON.stringify({ order_id: cfOrderId }) }
@@ -376,6 +387,7 @@ export function ClientPortalPage() {
           showToast(err instanceof Error ? err.message : 'Could not verify Cashfree payment.');
         });
     }
+    setSearchParams(next, { replace: true });
   }, [clientId, searchParams, setSearchParams]);
 
   const handleGoogleSignIn = async () => {
@@ -565,7 +577,7 @@ export function ClientPortalPage() {
 
   const handleDeleteBooking = async (bookingId: string) => {
     if (actionBusy) return;
-    if (!window.confirm('Delete this booking permanently from PostgreSQL?')) return;
+    if (!window.confirm('Permanently delete this booking?')) return;
     setActionBusy(true);
     try {
       await apiFetch(`/api/v1/bookings/${encodeURIComponent(bookingId)}`, { method: 'DELETE' });
@@ -646,10 +658,7 @@ export function ClientPortalPage() {
     setActionBusy(true);
     try {
       await apiFetch(`/api/v1/calls/${encodeURIComponent(callSessionId)}`, { method: 'DELETE' });
-      if (selectedCallId === callSessionId) {
-        setSelectedCallId(null);
-        setTranscriptEntries([]);
-      }
+      setSelectedCall((current) => current?.id === callSessionId ? null : current);
       await loadDashboard(clientId);
       showToast('Call session deleted.');
     } catch (err) {
@@ -828,7 +837,7 @@ export function ClientPortalPage() {
   };
 
   const handleCheckout = async () => {
-    if (checkoutBusy) return;
+    if (checkoutBusy || !canManageBilling || (!cashfreeConfigured && !directUpiConfigured)) return;
     setCheckoutBusy(true);
     try {
       const res = await apiFetch<{
@@ -933,9 +942,9 @@ export function ClientPortalPage() {
     }
   };
 
-  const handleSaveSubscription = async (e: React.FormEvent) => {
+  const handleSaveSubscription = async (e: React.FormEvent, applyPlan = false) => {
     e.preventDefault();
-    if (subSaving) return;
+    if (subSaving || !canManageBilling) return;
     setSubSaving(true);
     try {
       const payload: Record<string, string> = {
@@ -943,7 +952,7 @@ export function ClientPortalPage() {
         gstin: subGstin,
         billing_email: subEmail,
       };
-      if (!(cashfreeConfigured || directUpiConfigured) || isSuperadmin) {
+      if (applyPlan && isSuperadmin) {
         payload.plan_code = subPlan;
         payload.billing_cycle = subCycle;
       }
@@ -1028,11 +1037,28 @@ export function ClientPortalPage() {
     }
   };
 
-  const copyBookingLink = () => {
-    const url = `${window.location.origin}/book/${data.client.client_id}`;
-    navigator.clipboard?.writeText(url);
-    setCopiedLink(true);
-    globalThis.setTimeout(() => setCopiedLink(false), 1800);
+  const copyBookingLink = async () => {
+    const url = `${window.location.origin}/book/${encodeURIComponent(data.client.client_id)}`;
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopiedLink(true);
+      globalThis.setTimeout(() => setCopiedLink(false), 1800);
+    } catch {
+      showToast('Could not copy the booking link. Open the public booking page to copy it from the address bar.');
+    }
+  };
+
+  const openScheduleBooking = (timeHhmm?: string) => {
+    const slot = liveSlots?.slots.find((candidate) =>
+      (!timeHhmm || candidate.time_hhmm === timeHhmm) && isBookableSlot(candidate)
+    );
+    if (timeHhmm && !slot) {
+      void loadSlots(clientId, timelineDate);
+      showToast('That time is no longer open. Choose another available time.');
+      return;
+    }
+    setBookTime(slot ? `${timelineDate}T${slot.time_hhmm}` : '');
+    setBookOpen(true);
   };
 
   const terms = VERTICAL_LABELS[data.client.vertical] ?? VERTICAL_LABELS.real_estate;
@@ -1060,7 +1086,7 @@ export function ClientPortalPage() {
       data.leads.filter(
         (l) =>
           !q ||
-          `${l.caller_name} ${l.caller_phone} ${l.preferred_locations.join(' ')} ${l.qualification_notes}`
+          `${l.caller_name} ${l.caller_phone} ${l.preferred_locations.join(' ')} ${l.asset_category} ${l.acquisition_timeline} ${l.qualification_status} ${l.qualification_notes}`
             .toLowerCase()
             .includes(q)
       ),
@@ -1072,67 +1098,30 @@ export function ClientPortalPage() {
       data.calls.filter(
         (c) =>
           !q ||
-          `${c.caller_number} ${c.called_did} ${c.room_name} ${c.telephony_provider}`
+          `${c.caller_number} ${c.called_did} ${c.room_name} ${c.telephony_provider} ${c.status}`
             .toLowerCase()
             .includes(q)
       ),
     [data.calls, q]
   );
 
-  const daySlots = useMemo(
-    () =>
-      generateDaySlots(
-        data.client.integrations.slot_window_start_hour,
-        data.client.integrations.slot_window_end_hour,
-        data.client.integrations.visit_duration_minutes
-      ),
-    [data.client.integrations]
-  );
-
-  const bookingsOnDate = useMemo(() => {
-    const map = new Map<string, (typeof data.bookings)[number]>();
-    data.bookings.forEach((b) => {
-      if (b.confirmation_status === 'cancelled') return;
-      if (b.scheduled_start.startsWith(timelineDate)) {
-        const hhmm = b.scheduled_start.slice(11, 16);
-        map.set(hhmm, b);
-      }
-    });
-    return map;
-  }, [data.bookings, timelineDate]);
-
   const navItems: DashboardNavItem[] = [
-    { id: 'schedule', label: `${terms.visitNoun} & Slots`, iconKey: 'calendar', badge: data.bookings.length },
-    { id: 'recovery', label: 'BI & Recovery', iconKey: 'studio' },
-    { id: 'knowledge', label: 'Knowledge & Evals', iconKey: 'doc' },
-    { id: 'leads', label: 'Leads CRM', iconKey: 'work', badge: data.leads.length },
-    { id: 'calls', label: 'Call Logs', iconKey: 'phone', badge: data.calls.length },
-    { id: 'inventory', label: `${terms.itemPlural} & FAQs`, iconKey: 'doc', badge: data.client.inventory.length },
-    {
-      id: 'calendar',
-      label: 'Calendar Sync',
-      iconKey: 'calendar',
-      badge: liveSlots?.google_sync.connected ? 'Live' : 'Local',
-    },
-    { id: 'integrations', label: 'Integrations & Tools', iconKey: 'plug' },
-    { id: 'team', label: 'Team & Setup', iconKey: 'shield', badge: members.length || undefined },
-    { id: 'security', label: 'Org & Audit', iconKey: 'shield' },
-    {
-      id: 'usage',
-      label: 'Usage & Plan',
-      iconKey: 'pricing',
-      badge: usageSummary ? `${usageSummary.usage.minutes_pct}%` : undefined,
-    },
-    {
-      id: 'support',
-      label: 'Support & SLA',
-      iconKey: 'doc',
-      badge: supportData
-        ? supportData.tickets.filter((t) => t.status !== 'resolved').length || undefined
-        : undefined,
-    },
+    { id: 'schedule', label: `${terms.visitNoun} & slots`, iconKey: 'calendar', group: 'Operations' },
+    { id: 'calls', label: 'Calls', iconKey: 'phone', group: 'Operations' },
+    { id: 'leads', label: 'Leads', iconKey: 'work', group: 'Operations' },
+    { id: 'recovery', label: 'Follow-up & reporting', iconKey: 'studio', group: 'Operations' },
+    { id: 'inventory', label: `${terms.itemPlural} & FAQs`, iconKey: 'doc', group: 'Receptionist' },
+    { id: 'knowledge', label: 'Knowledge & tests', iconKey: 'doc', group: 'Receptionist' },
+    { id: 'calendar', label: 'Calendar', iconKey: 'calendar', group: 'Receptionist' },
+    { id: 'integrations', label: 'Integrations', iconKey: 'plug', group: 'Receptionist' },
+    { id: 'team', label: 'Team & setup', iconKey: 'shield', group: 'Workspace' },
+    { id: 'security', label: 'Security & audit', iconKey: 'shield', group: 'Workspace' },
+    { id: 'usage', label: 'Plan & billing', iconKey: 'pricing', group: 'Workspace' },
+    { id: 'support', label: 'Support', iconKey: 'doc', group: 'Workspace' },
   ];
 
+  const searchPlaceholder = activeNav === 'schedule' ? 'Search visits' : activeNav === 'calls' ? 'Search calls' : 'Search leads';
+  const searchable = ['schedule', 'leads', 'calls'].includes(activeNav);
   const sectionTitle = navItems.find((n) => n.id === activeNav)?.label ?? terms.visitNoun;
 
   return (
@@ -1140,15 +1129,15 @@ export function ClientPortalPage() {
       roleLabel="Client Portal"
       clientId={clientId}
       workspaceName={data.client.agency.name}
-      workspaceSub={`${data.client.agency.city} · ${terms.ownerNoun}: ${data.client.agency.failover_agent_name}`}
-      breadcrumbSection={`${data.client.agency.name} / ${sectionTitle}`}
+      workspaceSub={data.client.agency.city}
+      sectionTitle={sectionTitle}
+      showSectionArtwork={activeNav === 'schedule'}
       navItems={navItems}
       activeNavId={activeNav}
-      onSelectNav={(id) => setActiveNav(id as typeof activeNav)}
+      onSelectNav={setActiveNav}
       searchQuery={searchQuery}
-      onSearchChange={setSearchQuery}
-      searchPlaceholder="Search caller, phone, project..."
-      isFallback={data.isFallback}
+      onSearchChange={searchable ? setSearchQuery : undefined}
+      searchPlaceholder={searchPlaceholder}
       workspaceSwitcher={
         data.all_clients.length > 1 ? (
           <select
@@ -1166,28 +1155,18 @@ export function ClientPortalPage() {
         ) : undefined
       }
       actions={
-        <>
-          <Link
-            to={`/agent-builder/${encodeURIComponent(clientId)}`}
-            className="h-8 px-3 rounded-lg border border-sr-indigo-200 bg-sr-indigo-50/70 hover:bg-sr-indigo-100 text-xs font-medium text-sr-indigo-900 flex items-center transition-colors"
-          >
-            Prompt Builder
-          </Link>
-          <button
-            type="button"
-            onClick={copyBookingLink}
-            className="h-8 px-3 rounded-lg border border-portal-border-strong bg-white hover:bg-portal-bg text-xs font-medium text-tx cursor-pointer transition-colors"
-          >
-            {copiedLink ? 'Copied /book ✓' : 'Copy Booking Link'}
-          </button>
-          <button
-            type="button"
-            onClick={() => setBookOpen(true)}
-            className="h-8 px-3.5 rounded-lg bg-sr-indigo-700 hover:bg-sr-indigo-800 text-white text-xs font-medium cursor-pointer transition-colors"
-          >
-            + Book {terms.visitNoun.slice(0, -1)}
-          </button>
-        </>
+        activeNav === 'schedule' ? (
+          <>
+            <button type="button" onClick={copyBookingLink} className="action-link action-link-secondary text-sm">
+              {copiedLink ? 'Link copied' : 'Copy booking link'}
+            </button>
+            <button type="button" onClick={() => openScheduleBooking()} className="action-link action-link-primary text-sm">
+              New booking
+            </button>
+          </>
+        ) : activeNav === 'knowledge' ? (
+          <Link to={`/agent-builder/${encodeURIComponent(clientId)}`} className="action-link action-link-secondary text-sm">Agent Studio</Link>
+        ) : undefined
       }
     >
       {usageSummary && usageSummary.usage.quota_alert !== 'ok' && (
@@ -1217,7 +1196,7 @@ export function ClientPortalPage() {
 
       {loadError && (
         <ErrorBanner
-          message={`API / Database error: ${loadError}`}
+          message={`Couldn’t load the workspace. ${loadError}`}
           onRetry={() => loadDashboard(clientId)}
         />
       )}
@@ -1230,51 +1209,6 @@ export function ClientPortalPage() {
           </button>
         </div>
       )}
-
-      {/* Compact 4-Stat Metric Row */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
-        {[
-          {
-            label: `Confirmed ${terms.visitNoun}`,
-            value: data.stats.confirmed_bookings,
-            sub: `${data.stats.total_bookings} total scheduled`,
-            tone: 'text-sr-indigo-700',
-          },
-          {
-            label: `Completed ${terms.visitNoun}`,
-            value: data.stats.completed_bookings,
-            sub: 'Verified outcomes',
-            tone: 'text-emerald-700',
-          },
-          {
-            label: 'Qualified Leads',
-            value: `${data.stats.qualified_leads} / ${data.stats.total_leads}`,
-            sub: 'Auto-evaluated rules',
-            tone: 'text-tx',
-          },
-          {
-            label: 'Inbound Calls Logged',
-            value: data.stats.total_calls,
-            sub: `${data.client.voice_pipeline.stt_model} · ${data.client.voice_pipeline.tts_model}`,
-            tone: 'text-tx',
-          },
-        ].map((kpi) => (
-          <div
-            key={kpi.label}
-            className="rounded-xl border border-portal-border bg-white px-4 py-3.5 flex flex-col justify-between"
-          >
-            <span className="font-matter-semi-mono text-[10px] uppercase tracking-wider text-tx-tertiary">
-              {kpi.label}
-            </span>
-            <div className="flex items-baseline justify-between gap-2 mt-1.5">
-              <span className={`font-matter font-semibold text-2xl tabular-nums ${kpi.tone}`}>
-                {loading ? '—' : kpi.value}
-              </span>
-              <span className="text-[11px] text-tx-tertiary truncate">{kpi.sub}</span>
-            </div>
-          </div>
-        ))}
-      </div>
 
       {activeNav === 'schedule' && (
         <ClientSchedulePanel
@@ -1291,8 +1225,7 @@ export function ClientPortalPage() {
           onTimelineDateChange={setTimelineDate}
           liveSlots={liveSlots}
           slotsLoading={slotsLoading}
-          daySlots={daySlots}
-          bookingsOnDate={bookingsOnDate}
+          onRetrySlots={() => void loadSlots(clientId, timelineDate)}
           actionBusy={actionBusy}
           onEditBooking={(b) => {
             setEditingBooking(b);
@@ -1303,16 +1236,18 @@ export function ClientPortalPage() {
           onSelectCallTranscript={selectCallTranscript}
           onBookingStatus={handleBookingStatus}
           onDeleteBooking={handleDeleteBooking}
-          onQuickBookSlot={(timeHhmm) => {
-            setBookTime(`${timelineDate}T${timeHhmm}`);
-            setBookOpen(true);
-          }}
+          onQuickBookSlot={openScheduleBooking}
         />
       )}
 
       {activeNav === 'leads' && (
         <ClientLeadsPanel
-          leads={filteredLeads}
+          clientId={clientId}
+          timezone={data.client.agency.timezone}
+          allLeads={data.client.client_id === clientId ? data.leads : []}
+          leads={data.client.client_id === clientId ? filteredLeads : []}
+          loading={loading && (data.client.client_id !== clientId || Boolean(data.isFallback))}
+          unavailable={Boolean(data.isFallback)}
           busy={actionBusy}
           onStatusChange={handleLeadStatus}
           onEditLead={openLeadEditor}
@@ -1322,9 +1257,16 @@ export function ClientPortalPage() {
 
       {activeNav === 'calls' && (
         <ClientCallsPanel
-          calls={filteredCalls}
+          clientId={clientId}
+          timezone={data.client.agency.timezone}
+          allCalls={data.client.client_id === clientId ? data.calls : []}
+          calls={data.client.client_id === clientId ? filteredCalls : []}
+          loading={loading && (data.client.client_id !== clientId || Boolean(data.isFallback))}
+          unavailable={Boolean(data.isFallback)}
           selectedCallId={selectedCallId}
-          transcriptEntries={transcriptEntries}
+          transcriptEntries={currentTranscript?.entries ?? []}
+          transcriptStatus={currentTranscript?.status ?? (selectedCallId ? 'loading' : 'idle')}
+          onRetryTranscript={() => setTranscriptAttempt((attempt) => attempt + 1)}
           busy={actionBusy}
           onSelectCall={(callId) => selectCallTranscript(callId, false)}
           onReportIssue={(callId) => {
@@ -1449,6 +1391,8 @@ export function ClientPortalPage() {
 
       {activeNav === 'usage' && (
         <ClientBillingPanel
+          clientId={clientId}
+          canManageBilling={canManageBilling}
           timezone={data.client.agency.timezone}
           usageSummary={usageSummary}
           invoices={invoices}

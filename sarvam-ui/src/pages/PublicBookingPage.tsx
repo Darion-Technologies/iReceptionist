@@ -1,318 +1,275 @@
-import React, { useEffect, useState } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { PortalShell } from '../components/PortalShell';
-import { GlowButton } from '../components/SarvamPrimitives';
-import {
-  apiFetch,
-  ClientConfig,
-  ClientSlotsResponse,
-  createEmptyClientConfig,
-  EnrichedBooking,
-} from '../lib/api';
-import { localTomorrowIso } from '../lib/navigation';
+import { EmptyState, ErrorBanner } from '../components/ui/StateViews';
+import { apiFetch, type ClientConfig, type ClientSlotsResponse, type EnrichedBooking } from '../lib/api';
+import { localDateIso, localTomorrowIso } from '../lib/navigation';
+
+const fieldClass = 'app-field mt-1 block';
+const optionClass = 'flex min-h-11 cursor-pointer items-center gap-2 rounded-lg border border-form-control bg-white p-3 text-sm has-checked:border-sr-indigo-700 has-checked:bg-sr-indigo-100';
 
 export function PublicBookingPage() {
   const { clientId = '' } = useParams();
-  const [config, setConfig] = useState<ClientConfig>(() => createEmptyClientConfig(clientId));
-  const [isFallback, setIsFallback] = useState(false);
+  return <BookingPage key={clientId} clientId={clientId} />;
+}
 
-  const [selectedProject, setSelectedProject] = useState('');
-  const [dateStr, setDateStr] = useState(() => localTomorrowIso());
-  const [slotsData, setSlotsData] = useState<ClientSlotsResponse | null>(null);
-  const [slotsError, setSlotsError] = useState<string | null>(null);
-  const [selectedSlot, setSelectedSlot] = useState('');
-  const [prospectName, setProspectName] = useState('');
-  const [prospectPhone, setProspectPhone] = useState('+91');
-  const [notes, setNotes] = useState('');
-  const [bookedResult, setBookedResult] = useState<Partial<EnrichedBooking> | null>(null);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [submitting, setSubmitting] = useState(false);
+function BookingPage({ clientId }: { clientId: string }) {
+  const [config, setConfig] = useState<ClientConfig | null>(null);
+  const [failed, setFailed] = useState(false);
+  const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
-    (async () => {
-      try {
-        const cfg = await apiFetch<ClientConfig>(`/api/v1/public/clients/${encodeURIComponent(clientId)}`);
-        setConfig(cfg);
-        setSelectedProject(cfg.inventory[0]?.name ?? '');
-        setIsFallback(false);
-      } catch (err) {
-        setConfig(createEmptyClientConfig(clientId));
-        setSelectedProject('');
-        setIsFallback(true);
-        setErrorMsg(err instanceof Error ? err.message : 'Unable to load tenant configuration.');
-      }
-    })();
-  }, [clientId]);
+    const request = new AbortController();
+    apiFetch<ClientConfig>(`/api/v1/public/clients/${encodeURIComponent(clientId)}`, { signal: request.signal })
+      .then((data) => {
+        if (!request.signal.aborted) setConfig(data);
+      })
+      .catch(() => {
+        if (!request.signal.aborted) setFailed(true);
+      });
+    return () => request.abort();
+  }, [clientId, attempt]);
 
-  const loadSlots = async (targetDate: string) => {
-    setSlotsError(null);
-    try {
-      const res = await apiFetch<ClientSlotsResponse>(
-        `/api/v1/clients/${encodeURIComponent(clientId)}/slots?date=${encodeURIComponent(targetDate)}`
-      );
-      setSlotsData(res);
-      const firstOpen = res.slots.find((s) => s.available);
-      setSelectedSlot(firstOpen ? firstOpen.time_hhmm : '');
-    } catch (err) {
-      setSlotsData(null);
-      setSelectedSlot('');
-      setSlotsError(
-        err instanceof Error ? err.message : 'Unable to fetch live slot availability.'
-      );
-    }
+  return (
+    <PortalShell audience="visitor" title={config ? `Schedule a visit with ${config.agency.name}` : 'Schedule a visit'}>
+      {config ? (
+        config.inventory.length ? (
+          <BookingForm config={config} />
+        ) : (
+          <div className="rounded-xl border border-portal-border bg-white">
+            <EmptyState title="Online booking is unavailable" description="Contact the business directly to arrange a visit." />
+          </div>
+        )
+      ) : failed ? (
+        <ErrorBanner
+          message="We couldn’t open this booking page. Check the link or try again."
+          onRetry={() => {
+            setFailed(false);
+            setAttempt((value) => value + 1);
+          }}
+        />
+      ) : (
+        <p role="status" className="text-sm text-tx-secondary">Loading booking page…</p>
+      )}
+    </PortalShell>
+  );
+}
+
+function BookingForm({ config }: { config: ClientConfig }) {
+  const { client_id: clientId, agency: { timezone }, inventory } = config;
+  const [projectId, setProjectId] = useState(() => inventory.length === 1 ? inventory[0].project_id : '');
+  const [date, setDate] = useState(() => localTomorrowIso(timezone));
+  const [slots, setSlots] = useState<ClientSlotsResponse | null>(null);
+  const [slotsFailed, setSlotsFailed] = useState(false);
+  const [availabilityAttempt, setAvailabilityAttempt] = useState(0);
+  const [time, setTime] = useState('');
+  const [name, setName] = useState('');
+  const [phone, setPhone] = useState('');
+  const [notes, setNotes] = useState('');
+  const [booking, setBooking] = useState<EnrichedBooking | null>(null);
+  const [error, setError] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const confirmationRef = useRef<HTMLHeadingElement>(null);
+  const formRef = useRef<HTMLFormElement>(null);
+
+  useEffect(() => {
+    if (!date || booking) return;
+    const request = new AbortController();
+    apiFetch<ClientSlotsResponse>(
+      `/api/v1/clients/${encodeURIComponent(clientId)}/slots?date=${encodeURIComponent(date)}`,
+      { signal: request.signal },
+    )
+      .then((data) => {
+        if (!request.signal.aborted) setSlots(data);
+      })
+      .catch(() => {
+        if (!request.signal.aborted) setSlotsFailed(true);
+      });
+    return () => request.abort();
+  }, [availabilityAttempt, booking, clientId, date]);
+
+  useEffect(() => {
+    if (booking) confirmationRef.current?.focus();
+  }, [booking]);
+
+  const selectedProject = inventory.find((item) => item.project_id === projectId);
+  const availableTimes = slots?.date === date ? slots.slots.filter((slot) => slot.available) : [];
+  const canBook = selectedProject && availableTimes.some((slot) => slot.time_hhmm === time);
+
+  const resetAvailability = () => {
+    setSlots(null);
+    setSlotsFailed(false);
+    setTime('');
   };
 
-  useEffect(() => {
-    loadSlots(dateStr);
-  }, [clientId, dateStr]);
+  const retryAvailability = () => {
+    resetAvailability();
+    setAvailabilityAttempt((value) => value + 1);
+  };
 
-  const displayedSlots = slotsData?.slots ?? [];
-
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (submitting) return;
-    setErrorMsg(null);
+  const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!canBook || submitting) return;
+    setError('');
     setSubmitting(true);
-    const scheduledStart = `${dateStr}T${selectedSlot}:00`;
 
     try {
-      const res = await apiFetch<EnrichedBooking>('/api/v1/bookings', {
+      const result = await apiFetch<EnrichedBooking>('/api/v1/bookings', {
         method: 'POST',
         body: JSON.stringify({
-          client_id: config.client_id,
-          project_name: selectedProject,
-          prospect_name: prospectName,
-          prospect_phone: prospectPhone,
-          scheduled_start: scheduledStart,
-          notes,
+          client_id: clientId,
+          project_name: selectedProject.name,
+          prospect_name: name.trim(),
+          prospect_phone: phone.trim(),
+          scheduled_start: `${date}T${time}:00`,
+          notes: notes.trim(),
         }),
       });
-      setBookedResult(res);
-      await loadSlots(dateStr);
-    } catch (err) {
-      setErrorMsg(
-        err instanceof Error
-          ? err.message
-          : 'Unable to reserve slot. Please check your connection and try again.'
-      );
-      await loadSlots(dateStr);
+      setBooking(result);
+    } catch {
+      setError('We couldn’t confirm your visit. Check the refreshed times and try again.');
+      retryAvailability();
     } finally {
       setSubmitting(false);
     }
   };
 
-  return (
-    <PortalShell
-      badge={`Public Self-Serve Booking · ${config.agency.city}`}
-      title={`Schedule with ${config.agency.name}`}
-      subtitle={`Hours: ${config.agency.operating_hours.weekdays} (Wkdays) · Coordinator: ${config.agency.failover_agent_name}`}
-      isFallback={isFallback}
-      rightSlot={
-        <Link to={`/demo/${config.client_id}`}>
-          <GlowButton variant="secondary" className="!text-xs !min-h-[36px] !px-4">
-            Prefer Voice Call? Talk to Kavya
-          </GlowButton>
-        </Link>
-      }
-    >
-      {bookedResult ? (
-        <div className="max-w-xl mx-auto rounded-2xl border border-[#e4e6ef] bg-white p-8 text-center space-y-5">
-          <div className="w-14 h-14 rounded-full bg-emerald-50 text-emerald-700 flex items-center justify-center mx-auto text-2xl">
-            ✓
-          </div>
-          <h2 className="font-season-mix text-3xl text-tx">Visit Confirmed</h2>
-          <p className="text-sm text-tx-secondary">
-            Scheduled <strong>{bookedResult.project_name}</strong> for{' '}
-            <strong>{bookedResult.prospect_name}</strong> on <strong>{dateStr}</strong> at{' '}
-            <strong>{selectedSlot} IST</strong>. Calendar invite and notifications dispatched via{' '}
-            <code>{config.client_id}</code>.
-          </p>
-          <div className="flex flex-wrap justify-center gap-3 pt-2">
-            {bookedResult.id && (
-              <Link
-                to={
-                  bookedResult.manage_token
-                    ? `/visit/${bookedResult.id}?token=${encodeURIComponent(bookedResult.manage_token)}`
-                    : `/visit/${bookedResult.id}`
-                }
-              >
-                <GlowButton variant="primary">Manage / Reschedule Visit →</GlowButton>
-              </Link>
-            )}
-            <GlowButton variant="secondary" onClick={() => setBookedResult(null)}>
-              Book Another Slot
-            </GlowButton>
-          </div>
-        </div>
-      ) : (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-          {/* Inventory Cards */}
-          <div className="lg:col-span-7 space-y-3">
-            <h2 className="font-matter font-semibold text-base text-tx">Select Property or Service</h2>
-            <div className="grid grid-cols-1 gap-3">
-              {config.inventory.map((item) => {
-                const selected = item.name === selectedProject;
-                return (
-                  <button
-                    key={item.project_id}
-                    type="button"
-                    onClick={() => setSelectedProject(item.name)}
-                    className={`text-left p-4 rounded-xl border transition-all cursor-pointer bg-white ${
-                      selected
-                        ? 'border-sr-indigo-500 ring-2 ring-sr-indigo-100'
-                        : 'border-[#e4e6ef] hover:border-[#cfd3e1]'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-3 mb-1.5">
-                      <span className="font-semibold text-sm text-tx">{item.name}</span>
-                      <span className="px-2 py-0.5 rounded-md text-[11px] bg-[#f4f5f8] border border-[#e4e6ef] text-tx-secondary">
-                        {item.locality}
-                      </span>
-                    </div>
-                    <p className="text-xs text-tx-secondary mb-2">
-                      {item.asset_category.replace(/_/g, ' ')} · {item.area_range_sqft} ·{' '}
-                      <strong className="text-tx">{item.price_band_inr}</strong>
-                    </p>
-                    <div className="flex flex-wrap gap-1.5">
-                      {item.highlights.map((h) => (
-                        <span key={h} className="text-[11px] px-2 py-0.5 rounded-md bg-[#fafbfe] border border-[#eef0f6] text-tx-tertiary">
-                          {h}
-                        </span>
-                      ))}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Slot & Prospect Form */}
-          <form
-            onSubmit={handleSubmit}
-            className="lg:col-span-5 rounded-xl border border-[#e4e6ef] bg-white p-5 space-y-4"
+  if (booking) {
+    const visitDate = new Intl.DateTimeFormat('en-IN', {
+      dateStyle: 'full',
+      timeStyle: 'short',
+      timeZone: timezone,
+    }).format(new Date(booking.scheduled_start));
+    const needsReview = booking.confirmation_status === 'reconciliation_required';
+    const manageLink = `/visit/${encodeURIComponent(booking.id)}`;
+    return (
+      <section className="app-panel max-w-xl space-y-4">
+        <h2 ref={confirmationRef} tabIndex={-1} className="text-2xl font-semibold">
+          {needsReview ? 'Visit request received' : 'Visit confirmed'}
+        </h2>
+        <p className="text-lg font-medium">{booking.project_name}</p>
+        <p className="text-tx-secondary">{visitDate} ({timezone})</p>
+        {needsReview && <p className="text-sm text-tx-secondary">The calendar couldn’t confirm this time. Check the status under Manage visit.</p>}
+        <div className="flex flex-wrap gap-3">
+          <Link
+            className="action-link action-link-primary"
+            to={booking.manage_token ? `${manageLink}?token=${encodeURIComponent(booking.manage_token)}` : manageLink}
           >
-            <div className="flex items-center justify-between gap-2 pb-2 border-b border-[#eef0f6]">
-              <div>
-                <h2 className="font-matter font-semibold text-base text-tx">Pick Date &amp; Time</h2>
-                <p className="text-[11px] text-tx-tertiary">
-                  {config.integrations.visit_duration_minutes}m window ({config.agency.timezone})
-                </p>
-              </div>
-              {slotsData && (
-                <span
-                  className={`font-matter-semi-mono text-[10px] uppercase px-2 py-1 rounded-md border ${
-                    slotsData.google_sync.connected
-                      ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                      : 'bg-[#f4f5f8] text-tx-secondary border-[#dcdfe9]'
-                  }`}
-                >
-                  {slotsData.google_sync.connected
-                    ? `Google Live (${slotsData.google_sync.calendar_id})`
-                    : `Local Sync (${slotsData.google_sync.calendar_id})`}
-                </span>
-              )}
-            </div>
-
-            {errorMsg && (
-              <div className="rounded-lg bg-red-50 border border-red-200 p-2.5 text-xs text-red-800">
-                {errorMsg}
-              </div>
-            )}
-
-            <div>
-              <label className="block text-xs text-tx-secondary mb-1">Preferred Date</label>
-              <input
-                type="date"
-                required
-                value={dateStr}
-                onChange={(e) => setDateStr(e.target.value)}
-                className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9] text-xs bg-white"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs text-tx-secondary mb-1">Available Times</label>
-              {slotsError ? (
-                <div className="rounded-lg bg-amber-50 border border-amber-200 p-2.5 text-xs text-amber-900">
-                  {slotsError}
-                </div>
-              ) : displayedSlots.length === 0 ? (
-                <div className="rounded-lg bg-[#f4f5f8] border border-[#e4e6ef] p-2.5 text-xs text-tx-secondary">
-                  Loading live slot availability...
-                </div>
-              ) : (
-                <div className="grid grid-cols-3 gap-2 max-h-44 overflow-y-auto pr-1">
-                  {displayedSlots.map((slot) => (
-                    <button
-                      key={slot.time_hhmm}
-                      type="button"
-                      disabled={!slot.available}
-                      title={!slot.available ? `Unavailable (${slot.reason})` : 'Select slot'}
-                      onClick={() => setSelectedSlot(slot.time_hhmm)}
-                      className={`py-2 rounded-lg border text-xs font-medium transition-colors ${
-                        !slot.available
-                          ? 'bg-[#f4f5f8] border-[#e4e6ef] text-tx-tertiary line-through cursor-not-allowed'
-                          : selectedSlot === slot.time_hhmm
-                          ? 'bg-sr-indigo-700 text-white border-sr-indigo-700 cursor-pointer'
-                          : 'bg-white border-[#dcdfe9] text-tx hover:bg-[#fafbfe] cursor-pointer'
-                      }`}
-                    >
-                      {slot.time_hhmm}
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
-
-            <div>
-              <label className="block text-xs text-tx-secondary mb-1">Your Full Name</label>
-              <input
-                type="text"
-                required
-                value={prospectName}
-                onChange={(e) => setProspectName(e.target.value)}
-                placeholder="Karthik Reddy"
-                className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9] text-xs"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs text-tx-secondary mb-1">Mobile Number (WhatsApp / SMS)</label>
-              <input
-                type="tel"
-                required
-                value={prospectPhone}
-                onChange={(e) => setProspectPhone(e.target.value)}
-                placeholder="+919849012345"
-                className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9] text-xs"
-              />
-            </div>
-
-            <div>
-              <label className="block text-xs text-tx-secondary mb-1">Budget / Notes (Optional)</label>
-              <input
-                type="text"
-                value={notes}
-                onChange={(e) => setNotes(e.target.value)}
-                placeholder="Corner plot, bank loan check..."
-                className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9] text-xs"
-              />
-            </div>
-
-            <button
-              type="submit"
-              disabled={submitting || !selectedSlot || Boolean(slotsError)}
-              className="w-full h-10 rounded-lg bg-sr-indigo-700 hover:bg-sr-indigo-800 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-medium cursor-pointer transition-colors"
-            >
-              {submitting
-                ? 'Confirming visit…'
-                : selectedSlot
-                ? `Confirm ${selectedSlot} IST Visit`
-                : 'Select an available slot'}
-            </button>
-          </form>
+            Manage visit
+          </Link>
+          <button
+            type="button"
+            className="action-link action-link-secondary"
+            onClick={() => {
+              resetAvailability();
+              setBooking(null);
+              setNotes('');
+              requestAnimationFrame(() => formRef.current?.focus());
+            }}
+          >
+            Book another visit
+          </button>
         </div>
-      )}
-    </PortalShell>
+      </section>
+    );
+  }
+
+  return (
+    <form ref={formRef} tabIndex={-1} onSubmit={handleSubmit} className="max-w-4xl rounded-xl border border-portal-border bg-white">
+      <fieldset disabled={submitting} className="min-w-0 space-y-6 p-4 sm:p-7">
+        <div className="grid gap-8 md:grid-cols-2">
+          <div className="min-w-0 space-y-5">
+            <fieldset className="min-w-0">
+              <legend className="mb-2 text-lg font-semibold">1. Choose a property or service</legend>
+              <div className="space-y-2">
+                {inventory.map((item) => (
+                  <label key={item.project_id} className={optionClass}>
+                    <input required type="radio" name="project" className="size-4 shrink-0 accent-sr-indigo-700"
+                      value={item.project_id} checked={projectId === item.project_id}
+                      onChange={() => setProjectId(item.project_id)} />
+                    <span className="min-w-0 wrap-break-word">
+                      <span className="block font-semibold">{item.name}</span>
+                      {[item.locality, item.area_range_sqft, item.price_band_inr].filter(Boolean).join(' · ')}
+                    </span>
+                  </label>
+                ))}
+              </div>
+            </fieldset>
+            <section aria-labelledby="booking-time-heading" className="space-y-3">
+              <h2 id="booking-time-heading" className="text-lg font-semibold">2. Pick a date and time</h2>
+              <label className="block text-sm font-medium">
+                Visit date
+                <input
+                  type="date"
+                  required
+                  className={fieldClass}
+                  min={localDateIso(0, timezone)}
+                  value={date}
+                  onChange={(event) => {
+                    resetAvailability();
+                    setDate(event.target.value);
+                  }}
+                />
+              </label>
+              <fieldset>
+                <legend className="text-sm font-semibold">
+                  Available times<span className="sr-only"> in {timezone}</span>
+                </legend>
+                <p className="mb-2 text-sm text-tx-secondary">
+                  {timezone} · {config.integrations.visit_duration_minutes} minutes
+                </p>
+                {slotsFailed ? (
+                  <ErrorBanner message="We couldn’t load times for this date." onRetry={retryAvailability} />
+                ) : (
+                  <p role="status" className="text-sm text-tx-secondary">
+                    {!date ? 'Choose a date to see available times.' : !slots ? 'Checking availability…' :
+                      availableTimes.length === 0 ? 'No times available. Choose another date.' :
+                      `${availableTimes.length} ${availableTimes.length === 1 ? 'time' : 'times'} available.`}
+                  </p>
+                )}
+                {availableTimes.length > 0 && (
+                  <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-3">
+                    {availableTimes.map((slot) => (
+                      <label key={slot.time_hhmm} className={optionClass}>
+                        <input type="radio" name="time" required className="size-4 shrink-0 accent-sr-indigo-700"
+                          value={slot.time_hhmm} checked={time === slot.time_hhmm}
+                          onChange={() => setTime(slot.time_hhmm)} />
+                        <span className="tabular-nums">{slot.time_hhmm}</span>
+                      </label>
+                    ))}
+                  </div>
+                )}
+              </fieldset>
+            </section>
+          </div>
+          <section aria-labelledby="booking-details-heading" className="min-w-0 space-y-3">
+            <h2 id="booking-details-heading" className="text-lg font-semibold">3. Enter your contact details</h2>
+            <label className="block text-sm font-medium">
+              Full name
+              <input required autoComplete="name" className={fieldClass} value={name} onChange={(event) => setName(event.target.value)} />
+            </label>
+            <label className="block text-sm font-medium">
+              Mobile number
+              <input type="tel" required autoComplete="tel" aria-describedby="booking-phone-help" className={fieldClass}
+                placeholder="+91 98765 43210" value={phone} onChange={(event) => setPhone(event.target.value)} />
+            </label>
+            <p id="booking-phone-help" className="text-sm text-tx-secondary">Include your country code so the business can contact you about your visit.</p>
+            <label className="block text-sm font-medium">
+              Notes (optional)
+              <textarea rows={3} className={fieldClass} value={notes} onChange={(event) => setNotes(event.target.value)} />
+            </label>
+          </section>
+        </div>
+        <div className="space-y-3 border-t border-portal-border pt-4">
+          {error && <ErrorBanner message={error} />}
+          <p className="text-sm text-tx-secondary">
+            {canBook ? `${selectedProject.name} · ${date} at ${time} (${timezone})` : 'Choose a property or service and an available time to continue.'}
+          </p>
+          <button type="submit" className="action-link action-link-primary" disabled={!canBook || submitting}>
+            {submitting ? 'Confirming visit…' : 'Confirm visit'}
+          </button>
+        </div>
+      </fieldset>
+    </form>
   );
 }

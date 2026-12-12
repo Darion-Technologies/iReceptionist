@@ -52,6 +52,7 @@ class AppSettings(BaseSettings):
     livekit_api_secret: str = ""
     livekit_sip_trunk_uri: str = ""
     livekit_num_idle_processes: int = 2
+    livekit_agent_name: str = ""
 
     # Telephony
     telephony_provider: str = "plivo"
@@ -108,7 +109,7 @@ class AppSettings(BaseSettings):
     cashfree_api_version: str = "2026-01-01"
     cashfree_checkout_url: str = ""
     cashfree_return_url: str = ""
-    supplier_legal_name: str = "Darion Group Technologies Pvt Ltd"
+    supplier_legal_name: str = "Darion Technologies"
     supplier_gstin: str = ""
     supplier_state_code: str = "36"
 
@@ -124,6 +125,11 @@ class AppSettings(BaseSettings):
     meta_whatsapp_phone_number_id: str = ""
     meta_whatsapp_access_token: str = ""
     meta_whatsapp_verify_token: str = ""
+    meta_whatsapp_embedded_signup_config_id: str = ""
+    whatsapp_brochure_kms_key_id: str = ""
+    whatsapp_brochure_s3_bucket: str = ""
+    whatsapp_brochure_post_call_secret: str = ""
+    whatsapp_brochure_graph_version: str = "v21.0"
     meta_whatsapp_visit_template: str = "irecep_visit_confirmed"
     meta_whatsapp_agent_template: str = "irecep_agent_alert"
     meta_whatsapp_alert_template: str = "irecep_system_alert"
@@ -139,6 +145,9 @@ class AppSettings(BaseSettings):
     msg91_whatsapp_visit_template: str = ""
     msg91_whatsapp_agent_template: str = ""
     msg91_whatsapp_alert_template: str = ""
+    msg91_whatsapp_brochure_template: str = ""
+    msg91_whatsapp_brochure_url: str = ""
+    msg91_whatsapp_brochure_filename: str = "brochure.pdf"
     msg91_whatsapp_otp_template: str = ""
     msg91_whatsapp_otp_copy_button: bool = False
     msg91_whatsapp_language_code: str = "en"

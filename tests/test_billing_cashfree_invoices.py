@@ -590,9 +590,13 @@ def test_non_gst_supplier_issues_zero_gst_bill_of_supply(tmp_path: Path) -> None
 
     receipt = owner.get(f"/api/v1/invoices/{inv['id']}/receipt")
     assert receipt.status_code == 200
-    assert "BILL OF SUPPLY" in receipt.text
+    assert "<h1>Bill of supply</h1>" in receipt.text
     assert "Darion Technologies" in receipt.text
     assert "Pending Registration" not in receipt.text
+    assert "Amount due" in receipt.text
+    assert "Open UPI app" in receipt.text
+    signed_out = TestClient(app)
+    assert signed_out.get(f"/api/v1/invoices/{inv['id']}/receipt?format=pdf").status_code == 401
 
 
 def test_cashfree_whitelisted_bridge_urls_and_return_redirect(tmp_path: Path, monkeypatch) -> None:

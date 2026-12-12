@@ -1,7 +1,6 @@
 import React from 'react';
 import { Link } from 'react-router-dom';
-import { Footer } from '../components/FooterAndConsent';
-import { BrandWordmark, GlowButton } from '../components/SarvamPrimitives';
+import { PublicFooter, PublicHeader } from '../components/PublicChrome';
 
 const PUBLIC_PLANS = [
   {
@@ -32,7 +31,6 @@ const PUBLIC_PLANS = [
     minutes: '1,500 voice minutes / mo',
     notifications: '1,000 WhatsApp / SMS alerts',
     overage: '₹11 / extra min',
-    featured: true,
     description: 'Multilingual English, Telugu & Hindi reception with lead qualification, recovery workflows, and team roles.',
   },
   {
@@ -47,69 +45,35 @@ const PUBLIC_PLANS = [
   },
 ];
 
+const ribbonHeadingBackground =
+  'bg-portal-bg bg-cover bg-right [background-image:linear-gradient(90deg,var(--color-portal-bg),rgba(255,255,255,0.85)),url(/assets/pages/home/hero-blue-ribbon.webp)] lg:[background-image:linear-gradient(90deg,var(--color-portal-bg)_42%,rgba(255,255,255,0.9)_60%,rgba(255,255,255,0.15)),url(/assets/pages/home/hero-blue-ribbon.webp)]';
+
 function ComplianceLayout({
-  eyebrow,
   title,
   subtitle,
   children,
+  article = false,
+  headingBackground = article ? ribbonHeadingBackground : 'bg-portal-bg',
 }: {
-  eyebrow: string;
   title: string;
   subtitle: string;
   children: React.ReactNode;
+  article?: boolean;
+  headingBackground?: string;
 }) {
   return (
-    <div className="min-h-screen bg-[#fafbfe] text-tx font-sans flex flex-col">
-      <header className="sticky top-0 z-40 border-b border-[#e4e6ef] bg-white/95 backdrop-blur-md">
-        <div className="max-w-5xl mx-auto px-4 md:px-8 h-16 flex items-center justify-between gap-4">
-          <Link to="/" className="shrink-0">
-            <BrandWordmark />
-          </Link>
-          <nav className="hidden md:flex items-center gap-5 text-xs font-medium text-tx-secondary">
-            <Link to="/pricing" className="hover:text-tx transition-colors">
-              Pricing (INR)
-            </Link>
-            <Link to="/contact" className="hover:text-tx transition-colors">
-              Contact Us
-            </Link>
-            <Link to="/terms" className="hover:text-tx transition-colors">
-              Terms
-            </Link>
-            <Link to="/refunds" className="hover:text-tx transition-colors">
-              Refunds
-            </Link>
-            <Link to="/privacy" className="hover:text-tx transition-colors">
-              Privacy
-            </Link>
-          </nav>
-          <div className="flex items-center gap-2">
-            <Link
-              to="/login"
-              className="px-3 py-1.5 rounded-lg border border-[#dcdfe9] bg-white hover:bg-[#f4f5f8] text-xs font-medium text-tx"
-            >
-              Sign in
-            </Link>
-            <Link to="/signup">
-              <GlowButton variant="primary" className="px-3.5 py-1.5 text-xs">
-                Get Started
-              </GlowButton>
-            </Link>
+    <div className="min-h-screen bg-white text-tx font-matter flex flex-col">
+      <PublicHeader />
+      <main id="main-content" tabIndex={-1} className="flex-1">
+        <div className={`border-b border-portal-border ${headingBackground}`}>
+          <div className="site-container py-10 sm:py-14">
+            <h1 className="font-display text-4xl sm:text-5xl leading-tight">{title}</h1>
+            <p className="mt-3 max-w-2xl leading-relaxed text-tx-secondary">{subtitle}</p>
           </div>
         </div>
-      </header>
-
-      <main className="flex-1 max-w-5xl w-full mx-auto px-4 md:px-8 py-10 md:py-14">
-        <div className="mb-8">
-          <p className="font-matter-semi-mono text-[11px] uppercase tracking-widest text-sr-indigo-700 mb-2">
-            {eyebrow}
-          </p>
-          <h1 className="font-season-mix text-3xl md:text-4xl text-tx mb-3">{title}</h1>
-          <p className="text-sm md:text-base text-tx-secondary max-w-2xl">{subtitle}</p>
-        </div>
-        {children}
+        <div className={`site-container py-8 sm:py-12 ${article ? 'policy-content' : ''}`}>{children}</div>
       </main>
-
-      <Footer />
+      <PublicFooter />
     </div>
   );
 }
@@ -117,59 +81,42 @@ function ComplianceLayout({
 export function PricingPage() {
   return (
     <ComplianceLayout
-      eyebrow="Transparent INR SaaS Plans"
-      title="iReceptionist Plans & Pricing (INR)"
-      subtitle="All plans are billed in Indian Rupees (INR) by Darion Technologies for 24/7 AI voice reception, appointment scheduling, and customer follow-up automation."
+      title="Pricing"
+      subtitle="Compare voice minutes, booking alerts, and overage rates. Prices are in Indian rupees."
+      headingBackground="bg-portal-bg bg-cover bg-right [background-image:linear-gradient(90deg,var(--color-portal-bg),rgba(255,255,255,0.85)),url(/assets/pages/home/pricing-iridescent.webp)] md:[background-image:linear-gradient(90deg,var(--color-portal-bg)_42%,rgba(255,255,255,0.9)_60%,rgba(255,255,255,0.15)),url(/assets/pages/home/pricing-iridescent.webp)]"
     >
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
         {PUBLIC_PLANS.map((plan) => (
-          <div
-            key={plan.code}
-            className={`rounded-2xl border p-6 bg-white flex flex-col justify-between gap-5 ${
-              plan.featured ? 'border-sr-indigo-400 shadow-md' : 'border-[#e4e6ef]'
-            }`}
-          >
+          <section key={plan.code} className="app-panel flex flex-col gap-4 border-portal-border">
             <div>
-              <div className="flex items-center justify-between gap-2 mb-2">
-                <h2 className="font-matter font-semibold text-lg text-tx">{plan.name}</h2>
-                {plan.featured && (
-                  <span className="px-2.5 py-0.5 rounded-full bg-sr-indigo-50 text-sr-indigo-700 border border-sr-indigo-200 text-[10.5px] font-matter-semi-mono uppercase">
-                    Popular
-                  </span>
-                )}
-              </div>
-              <p className="text-xs text-tx-secondary mb-4 leading-relaxed">{plan.description}</p>
-              <div className="flex items-baseline gap-2 mb-1">
-                <span className="text-3xl font-semibold text-tx tabular-nums">
-                  ₹{plan.monthlyInr.toLocaleString('en-IN')}
-                </span>
-                <span className="text-xs text-tx-tertiary">
-                  {plan.code === 'pilot' ? 'one-time / 14 days' : '/ month'}
-                </span>
-              </div>
-              {plan.code !== 'pilot' && (
-                <p className="text-[11.5px] text-emerald-700 font-medium mb-4">
-                  Annual billing: ₹{plan.annualInr.toLocaleString('en-IN')}/mo (20% savings)
-                </p>
-              )}
-              <ul className="space-y-2 text-xs text-tx-secondary border-t border-[#eef0f6] pt-4 mt-3">
-                <li>• {plan.minutes} included</li>
-                <li>• {plan.notifications} included</li>
-                <li>• Overages: {plan.overage} (or auto-transfer to staff at 100%)</li>
-                <li>• Google Calendar real-time slot sync &amp; call transcripts</li>
-              </ul>
+              <h2 className="text-lg font-semibold">{plan.name}</h2>
+              <p className="mt-2 text-sm leading-relaxed text-tx-secondary">{plan.description}</p>
             </div>
-            <Link
-              to="/signup"
-              className="w-full h-10 rounded-xl bg-sr-indigo-700 hover:bg-sr-indigo-800 text-white text-xs font-medium flex items-center justify-center transition-colors"
-            >
-              Start with {plan.name}
-            </Link>
-          </div>
+            <p className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+              <strong className="text-3xl tabular-nums">₹{plan.monthlyInr.toLocaleString('en-IN')}</strong>
+              <span className="text-sm text-tx-secondary">{plan.code === 'pilot' ? 'for 14 days' : 'per month'}</span>
+            </p>
+            {plan.code !== 'pilot' && (
+              <p className="text-sm text-tx-secondary">₹{plan.annualInr.toLocaleString('en-IN')} per month when billed annually</p>
+            )}
+            <ul className="list-disc space-y-2 border-t border-portal-border ps-5 pt-4 text-sm text-tx-secondary">
+              <li>{plan.minutes}</li>
+              <li>{plan.notifications}</li>
+              <li>{plan.overage}</li>
+            </ul>
+          </section>
         ))}
       </div>
-      <div className="mt-6 rounded-xl border border-[#e4e6ef] bg-white p-5 text-xs text-tx-secondary">
-        <strong className="text-tx">Payment Methods &amp; Invoicing:</strong> Subscriptions and overages are payable in INR via UPI, Debit/Credit Cards, and Netbanking through Cashfree Payment Gateway or Direct UPI. Applicable taxes (if registered under GST) are itemized on downloadable PDF receipts inside the Client Portal.
+      <section className="app-panel mt-6 flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h2 className="text-lg font-semibold">Set up your workspace</h2>
+          <p className="mt-1 text-sm text-tx-secondary">Create an account to set up your receptionist and review billing in your workspace.</p>
+        </div>
+        <Link to="/signup" className="action-link action-link-primary text-sm">Create account</Link>
+      </section>
+      <div className="mt-6 max-w-3xl space-y-3 text-sm leading-relaxed text-tx-secondary">
+        <p>Plans include Google Calendar scheduling and call transcripts. At the allowance limit, your billing policy determines whether extra minutes are billed or calls are transferred to staff.</p>
+        <p><strong>Payments and invoices.</strong> Pay by UPI, card, or net banking. Download receipts with applicable taxes from your workspace.</p>
       </div>
     </ComplianceLayout>
   );
@@ -178,73 +125,73 @@ export function PricingPage() {
 export function ContactPage() {
   return (
     <ComplianceLayout
-      eyebrow="Darion Technologies · Customer & Billing Desk"
-      title="Contact Us"
+      title="Contact"
       subtitle="Reach our engineering, onboarding, and billing support team for iReceptionist workspace assistance, GST invoices, or cancellation requests."
+      headingBackground={ribbonHeadingBackground}
     >
       <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-        <div className="rounded-2xl border border-[#e4e6ef] bg-white p-6 space-y-4 text-sm">
-          <h2 className="font-matter font-semibold text-base text-tx">Merchant &amp; Support Details</h2>
-          <div className="space-y-3 text-xs text-tx-secondary">
+        <div className="app-panel space-y-4 text-sm">
+          <h2 className="font-matter font-semibold text-base text-tx">Contact details</h2>
+          <div className="space-y-4 text-sm text-tx-secondary">
             <div>
-              <span className="block font-matter-semi-mono uppercase text-[10.5px] text-tx-tertiary">
-                Business / Legal Entity
+              <span className="block text-sm font-semibold text-tx-secondary">
+                Business
               </span>
               <span className="font-medium text-tx">Darion Technologies (iReceptionist)</span>
             </div>
             <div>
-              <span className="block font-matter-semi-mono uppercase text-[10.5px] text-tx-tertiary">
-                Support Email
+              <span className="block text-sm font-semibold text-tx-secondary">
+                Support email
               </span>
-              <a href="mailto:support@darion.in" className="font-medium text-sr-indigo-700 hover:underline">
+              <a href="mailto:support@darion.in" className="font-medium text-sr-indigo-700 underline underline-offset-4">
                 support@darion.in
               </a>
             </div>
             <div>
-              <span className="block font-matter-semi-mono uppercase text-[10.5px] text-tx-tertiary">
-                Phone / WhatsApp Desk
+              <span className="block text-sm font-semibold text-tx-secondary">
+                Phone and WhatsApp
               </span>
-              <a href="tel:+918332037023" className="font-medium text-tx hover:underline">
+              <a href="tel:+918332037023" className="font-medium text-tx underline underline-offset-4">
                 +91 83320 37023
               </a>
             </div>
             <div>
-              <span className="block font-matter-semi-mono uppercase text-[10.5px] text-tx-tertiary">
-                Operating Location
+              <span className="block text-sm font-semibold text-tx-secondary">
+                Location
               </span>
               <span className="font-medium text-tx">Hyderabad, Telangana, India</span>
             </div>
             <div>
-              <span className="block font-matter-semi-mono uppercase text-[10.5px] text-tx-tertiary">
-                Support Hours
+              <span className="block text-sm font-semibold text-tx-secondary">
+                Support hours
               </span>
               <span className="font-medium text-tx">Monday – Sunday, 9:00 AM – 9:00 PM IST</span>
             </div>
           </div>
         </div>
 
-        <div className="rounded-2xl border border-[#e4e6ef] bg-white p-6 space-y-4 text-xs text-tx-secondary leading-relaxed">
-          <h2 className="font-matter font-semibold text-base text-tx">Billing, Refunds &amp; Escalations</h2>
+        <div className="app-panel space-y-4 text-sm text-tx-secondary leading-relaxed">
+          <h2 className="font-matter font-semibold text-base text-tx">Billing and refunds</h2>
           <p>
             Existing workspace owners can also raise P1/P2/P3 support tickets directly from the{' '}
-            <Link to="/client" className="text-sr-indigo-700 hover:underline font-medium">
-              Client Portal → Support Desk
+            <Link to="/client" className="text-sr-indigo-700 underline underline-offset-4 font-medium">
+              Support in your workspace
             </Link>{' '}
             tab.
           </p>
           <p>
             For payment inquiries, failed mandate resolution, or refund requests, include your registered workspace email and invoice number (for example <code className="font-mono">IREC/2026-27/0001</code>) when writing to{' '}
-            <a href="mailto:support@darion.in" className="text-sr-indigo-700 hover:underline">
+            <a href="mailto:support@darion.in" className="text-sr-indigo-700 underline underline-offset-2">
               support@darion.in
             </a>
             . All billing queries receive an initial response within 1 business day.
           </p>
           <div className="pt-2 flex flex-wrap gap-3">
-            <Link to="/pricing" className="text-sr-indigo-700 hover:underline font-medium">
-              View INR Plans →
+            <Link to="/pricing" className="text-sr-indigo-700 underline underline-offset-4 font-medium">
+              View pricing
             </Link>
-            <Link to="/refunds" className="text-sr-indigo-700 hover:underline font-medium">
-              Refund &amp; Cancellation Policy →
+            <Link to="/refunds" className="text-sr-indigo-700 underline underline-offset-4 font-medium">
+              Refund policy
             </Link>
           </div>
         </div>
@@ -256,7 +203,7 @@ export function ContactPage() {
 export function TermsPage() {
   return (
     <ComplianceLayout
-      eyebrow="Legal & Service Agreement"
+      article
       title="Terms and Conditions"
       subtitle="Last updated: December 10, 2026. These terms govern use of the iReceptionist platform operated by Darion Technologies at ireceptionist.darion.in."
     >
@@ -277,7 +224,7 @@ export function TermsPage() {
           <h2 className="font-matter font-semibold text-base text-tx">3. Subscriptions, Pricing &amp; Taxes</h2>
           <p>
             All subscription fees and metered voice/notification overages are priced in Indian Rupees (INR) as published on our{' '}
-            <Link to="/pricing" className="text-sr-indigo-700 hover:underline">
+            <Link to="/pricing" className="text-sr-indigo-700 underline underline-offset-4">
               Pricing page
             </Link>{' '}
             and inside your Client Portal. Invoices are issued electronically per billing cycle.
@@ -299,7 +246,7 @@ export function TermsPage() {
           <h2 className="font-matter font-semibold text-base text-tx">6. Governing Law &amp; Contact</h2>
           <p>
             These terms are governed by the laws of India, with exclusive jurisdiction in Hyderabad, Telangana. Questions may be sent to{' '}
-            <a href="mailto:support@darion.in" className="text-sr-indigo-700 hover:underline">
+            <a href="mailto:support@darion.in" className="text-sr-indigo-700 underline underline-offset-2">
               support@darion.in
             </a>
             .
@@ -313,7 +260,7 @@ export function TermsPage() {
 export function RefundPolicyPage() {
   return (
     <ComplianceLayout
-      eyebrow="Billing & Subscription Policy"
+      article
       title="Refunds and Cancellations Policy"
       subtitle="Last updated: December 10, 2026. Clear rules for cancelling subscriptions, handling duplicate charges, and requesting refunds on iReceptionist."
     >
@@ -322,7 +269,7 @@ export function RefundPolicyPage() {
           <h2 className="font-matter font-semibold text-base text-tx">1. Subscription Cancellation</h2>
           <p>
             You may cancel your monthly or annual iReceptionist subscription at any time before your next renewal date by emailing{' '}
-            <a href="mailto:support@darion.in" className="text-sr-indigo-700 hover:underline">
+            <a href="mailto:support@darion.in" className="text-sr-indigo-700 underline underline-offset-2">
               support@darion.in
             </a>{' '}
             or submitting a billing ticket from your Client Portal. Upon cancellation, your workspace remains active until the end of the current paid billing cycle and will not be billed for subsequent periods.
@@ -355,7 +302,7 @@ export function RefundPolicyPage() {
           <h2 className="font-matter font-semibold text-base text-tx">4. How to Request a Refund</h2>
           <p>
             Email{' '}
-            <a href="mailto:support@darion.in" className="text-sr-indigo-700 hover:underline">
+            <a href="mailto:support@darion.in" className="text-sr-indigo-700 underline underline-offset-2">
               support@darion.in
             </a>{' '}
             or call <a href="tel:+918332037023" className="text-tx font-medium">+91 83320 37023</a> with your workspace ID, invoice number, and Cashfree payment reference.
@@ -369,7 +316,7 @@ export function RefundPolicyPage() {
 export function PrivacyPolicyPage() {
   return (
     <ComplianceLayout
-      eyebrow="DPDP Act Compliance & Data Security"
+      article
       title="Privacy Policy"
       subtitle="Last updated: December 10, 2026. How Darion Technologies collects, secures, and lets you erase workspace and caller data."
     >
@@ -390,7 +337,7 @@ export function PrivacyPolicyPage() {
           <h2 className="font-matter font-semibold text-base text-tx">3. DPDP Caller Export &amp; Erasure</h2>
           <p>
             Under the Digital Personal Data Protection (DPDP) Act, tenant administrators can export or redact caller records and transcripts by phone number directly in the Client Portal&apos;s Security &amp; DPDP tab, or request deletion by writing to{' '}
-            <a href="mailto:support@darion.in" className="text-sr-indigo-700 hover:underline">
+            <a href="mailto:support@darion.in" className="text-sr-indigo-700 underline underline-offset-2">
               support@darion.in
             </a>
             .

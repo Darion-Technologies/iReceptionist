@@ -51,6 +51,8 @@ class PropertyListing(BaseModel):
     area_range_sqft: str
     price_band_inr: str
     highlights: list[str] = Field(default_factory=list)
+    brochure_url: str = ""
+    brochure_filename: str = ""
 
 
 class FAQItem(BaseModel):

@@ -75,57 +75,63 @@ export function ClientInventoryPanel({
         </div>
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
           <div>
-            <label className="block text-tx-secondary mb-1">Business Name</label>
+            <label htmlFor="client-inventory-panel-wsName" className="block text-tx-secondary mb-1">Business Name</label>
             <input
               type="text"
               required
+              id="client-inventory-panel-wsName"
               value={wsName}
               onChange={(e) => onWsNameChange(e.target.value)}
               className="w-full h-8 px-2.5 rounded-lg border border-portal-border-strong"
             />
           </div>
           <div>
-            <label className="block text-tx-secondary mb-1">Primary City</label>
+            <label htmlFor="client-inventory-panel-wsCity" className="block text-tx-secondary mb-1">Primary City</label>
             <input
               type="text"
               required
+              id="client-inventory-panel-wsCity"
               value={wsCity}
               onChange={(e) => onWsCityChange(e.target.value)}
               className="w-full h-8 px-2.5 rounded-lg border border-portal-border-strong"
             />
           </div>
           <div>
-            <label className="block text-tx-secondary mb-1">Min Budget (INR)</label>
+            <label htmlFor="client-inventory-panel-wsMinBudget" className="block text-tx-secondary mb-1">Min Budget (INR)</label>
             <input
               type="number"
               min={0}
+              id="client-inventory-panel-wsMinBudget"
               value={wsMinBudget}
               onChange={(e) => onWsMinBudgetChange(Number(e.target.value))}
               className="w-full h-8 px-2.5 rounded-lg border border-portal-border-strong"
             />
           </div>
           <div>
-            <label className="block text-tx-secondary mb-1">Escalation Contact Name</label>
+            <label htmlFor="client-inventory-panel-wsRmName" className="block text-tx-secondary mb-1">Escalation Contact Name</label>
             <input
               type="text"
+              id="client-inventory-panel-wsRmName"
               value={wsRmName}
               onChange={(e) => onWsRmNameChange(e.target.value)}
               className="w-full h-8 px-2.5 rounded-lg border border-portal-border-strong"
             />
           </div>
           <div>
-            <label className="block text-tx-secondary mb-1">Escalation Phone</label>
+            <label htmlFor="client-inventory-panel-wsRmPhone" className="block text-tx-secondary mb-1">Escalation Phone</label>
             <input
               type="text"
+              id="client-inventory-panel-wsRmPhone"
               value={wsRmPhone}
               onChange={(e) => onWsRmPhoneChange(e.target.value)}
               className="w-full h-8 px-2.5 rounded-lg border border-portal-border-strong"
             />
           </div>
           <div>
-            <label className="block text-tx-secondary mb-1">Target Localities (comma-separated)</label>
+            <label htmlFor="client-inventory-panel-wsLocalitiesCsv" className="block text-tx-secondary mb-1">Target Localities (comma-separated)</label>
             <input
               type="text"
+              id="client-inventory-panel-wsLocalitiesCsv"
               value={wsLocalitiesCsv}
               onChange={(e) => onWsLocalitiesCsvChange(e.target.value)}
               className="w-full h-8 px-2.5 rounded-lg border border-portal-border-strong"

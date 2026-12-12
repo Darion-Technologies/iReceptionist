@@ -40,7 +40,9 @@ from ireceptionist.config import (
 )
 from ireceptionist.integrations import CalendarService, CallStorage, MessagingDispatcher
 from ireceptionist.integrations.billing_storage import BillingStorage
+from ireceptionist.integrations.brochure_storage import BrochureStorage
 from ireceptionist.integrations.pg_pool import get_pg_pool
+from ireceptionist.integrations.whatsapp_brochure import enabled as brochure_enabled
 from ireceptionist.knowledge import KnowledgeStorage
 from ireceptionist.observability import configure_logging
 from ireceptionist.settings import get_settings, resolve_runtime_storage_args
@@ -410,6 +412,30 @@ async def entrypoint(ctx: agents.JobContext) -> None:
         return None
 
     session_meta: dict[str, Any] = {"direction": call_direction}
+    if job_meta.get("source") == "web_demo":
+        session_meta["source"] = "web_demo"
+    brochure_store = None
+    qualifies_for_brochure = call_direction == "inbound" or (
+        outbound_rec is not None and outbound_rec.purpose == "missed_call_callback"
+    )
+    if (
+        brochure_enabled(settings)
+        and job_meta.get("source") != "web_demo"
+        and config.integrations.whatsapp_enabled
+        and qualifies_for_brochure
+    ):
+        candidate = BrochureStorage(db_url)
+        try:
+            brochure = await asyncio.to_thread(candidate.config, config.client_id)
+            if (
+                brochure
+                and brochure["webhook_status"] == "subscribed"
+                and brochure["phone_registered"]
+                and brochure["brochure_template_name"]
+            ):
+                brochure_store = candidate
+        except Exception:
+            logger.exception("Could not load WhatsApp brochure configuration")
     if outbound_rec is not None:
         session_meta["outbound_call_id"] = outbound_rec.id
         session_meta["purpose"] = outbound_rec.purpose
@@ -665,8 +691,28 @@ async def entrypoint(ctx: agents.JobContext) -> None:
                 f"Speech pipeline error ({type(source).__name__ if source else 'session'}): {err}",
             )
 
+    finalize_task: asyncio.Task[None] | None = None
+
+    async def _wait_for_call_finalization() -> None:
+        if finalize_task is not None:
+            await finalize_task
+
+    msg91_brochure_ready = bool(
+        job_meta.get("source") != "web_demo"
+        and config.integrations.whatsapp_enabled
+        and qualifies_for_brochure
+        and settings.msg91_whatsapp_brochure_template.strip()
+        and (
+            settings.msg91_whatsapp_brochure_url.strip()
+            or any(item.brochure_url.strip() for item in config.inventory)
+        )
+    )
+    if brochure_store or msg91_brochure_ready:
+        ctx.add_shutdown_callback(_wait_for_call_finalization)
+
     @session.on("close")
     def _on_session_close(_event) -> None:
+        nonlocal finalize_task
         _cancel_away_hangup()
         _cancel_farewell_hangup()
         if bg_audio_task is not None and not bg_audio_task.done():
@@ -683,6 +729,76 @@ async def entrypoint(ctx: agents.JobContext) -> None:
             duration_sec = await asyncio.to_thread(
                 storage.complete_call_session, call_record.id
             )
+            if brochure_store and state.brochure_lead_id:
+                try:
+                    await asyncio.to_thread(
+                        brochure_store.enqueue, config.client_id, call_record.id, state.brochure_lead_id
+                    )
+                except Exception:
+                    logger.exception("Could not queue WhatsApp brochure for call %s", call_record.id)
+            elif msg91_brochure_ready and state.brochure_lead_id:
+                try:
+                    lead = await asyncio.to_thread(storage.get_lead, state.brochure_lead_id)
+                    if lead and lead.caller_phone:
+                        bookings = await asyncio.to_thread(storage.list_bookings, client_id=config.client_id)
+                        call_booking = next(
+                            (
+                                b for b in reversed(bookings)
+                                if b.call_session_id == call_record.id
+                                and b.confirmation_status != "cancelled"
+                            ),
+                            None,
+                        )
+                        matched_listing = next(
+                            (
+                                item for item in config.inventory
+                                if call_booking and item.name.lower() == call_booking.project_name.lower()
+                            ),
+                            None,
+                        )
+                        doc_url = (
+                            (matched_listing.brochure_url.strip() if matched_listing else "")
+                            or settings.msg91_whatsapp_brochure_url.strip()
+                        )
+                        doc_filename = (
+                            (matched_listing.brochure_filename.strip() if matched_listing else "")
+                            or settings.msg91_whatsapp_brochure_filename.strip()
+                            or "brochure.pdf"
+                        )
+                        budget_parts = []
+                        if lead.budget_min_inr is not None:
+                            budget_parts.append(f"₹{lead.budget_min_inr:,}")
+                        if lead.budget_max_inr is not None and lead.budget_max_inr != lead.budget_min_inr:
+                            budget_parts.append(f"₹{lead.budget_max_inr:,}")
+                        details = ", ".join(
+                            filter(
+                                None,
+                                [
+                                    call_booking.project_name if call_booking else "",
+                                    lead.asset_category.replace("_", " "),
+                                    ", ".join(lead.preferred_locations),
+                                    f"Budget {'–'.join(budget_parts)}" if budget_parts else "",
+                                ],
+                            )
+                        )
+                        visit_time = (
+                            call_booking.scheduled_start.strftime("%d %b %Y %H:%M %Z")
+                            if call_booking
+                            else ""
+                        )
+                        await messaging.send_brochure_message(
+                            prospect_name=lead.caller_name or "there",
+                            prospect_phone=lead.caller_phone,
+                            listing_details=details or "Your enquiry",
+                            brochure_url=doc_url,
+                            brochure_filename=doc_filename,
+                            booking_id=call_booking.id if call_booking else "",
+                            confirmation_status=call_booking.confirmation_status if call_booking else "",
+                            visit_time_display=visit_time,
+                            whatsapp_enabled=config.integrations.whatsapp_enabled,
+                        )
+                except Exception:
+                    logger.exception("Could not send MSG91 WhatsApp brochure for call %s", call_record.id)
             if job_meta.get("source") != "web_demo":
                 try:
                     await asyncio.to_thread(
@@ -731,7 +847,7 @@ async def entrypoint(ctx: agents.JobContext) -> None:
                     logger.debug("Skipping room deletion after hangup", exc_info=True)
             logger.info("Closed call session %s for room %s", call_record.id, ctx.room.name)
 
-        asyncio.create_task(_finalize_call_session())
+        finalize_task = asyncio.create_task(_finalize_call_session())
 
     outbound_prompt_ctx: dict[str, Any] | None = None
     if call_direction == "outbound":
@@ -746,16 +862,22 @@ async def entrypoint(ctx: agents.JobContext) -> None:
             else "",
         }
 
-    agent = RealEstateReceptionistAgent(
-        instructions=build_agent_instructions(
-            config,
-            caller_phone=caller_phone,
-            returning_caller=returning_caller,
-            call_direction="outbound" if call_direction == "outbound" else "inbound",
-            outbound_context=outbound_prompt_ctx,
-        ),
-        tools=toolset.as_tools(),
+    instructions = build_agent_instructions(
+        config,
+        caller_phone=caller_phone,
+        returning_caller=returning_caller,
+        call_direction="outbound" if call_direction == "outbound" else "inbound",
+        outbound_context=outbound_prompt_ctx,
     )
+    if brochure_store or msg91_brochure_ready:
+        instructions += (
+            "\nWhen qualifying an interested caller, offer to send the business brochure over WhatsApp "
+            "after the call. Confirm the recipient's number, including its country code. "
+            "Set whatsapp_brochure_opt_in in record_qualified_lead only if they explicitly agree to "
+            "receive the brochure on that number. Preserve that answer if you update the same lead "
+            "during this call, and clear it if they withdraw consent or change the number."
+        )
+    agent = RealEstateReceptionistAgent(instructions=instructions, tools=toolset.as_tools())
 
     await session.start(
         room=ctx.room,
@@ -834,6 +956,7 @@ if __name__ == "__main__":
     agents.cli.run_app(
         agents.WorkerOptions(
             entrypoint_fnc=entrypoint,
+            agent_name=_worker_settings.livekit_agent_name.strip(),
             prewarm_fnc=prewarm,
             num_idle_processes=max(0, _worker_settings.livekit_num_idle_processes),
         )

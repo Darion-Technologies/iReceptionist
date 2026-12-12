@@ -35,6 +35,26 @@ psql "$DATABASE_URL" -f migrations/004_tenants_rls_and_rate_limits.sql
 | **Cashfree Live Checkout & Webhook** | Create sandbox Cashfree order -> complete checkout or send `PAYMENT_SUCCESS_WEBHOOK` -> verify `GET /pg/orders/{order_id}`, invoice paid & replay deduplicated | Cashfree `cf_payment_id` + single paid invoice | UNVERIFIED |
 | **Backup & Restore** | Take `pg_dump` snapshot of staging DB via `scripts/backup_restore_verify.py`, verify archive TOC, and run `--restore-dsn` against isolated scratch DB | `pg_dump` (`63248` bytes) + `pg_restore --list` (34 TOC tables, 13 required tables) verified; live `--restore-dsn` against separate scratch DB pending | **PARTIAL** |
 
+### Local verification evidence
+
+- A loopback LiveKit test exchanged real WebRTC audio between Chromium and a scripted test peer. The browser displayed a transcript received over LiveKit and recovered after a server-initiated disconnect. This check used a local development server and synthetic audio. [LiveKit local server documentation](https://docs.livekit.io/transport/self-hosting/local/)
+- Booking, rescheduling, and cancellation passed with an isolated local database and dry-run providers. Provider delivery and Google Calendar OAuth were outside that environment.
+- To verify the staging appointment end to end, use a staging tenant connected to a dedicated test calendar and a consenting test visitor mobile number. If the tenant also notifies its coordinator, use a test coordinator number. Record a real Google Calendar event ID and its final cancellation state, then check provider delivery status and handset receipt for each messaging channel. The visitor mobile number is separate from the inbound telephony DID.
+
+### Staging run on December 11, 2026
+
+- AWS Organizations denied the EC2 and Systems Manager operations in Mumbai and in the account's default region. No AWS resources were created. The [local staging stack](../deploy/staging/README.md) runs on loopback with enforced authentication and separate PostgreSQL data. A dry-run booking, reschedule, and cancellation passed in this stack.
+- The named staging worker registered on LiveKit Cloud, and Chromium joined a staging room and received WebRTC audio packets. Sarvam reported exhausted credits for speech recognition and synthesis. A second test with Deepgram and Groq configured only on the staging tenant passed, with incoming audio and both the test caller and receptionist response visible in the browser transcript. Inbound PSTN remains unverified.
+- The Google Calendar credential path is blank and no OAuth client is configured. The OAuth state secret does not grant calendar access.
+- The one authorized WhatsApp test created a staging booking, but MSG91 did not accept the dispatch. The MSG91 SMS template list was empty and Twilio had no SMS-capable sender labeled for testing. No SMS was sent.
+
+### Staging run on December 12, 2026
+
+- The updated frontend is deployed on [local staging](http://localhost:8417). The served index matched the production build, readiness reported PostgreSQL healthy, and staging sign-in succeeded. This release uses the existing staging API image with updated frontend assets.
+- The [staging voice demo](http://localhost:8417/demo/ireceptionist_staging) joined LiveKit Cloud, exchanged WebRTC audio in both directions, transcribed a synthetic question, received a spoken receptionist reply, and ended cleanly.
+- The root environment includes a Google Calendar ID. The staging tenant and environment have no Calendar credential file and no Google OAuth client configuration. Google create, move, and cancellation remain unverified.
+- The existing MSG91 key returned HTTP 401 on the WhatsApp sender and template checks and exposed no SMS booking flow. Twilio returned zero sender numbers. Staging messaging remains in dry-run mode. No new live message was sent in this run.
+
 ## 3. Initial Unit Economics Measurement Plan
 
 Current `PLAN_CATALOG` assumptions in `billing_storage.py` (`_ESTIMATED_COGS_PER_MIN_INR = 2.80`) are **estimates** and must be reconciled against invoiced vendor statements (LiveKit Cloud + Plivo/Exotel + STT + LLM + TTS + WhatsApp/SMS) after the first 100 live call minutes:

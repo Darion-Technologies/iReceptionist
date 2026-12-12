@@ -1,6 +1,6 @@
-import React, { lazy, Suspense, useEffect, useState } from 'react';
-import { BrowserRouter, Link, Route, Routes, useNavigate } from 'react-router-dom';
-import { GlowButton } from './components/SarvamPrimitives';
+import React, { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { BrowserRouter, Link, Route, Routes, useLocation, useNavigate, useNavigationType } from 'react-router-dom';
+import { PortalShell } from './components/PortalShell';
 import { ErrorBoundary } from './components/ui/ErrorBoundary';
 import { SkeletonBlock } from './components/ui/StateViews';
 import { AuthProvider, useAuth } from './context/AuthContext';
@@ -72,12 +72,8 @@ const PrivacyPolicyPage = lazy(() =>
 function RouteLoadingSkeleton() {
   return (
     <div className="min-h-screen bg-portal-bg flex items-center justify-center p-6">
-      <div className="w-full max-w-md rounded-2xl border border-portal-border bg-white p-6 space-y-4">
-        <div className="flex items-center justify-between">
-          <span className="font-matter-semi-mono text-[10px] uppercase tracking-wider text-sr-indigo-800">
-            Loading workspace
-          </span>
-        </div>
+      <div className="app-panel w-full max-w-md space-y-4" role="status">
+        <p className="text-sm font-medium text-tx">Loading page…</p>
         <SkeletonBlock lines={4} />
       </div>
     </div>
@@ -114,25 +110,17 @@ function ClientEntryRedirect() {
 
 function BookWorkspaceNotice() {
   return (
-    <div className="min-h-screen bg-white flex flex-col items-center justify-center px-6 text-center gap-4">
-      <p className="font-matter-semi-mono text-xs uppercase tracking-widest text-sr-indigo-800">
-        Workspace Booking Link Required
-      </p>
-      <h1 className="font-season-mix text-3xl text-tx">Sign in to open your booking page</h1>
-      <p className="font-matter text-sm text-tx-secondary max-w-md">
-        Public booking links are scoped per workspace (for example{' '}
-        <code className="font-mono">/book/&lt;workspace-id&gt;</code>). Sign in or create a new
-        account to launch yours.
-      </p>
-      <div className="flex gap-3 pt-2">
-        <Link to="/login">
-          <GlowButton variant="secondary">Sign in</GlowButton>
-        </Link>
-        <Link to="/signup">
-          <GlowButton variant="primary">Create account</GlowButton>
-        </Link>
+    <PortalShell
+      title="Open a booking page"
+      audience="visitor"
+      subtitle="To book a visit, use the booking link from the business. To open your own booking page, sign in to your workspace."
+      width="form"
+    >
+      <div className="app-panel flex flex-wrap gap-3">
+        <Link to="/login" className="action-link action-link-primary">Sign in</Link>
+        <Link to="/signup" className="action-link action-link-secondary">Create account</Link>
       </div>
-    </div>
+    </PortalShell>
   );
 }
 
@@ -148,66 +136,63 @@ export function VisitLookupNotice() {
   };
 
   return (
-    <div className="min-h-screen bg-portal-bg flex flex-col items-center justify-center px-6 py-10 text-center">
-      <div className="w-full max-w-md rounded-2xl border border-portal-border bg-white p-6 md:p-8 space-y-4 shadow-xs">
-        <p className="font-matter-semi-mono text-[11px] uppercase tracking-widest text-sr-indigo-800">
-          Visit Itinerary Lookup
-        </p>
-        <h1 className="font-season-mix text-3xl text-tx">Manage your scheduled visit</h1>
-        <p className="font-matter text-xs text-tx-secondary leading-relaxed">
-          Enter your booking reference ID from your WhatsApp or SMS confirmation, or open the full
-          link sent to your mobile.
-        </p>
-        <form onSubmit={handleLookup} className="space-y-3 text-left text-xs">
-          <div>
-            <label htmlFor="visit-ref-input" className="block font-medium text-tx mb-1">
-              Booking Reference ID
-            </label>
-            <input
-              id="visit-ref-input"
-              type="text"
-              required
-              value={bookingRef}
-              onChange={(e) => setBookingRef(e.target.value)}
-              placeholder="e.g. bk-1234abcd"
-              className="w-full h-10 px-3 rounded-lg border border-portal-border-strong font-mono text-xs"
-            />
-          </div>
-          <button
-            type="submit"
-            className="w-full h-10 rounded-xl bg-sr-indigo-700 hover:bg-sr-indigo-800 text-white font-semibold cursor-pointer transition-colors"
-          >
-            Open Visit Itinerary
-          </button>
-        </form>
-        <div className="pt-2 border-t border-portal-subtle flex items-center justify-between text-xs">
-          <Link to="/" className="text-tx-secondary hover:text-tx hover:underline">
-            ← Back to Home
-          </Link>
-          <Link to="/book" className="text-sr-indigo-800 font-medium hover:underline">
-            Book a new visit →
-          </Link>
+    <PortalShell
+      title="Manage your scheduled visit"
+      subtitle="Enter the booking reference from your WhatsApp or SMS confirmation."
+      width="form"
+      audience="visitor"
+    >
+      <form onSubmit={handleLookup} className="app-panel space-y-4">
+        <div>
+          <label htmlFor="visit-ref-input" className="mb-1 block text-sm font-medium text-tx">Booking Reference ID</label>
+          <input
+            id="visit-ref-input"
+            type="text"
+            autoCapitalize="none"
+            spellCheck={false}
+            required
+            value={bookingRef}
+            onChange={(e) => setBookingRef(e.target.value)}
+            className="app-field"
+          />
         </div>
-      </div>
-    </div>
+        <button type="submit" className="action-link action-link-primary w-full">
+          Find my visit
+        </button>
+      </form>
+    </PortalShell>
   );
 }
 
 function NotFoundPage() {
   return (
-    <div className="min-h-screen bg-white flex flex-col items-center justify-center px-6 text-center gap-5">
-      <p className="font-matter-semi-mono text-xs uppercase tracking-widest text-sr-indigo-800">
-        404 Not Found
-      </p>
-      <h1 className="font-season-mix text-4xl text-tx">Page not found</h1>
-      <p className="font-matter text-base text-tx-secondary max-w-md">
-        The route you requested does not match an active tenant portal or workspace.
-      </p>
-      <Link to="/">
-        <GlowButton variant="primary">Back to Home</GlowButton>
-      </Link>
-    </div>
+    <PortalShell
+      title="Page not found"
+      subtitle="Check the link you opened or return to the home page."
+      width="form"
+    >
+      <Link to="/" className="action-link action-link-primary">Back to home</Link>
+    </PortalShell>
   );
+}
+
+function RouteFocus() {
+  const { pathname, hash } = useLocation();
+  const navigationType = useNavigationType();
+  const previousPath = useRef(pathname);
+
+  useLayoutEffect(() => {
+    if (previousPath.current === pathname) return;
+    previousPath.current = pathname;
+    if (hash) return;
+    const destination = document.querySelector<HTMLElement>('main h1, [role="main"] h1') ?? document.querySelector('main');
+    if (!destination) return;
+    if (!destination.hasAttribute('tabindex')) destination.tabIndex = -1;
+    destination.focus({ preventScroll: true });
+    if (navigationType !== 'POP') window.scrollTo(0, 0);
+  }, [pathname, hash, navigationType]);
+
+  return null;
 }
 
 export function AppRoutes() {
@@ -243,6 +228,7 @@ export function AppRoutes() {
           <Route path="/admin" element={<AdminPortalPage />} />
           <Route path="*" element={<NotFoundPage />} />
         </Routes>
+        <RouteFocus />
       </Suspense>
     </ErrorBoundary>
   );

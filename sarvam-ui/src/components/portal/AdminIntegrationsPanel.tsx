@@ -1,3 +1,4 @@
+import { ScrollableTable } from '../ui/ScrollableTable';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { AdminOverviewResponse, safeHref } from '../../lib/api';
@@ -662,15 +663,14 @@ export function AdminIntegrationsPanel({
             </p>
           </div>
         </div>
-        <div className="overflow-x-auto">
-          <table className="w-full text-left border-collapse text-xs">
+        <ScrollableTable label="Provider connections" className="w-full text-left border-collapse text-sm">
             <thead>
-              <tr className="border-b border-[#e4e6ef] text-[10.5px] font-matter-semi-mono uppercase text-tx-tertiary bg-[#fafbfe]">
-                <th className="py-2.5 px-4">Tenant</th>
-                <th className="py-2.5 px-3">STT</th>
-                <th className="py-2.5 px-3">LLM</th>
-                <th className="py-2.5 px-3">TTS</th>
-                <th className="py-2.5 px-4 text-right">Workspace</th>
+              <tr className="border-b border-[#e4e6ef] text-xs text-tx-secondary bg-[#fafbfe]">
+                <th scope="col" className="py-2.5 px-4">Tenant</th>
+                <th scope="col" className="py-2.5 px-3">STT</th>
+                <th scope="col" className="py-2.5 px-3">LLM</th>
+                <th scope="col" className="py-2.5 px-3">TTS</th>
+                <th scope="col" className="py-2.5 px-4 text-right">Workspace</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#eef0f6]">
@@ -743,8 +743,7 @@ export function AdminIntegrationsPanel({
                 );
               })}
             </tbody>
-          </table>
-        </div>
+        </ScrollableTable>
       </div>
 
       {/* Multi-Tenant DID Pool & WhatsApp Cloud Ops */}
@@ -860,14 +859,13 @@ export function AdminIntegrationsPanel({
               </button>
             </form>
 
-            <div className="overflow-x-auto border border-[#eef0f6] rounded-lg">
-              <table className="w-full text-left text-xs border-collapse">
+            <ScrollableTable label="Integration events" className="w-full text-left text-sm border-collapse" containerClassName="border border-[#eef0f6] rounded-lg">
                 <thead>
-                  <tr className="bg-[#fafbfe] border-b border-[#eef0f6] text-[10.5px] font-matter-semi-mono uppercase text-tx-tertiary">
-                    <th className="py-2 px-3">DID Number</th>
-                    <th className="py-2 px-3">City / Provider</th>
-                    <th className="py-2 px-3">Status</th>
-                    <th className="py-2 px-3 text-right">Assignment</th>
+                  <tr className="bg-[#fafbfe] border-b border-[#eef0f6] text-xs text-tx-secondary">
+                    <th scope="col" className="py-2 px-3">DID Number</th>
+                    <th scope="col" className="py-2 px-3">City / Provider</th>
+                    <th scope="col" className="py-2 px-3">Status</th>
+                    <th scope="col" className="py-2 px-3 text-right">Assignment</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#eef0f6]">
@@ -920,6 +918,7 @@ export function AdminIntegrationsPanel({
                         ) : (
                           <div className="inline-flex items-center gap-1.5">
                             <select
+                              aria-label={`Workspace for ${num.e164_number}`}
                               value={assignTenantByDid[num.e164_number] || clients[0]?.client_id || ''}
                               onChange={(e) =>
                                 setAssignTenantByDid((prev) => ({
@@ -974,8 +973,7 @@ export function AdminIntegrationsPanel({
                     </tr>
                   )}
                 </tbody>
-              </table>
-            </div>
+            </ScrollableTable>
           </div>
         </div>
 
@@ -1059,6 +1057,7 @@ export function AdminIntegrationsPanel({
                   className="h-8 px-2.5 rounded-lg border border-[#dcdfe9] font-mono flex-1 min-w-[140px]"
                 />
                 <select
+                  aria-label="Test message type"
                   value={waTestKind}
                   onChange={(e) => setWaTestKind(e.target.value as 'visit_confirm' | 'otp')}
                   className="h-8 px-2 rounded-lg border border-[#dcdfe9] bg-white text-xs"

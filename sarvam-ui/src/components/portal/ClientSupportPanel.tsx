@@ -138,7 +138,8 @@ export function ClientSupportPanel({
           </div>
           <div className="p-4 flex flex-wrap items-center gap-2 text-xs">
             <input
-              type="text"
+              type="tel"
+              aria-label="Caller phone number for data requests"
               value={dpdpPhone}
               onChange={(e) => onDpdpPhoneChange(e.target.value)}
               placeholder="Caller phone e.g. +919876543210"
@@ -188,8 +189,9 @@ export function ClientSupportPanel({
           )}
           <div className="grid grid-cols-2 gap-3">
             <div>
-              <label className="block font-medium text-tx mb-1">Category</label>
+              <label htmlFor="client-support-panel-ticketCat" className="block font-medium text-tx mb-1">Category</label>
               <select
+                id="client-support-panel-ticketCat"
                 value={ticketCat}
                 onChange={(e) => onTicketCatChange(e.target.value as SupportTicketItem['category'])}
                 className="w-full h-9 px-3 rounded-lg border border-portal-border-strong bg-white"
@@ -203,8 +205,9 @@ export function ClientSupportPanel({
               </select>
             </div>
             <div>
-              <label className="block font-medium text-tx mb-1">Priority</label>
+              <label htmlFor="client-support-panel-ticketPriority" className="block font-medium text-tx mb-1">Priority</label>
               <select
+                id="client-support-panel-ticketPriority"
                 value={ticketPriority}
                 onChange={(e) => onTicketPriorityChange(e.target.value as SupportTicketItem['priority'])}
                 className="w-full h-9 px-3 rounded-lg border border-portal-border-strong bg-white"
@@ -216,11 +219,12 @@ export function ClientSupportPanel({
             </div>
           </div>
           <div>
-            <label className="block font-medium text-tx mb-1">Subject</label>
+            <label htmlFor="client-support-panel-ticketSubject" className="block font-medium text-tx mb-1">Subject</label>
             <input
               type="text"
               required
               minLength={3}
+              id="client-support-panel-ticketSubject"
               value={ticketSubject}
               onChange={(e) => onTicketSubjectChange(e.target.value)}
               placeholder="E.g. Pronounce Kokapet clearly in Telugu"
@@ -228,11 +232,12 @@ export function ClientSupportPanel({
             />
           </div>
           <div>
-            <label className="block font-medium text-tx mb-1">Details</label>
+            <label htmlFor="client-support-panel-ticketDesc" className="block font-medium text-tx mb-1">Details</label>
             <textarea
               required
               minLength={5}
               rows={4}
+              id="client-support-panel-ticketDesc"
               value={ticketDesc}
               onChange={(e) => onTicketDescChange(e.target.value)}
               placeholder="Describe what happened or what FAQ wording to adjust..."

@@ -726,7 +726,7 @@ INTEGRATION_PROVIDERS: tuple[IntegrationProviderSpec, ...] = (
                 env_key="MERCHANT_UPI_NAME",
                 attr_name="merchant_upi_name",
                 label="Payee Display Name",
-                placeholder="Darion Group Technologies",
+                placeholder="Darion Technologies",
             ),
             IntegrationFieldSpec(
                 env_key="MERCHANT_ALERT_PHONE",

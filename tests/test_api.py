@@ -1,6 +1,7 @@
 import shutil
 from pathlib import Path
 
+import jwt
 import pytest
 from fastapi.testclient import TestClient
 
@@ -178,6 +179,7 @@ def test_demo_token_endpoint() -> None:
             livekit_url="wss://example.livekit.cloud",
             livekit_api_key="APITESTKEY123456",
             livekit_api_secret="APITESTSECRET_32_BYTES_MINIMUM_OK!",
+            livekit_agent_name="ireceptionist-staging",
             database_url="",
         )
 
@@ -191,6 +193,8 @@ def test_demo_token_endpoint() -> None:
     assert data["livekit_url"] == "wss://example.livekit.cloud"
     assert data["room_name"].startswith("demo-darion_demo_realty-")
     assert isinstance(data["token"], str) and len(data["token"]) > 40
+    claims = jwt.decode(data["token"], "APITESTSECRET_32_BYTES_MINIMUM_OK!", algorithms=["HS256"])
+    assert claims["roomConfig"]["agents"][0]["agentName"] == "ireceptionist-staging"
 
 
 def test_calendar_slots_reschedule_and_client_sync(tmp_path: Path) -> None:

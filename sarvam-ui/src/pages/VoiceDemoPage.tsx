@@ -1,401 +1,288 @@
-import React, { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
-import type { RemoteTrack, Room } from 'livekit-client';
+import type { Room } from 'livekit-client';
 import { PortalShell } from '../components/PortalShell';
-import { GlowButton } from '../components/SarvamPrimitives';
-import { apiFetch, ClientConfig, createEmptyClientConfig } from '../lib/api';
+import { ErrorBanner } from '../components/ui/StateViews';
+import { apiFetch, type ClientConfig } from '../lib/api';
 
-const TEST_PROMPTS = [
-  'Ask about Mokila HMDA open plots under ₹75 Lakhs',
-  'Switch language to Telugu (తెలుగులో మాట్లాడండి)',
-  'Check Saturday 11:00 AM availability & book site visit',
-  'Request warm callback from Senior Relationship Manager',
+const languages = [
+  ['en-IN', 'Indian English'],
+  ['te-IN', 'Telugu'],
+  ['hi-IN', 'Hindi'],
+] as const;
+
+const sampleQuestions = [
+  { question: 'What properties are available in Mokila?', answer: 'Darion Meadows has open plots in Mokila. Would you like to arrange a visit?' },
+  { question: 'Can we speak in Telugu?', answer: 'తప్పకుండా! మీరు మోకిలాలోని ప్లాట్ల గురించి తెలుసుకోవాలనుకుంటున్నారా?', language: 'te' },
+  { question: 'Can I visit on Saturday?', answer: 'I can offer 11:00 am or 2:00 pm on Saturday. Which works for you?' },
+  { question: 'Can someone call me back?', answer: 'Yes. May I have your name, number, and a good time to reach you?' },
 ];
 
 interface DemoTokenResponse {
   token: string;
   livekit_url: string;
-  room_name: string;
-  identity: string;
-  client_id: string;
-  agency_name: string;
 }
 
-export function VoiceDemoPage() {
-  const { clientId: rawClientId } = useParams();
-  const clientId = (rawClientId ?? '').trim() || 'darion_demo_realty';
-  const [config, setConfig] = useState<ClientConfig>(() => createEmptyClientConfig(clientId));
-  const [isFallback, setIsFallback] = useState(false);
+type TranscriptEntry = { speaker: 'agent' | 'user'; text: string; language?: string };
 
-  const [callState, setCallState] = useState<'idle' | 'connecting' | 'live' | 'sandbox'>('idle');
-  const [agentState, setAgentState] = useState<string>('ready');
-  const [statusNote, setStatusNote] = useState<string | null>(null);
-  const [roomName, setRoomName] = useState<string>('');
+export function VoiceDemoPage() {
+  const { clientId } = useParams();
+  const demoClientId = clientId?.trim() || 'darion_demo_realty';
+  return <VoiceDemo key={demoClientId} clientId={demoClientId} />;
+}
+
+function VoiceDemo({ clientId }: { clientId: string }) {
+  const [config, setConfig] = useState<ClientConfig | null>(null);
+  const [callState, setCallState] = useState<'idle' | 'connecting' | 'live'>('idle');
+  const [status, setStatus] = useState('');
+  const [error, setError] = useState('');
   const [muted, setMuted] = useState(false);
-  const [lang, setLang] = useState<'en-IN' | 'te-IN' | 'hi-IN'>('en-IN');
-  const [transcript, setTranscript] = useState<{ speaker: 'agent' | 'user'; text: string }[]>([]);
+  const [changingMic, setChangingMic] = useState(false);
+  const [lang, setLang] = useState<string>(languages[0][0]);
+  const [liveTranscript, setLiveTranscript] = useState<TranscriptEntry[]>([]);
+  const [sampleTranscript, setSampleTranscript] = useState<TranscriptEntry[]>([]);
   const [toolsInvoked, setToolsInvoked] = useState<string[]>([]);
 
   const roomRef = useRef<Room | null>(null);
-  const audioContainerRef = useRef<HTMLDivElement | null>(null);
+  const connectionRef = useRef<AbortController | null>(null);
+  const audioContainerRef = useRef<HTMLDivElement>(null);
+  const liveLogRef = useRef<HTMLDivElement>(null);
+  const sampleLogRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    (async () => {
-      try {
-        const cfg = await apiFetch<ClientConfig>(`/api/v1/public/clients/${encodeURIComponent(clientId)}`);
-        setConfig(cfg);
-        setIsFallback(false);
-      } catch (err) {
-        setConfig(createEmptyClientConfig(clientId));
-        setIsFallback(true);
-        setStatusNote(err instanceof Error ? err.message : 'Unable to load tenant config from database.');
-      }
-    })();
+    const request = new AbortController();
+    apiFetch<ClientConfig>(`/api/v1/public/clients/${encodeURIComponent(clientId)}`, { signal: request.signal })
+      .then((data) => {
+        if (!request.signal.aborted) setConfig(data);
+      })
+      .catch(() => {
+        // The live service validates the workspace when the caller starts a call.
+      });
 
     return () => {
-      if (roomRef.current) {
-        roomRef.current.disconnect();
-        roomRef.current = null;
-      }
+      request.abort();
+      connectionRef.current?.abort();
+      const room = roomRef.current;
+      roomRef.current = null;
+      void room?.disconnect();
     };
   }, [clientId]);
 
+  useEffect(() => {
+    const log = liveLogRef.current;
+    if (log) log.scrollTop = log.scrollHeight;
+  }, [liveTranscript]);
+
+  useEffect(() => {
+    const log = sampleLogRef.current;
+    if (log) log.scrollTop = log.scrollHeight;
+  }, [sampleTranscript]);
+
   const disconnectRoom = () => {
-    if (roomRef.current) {
-      roomRef.current.disconnect();
-      roomRef.current = null;
-    }
-    if (audioContainerRef.current) {
-      audioContainerRef.current.innerHTML = '';
-    }
+    connectionRef.current?.abort();
+    connectionRef.current = null;
+    const room = roomRef.current;
+    roomRef.current = null;
+    void room?.disconnect();
+    audioContainerRef.current?.replaceChildren();
     setCallState('idle');
-    setAgentState('ready');
     setMuted(false);
+    setChangingMic(false);
   };
 
-  const startVoiceSession = async () => {
-    if (callState === 'live' || callState === 'sandbox') {
-      disconnectRoom();
-      return;
-    }
-
+  const startCall = async () => {
+    if (connectionRef.current) return;
+    const request = new AbortController();
+    connectionRef.current = request;
     setCallState('connecting');
-    setStatusNote(null);
+    setStatus('Connecting…');
+    setError('');
+    setLiveTranscript([]);
+    setToolsInvoked([]);
 
     try {
       const res = await apiFetch<DemoTokenResponse>('/api/v1/demo/token', {
         method: 'POST',
-        body: JSON.stringify({
-          client_id: config.client_id,
-          language: lang,
-          participant_name: 'Browser Prospect',
-        }),
+        signal: request.signal,
+        body: JSON.stringify({ client_id: clientId, language: lang, participant_name: 'Browser Prospect' }),
       });
 
       const { Room, RoomEvent, Track } = await import('livekit-client');
+      if (request.signal.aborted) return;
       const room = new Room({ adaptiveStream: true, dynacast: true });
       roomRef.current = room;
-      setRoomName(res.room_name);
 
-      room.on(RoomEvent.TrackSubscribed, (track: RemoteTrack) => {
-        if (track.kind === Track.Kind.Audio && audioContainerRef.current) {
-          const el = track.attach();
-          audioContainerRef.current.appendChild(el);
+      room.on(RoomEvent.TrackSubscribed, (track) => {
+        if (!request.signal.aborted && track.kind === Track.Kind.Audio) {
+          audioContainerRef.current?.appendChild(track.attach());
         }
       });
 
+      room.on(RoomEvent.TrackUnsubscribed, (track) => {
+        track.detach().forEach((element) => element.remove());
+      });
+
       room.on(RoomEvent.DataReceived, (payload: Uint8Array) => {
+        if (request.signal.aborted) return;
         try {
           const msg = JSON.parse(new TextDecoder().decode(payload));
           if (msg.type === 'transcript' && msg.text) {
-            setTranscript((prev) => [
-              ...prev,
+            setLiveTranscript((previous) => [
+              ...previous,
               { speaker: msg.speaker === 'user' ? 'user' : 'agent', text: String(msg.text) },
             ]);
           } else if (msg.type === 'tool_call' && msg.name) {
-            setToolsInvoked((prev) => [
-              ...prev,
-              `${msg.name}(${msg.arguments ? String(msg.arguments) : ''})`,
-            ]);
-          } else if (msg.type === 'agent_state' && msg.state) {
-            setAgentState(String(msg.state));
+            setToolsInvoked((previous) => [...previous, String(msg.name)]);
           }
         } catch {
-          // ignore non-JSON data packets
+          // Other LiveKit participants may send non-JSON data packets.
         }
       });
 
       room.on(RoomEvent.Disconnected, () => {
-        setCallState('idle');
-        setAgentState('disconnected');
+        if (roomRef.current !== room || request.signal.aborted) return;
+        disconnectRoom();
+        setStatus('');
+        setError('The call disconnected. Start a new call to try again.');
       });
 
       await room.connect(res.livekit_url, res.token);
+      if (request.signal.aborted) return;
       await room.localParticipant.setMicrophoneEnabled(true);
-
+      if (request.signal.aborted) return;
       setCallState('live');
-      setAgentState('listening');
-      setToolsInvoked((prev) => [
-        ...prev,
-        `webrtc_connected(room="${res.room_name}", lang="${lang}")`,
-      ]);
-      setStatusNote(`Live WebRTC room ${res.room_name} connected. Start speaking into your mic.`);
-    } catch (err) {
-      if (roomRef.current) {
-        roomRef.current.disconnect();
-        roomRef.current = null;
-      }
-      const detail = err instanceof Error ? err.message : 'Unable to initialize WebRTC.';
-      setCallState('sandbox');
-      setAgentState('sandbox');
-      setToolsInvoked((prev) => [
-        ...prev,
-        `sandbox_fallback(client="${config.client_id}", lang="${lang}")`,
-      ]);
-      setStatusNote(
-        `WebRTC unavailable (${detail}). Switched to interactive caller simulation mode.`
-      );
+      setStatus('Call connected. You can start speaking.');
+    } catch (cause) {
+      if (request.signal.aborted) return;
+      disconnectRoom();
+      setStatus('');
+      setError(cause instanceof Error && cause.name === 'NotAllowedError'
+        ? 'Microphone access was denied. Allow access in your browser and try again.'
+        : 'The live call couldn’t start. Try again or use the text demo.');
     }
   };
 
   const toggleMute = async () => {
-    const nextMuted = !muted;
-    setMuted(nextMuted);
-    if (roomRef.current) {
-      await roomRef.current.localParticipant.setMicrophoneEnabled(!nextMuted);
+    const room = roomRef.current;
+    if (!room || changingMic) return;
+    setChangingMic(true);
+    setError('');
+    try {
+      await room.localParticipant.setMicrophoneEnabled(muted);
+      if (roomRef.current === room) setMuted(!muted);
+    } catch {
+      if (roomRef.current === room) setError('The microphone setting couldn’t change. Try again or end the call.');
+    } finally {
+      if (roomRef.current === room) setChangingMic(false);
     }
   };
 
-  const handleInjectPrompt = (prompt: string) => {
-    if (callState === 'idle') setCallState('sandbox');
-    setTranscript((prev) => [...prev, { speaker: 'user', text: prompt }]);
-    if (prompt.toLowerCase().includes('telugu')) {
-      setLang('te-IN');
-      setToolsInvoked((t) => [...t, 'switch_language(target="te-IN")']);
-      globalThis.setTimeout(() => {
-        setTranscript((prev) => [
-          ...prev,
-          {
-            speaker: 'agent',
-            text: 'తప్పకుండా అండి! మీరు మోకిలా ఓపెన్ ప్లాట్స్ లేదా తెల్లాపూర్ విల్లాల గురించి తెలుసుకోవచ్చు.',
-          },
-        ]);
-      }, 300);
-    } else if (prompt.toLowerCase().includes('book')) {
-      setToolsInvoked((t) => [
-        ...t,
-        'check_calendar_availability("Saturday 11:00")',
-        'book_site_visit("Darion Meadows")',
-      ]);
-      globalThis.setTimeout(() => {
-        setTranscript((prev) => [
-          ...prev,
-          {
-            speaker: 'agent',
-            text: 'Saturday 11:00 AM IST is open for Darion Meadows. Should I lock this 45-minute slot and send WhatsApp confirmation?',
-          },
-        ]);
-      }, 300);
-    } else if (prompt.toLowerCase().includes('callback')) {
-      setToolsInvoked((t) => [
-        ...t,
-        `request_human_callback(rm="${config.agency.failover_agent_name}")`,
-      ]);
-      globalThis.setTimeout(() => {
-        setTranscript((prev) => [
-          ...prev,
-          {
-            speaker: 'agent',
-            text: `I have logged a priority callback for ${config.agency.failover_agent_name} with our conversation notes.`,
-          },
-        ]);
-      }, 300);
-    } else {
-      setToolsInvoked((t) => [...t, 'record_qualified_lead(locality="Mokila", asset="open_plots")']);
-      globalThis.setTimeout(() => {
-        setTranscript((prev) => [
-          ...prev,
-          {
-            speaker: 'agent',
-            text: 'Darion Meadows in Mokila has 200–400 sq yd HMDA plots starting at ₹48 Lakhs. Let me know your preferred visit day.',
-          },
-        ]);
-      }, 300);
-    }
-  };
+  const latestSampleReply = sampleTranscript.at(-1);
 
-  const isActive = callState === 'live' || callState === 'sandbox';
+  const addSample = ({ question, answer, language }: (typeof sampleQuestions)[number]) => {
+    setSampleTranscript((previous) => [
+      ...previous,
+      { speaker: 'user', text: question },
+      { speaker: 'agent', text: answer, language },
+    ]);
+  };
 
   return (
     <PortalShell
-      badge={`WebRTC Voice Sandbox · ${config.voice_pipeline.stt_model} + ${config.voice_pipeline.tts_model}`}
-      title={`Talk to ${config.agency.name}`}
-      subtitle={`Mints LiveKit room tokens via POST /api/v1/demo/token and streams real-time DataChannel transcripts for "${config.client_id}".`}
-      isFallback={isFallback}
-      rightSlot={
-        <Link to={`/book/${config.client_id}`}>
-          <GlowButton variant="secondary" className="!text-xs !min-h-[36px] !px-4">
-            Open /book/{config.client_id}
-          </GlowButton>
-        </Link>
-      }
+      title="Try the receptionist"
+      subtitle={config ? `You’re trying the receptionist for ${config.agency.name}.` : 'Try a live call or explore sample answers in text.'}
+      headingClassName="rounded-2xl border border-portal-border bg-white bg-cover bg-right px-5 py-6 sm:px-8 sm:py-9 [background-image:linear-gradient(90deg,white,rgba(255,255,255,0.88)),url(/assets/pages/home/demo-blue-geometry.webp)] lg:[background-image:linear-gradient(90deg,white_45%,rgba(255,255,255,0.94)_65%,rgba(255,255,255,0.15)),url(/assets/pages/home/demo-blue-geometry.webp)]"
     >
-      <div ref={audioContainerRef} className="hidden" aria-hidden="true" />
+      <div ref={audioContainerRef} hidden aria-hidden="true" />
+      <div className="grid gap-5 lg:grid-cols-2 lg:items-start">
+        <section aria-labelledby="live-call-heading" className="min-w-0 space-y-4 app-panel">
+          <h2 id="live-call-heading" className="text-xl font-semibold">Live voice demo</h2>
+          <p className="text-sm leading-relaxed text-tx-secondary">
+            Allow microphone access to speak. Calls may be transcribed. Use sample details and review our{' '}
+            <Link to="/privacy" className="text-sr-indigo-800 underline">privacy policy</Link>.
+          </p>
+          <label className="block text-sm font-medium">
+            Call language
+            <select
+              value={lang}
+              disabled={callState !== 'idle'}
+              onChange={(event) => setLang(event.target.value)}
+              className="app-field mt-1 block max-w-xs"
+            >
+              {languages.map(([code, label]) => <option key={code} value={code}>{label}</option>)}
+            </select>
+          </label>
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              className={`action-link ${callState === 'idle' ? 'action-link-primary' : 'action-link-secondary'}`}
+              onClick={callState === 'idle' ? startCall : () => {
+                disconnectRoom();
+                setError('');
+                setStatus(callState === 'connecting' ? 'Call canceled.' : 'Call ended.');
+              }}
+            >
+              {callState === 'idle' ? 'Start voice call' : callState === 'connecting' ? 'Cancel connection' : 'End call'}
+            </button>
+            {callState === 'live' && (
+              <button type="button" className="action-link action-link-secondary" onClick={toggleMute} disabled={changingMic}>
+                {muted ? 'Unmute microphone' : 'Mute microphone'}
+              </button>
+            )}
+          </div>
+          <p role="status" className="text-sm text-tx-secondary">{status}{callState === 'live' && muted ? ' Microphone muted.' : ''}</p>
+          {error && <ErrorBanner message={error} />}
+          <Transcript title="Live transcript" entries={liveTranscript} logRef={liveLogRef} />
+          {toolsInvoked.length > 0 && (
+            <details className="text-sm text-tx-secondary">
+              <summary className="min-h-11 cursor-pointer py-3">Call diagnostics</summary>
+              <ul className="list-disc ps-5 wrap-break-word">
+                {toolsInvoked.map((tool, index) => <li key={index}>{tool}</li>)}
+              </ul>
+            </details>
+          )}
+        </section>
 
-      {statusNote && (
-        <div
-          className={`mb-4 rounded-xl border px-4 py-2.5 text-xs flex items-center justify-between ${
-            callState === 'live'
-              ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-              : 'bg-amber-50 border-amber-200 text-amber-900'
-          }`}
-        >
-          <span>{statusNote}</span>
-          {roomName && <span className="font-mono text-[11px]">{roomName}</span>}
-        </div>
-      )}
-
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
-        {/* Left Orb & Controls */}
-        <div
-          className="lg:col-span-5 rounded-2xl border border-[#e4e6ef] bg-white p-6 flex flex-col items-center justify-between gap-5"
-          style={{
-            backgroundImage: 'radial-gradient(#e5e7eb 1px, transparent 1px)',
-            backgroundSize: '20px 20px',
-          }}
-        >
-          <div className="flex items-center gap-2">
-            {(['en-IN', 'te-IN', 'hi-IN'] as const).map((code) => (
-              <button
-                key={code}
-                type="button"
-                onClick={() => setLang(code)}
-                className={`px-3 py-1 rounded-full text-xs font-matter-semi-mono border cursor-pointer transition-colors ${
-                  lang === code
-                    ? 'bg-sr-indigo-700 text-white border-sr-indigo-700'
-                    : 'bg-white border-st text-tx-secondary hover:text-tx'
-                }`}
-              >
-                {code}
+        <section aria-labelledby="text-demo-heading" className="min-w-0 space-y-4 app-panel">
+          <h2 id="text-demo-heading" className="text-xl font-semibold">Text demo</h2>
+          <p className="text-sm leading-relaxed text-tx-secondary">Choose a question to see a sample reply. This demo uses scripted answers and never makes bookings or sends messages.</p>
+          <div className="flex flex-wrap gap-2">
+            {sampleQuestions.map((sample) => (
+              <button key={sample.question} type="button" onClick={() => addSample(sample)} className="action-link action-link-secondary text-left text-sm">
+                {sample.question}
               </button>
             ))}
           </div>
-
-          <div className="relative flex flex-col items-center gap-5 my-2">
-            <div
-              className={`w-48 h-48 rounded-full bg-gradient-to-br from-[#dbe4ff] via-[#b3c5fa] to-[#8ea6f3] flex items-center justify-center transition-transform duration-500 ${
-                isActive ? 'scale-105' : 'scale-100'
-              }`}
-              style={{
-                boxShadow:
-                  callState === 'live'
-                    ? '0 0 64px 16px rgba(16,185,129,0.28), inset 0 0 28px rgba(255,255,255,0.85)'
-                    : isActive
-                    ? '0 0 64px 16px rgba(85,106,220,0.3), inset 0 0 28px rgba(255,255,255,0.85)'
-                    : '0 18px 40px -12px rgba(0,0,0,0.12), inset 0 0 36px rgba(255,255,255,0.9)',
-              }}
-            >
-              <div className="w-40 h-40 rounded-full bg-white/95 flex flex-col items-center justify-center gap-1 shadow-inner">
-                <span className="font-season-mix text-xl text-tx">Kavya</span>
-                <span className="text-[11px] font-matter-semi-mono uppercase text-sr-indigo-700">
-                  {callState === 'connecting'
-                    ? 'Connecting...'
-                    : callState === 'live'
-                    ? muted
-                      ? 'Mic Muted'
-                      : `Live · ${agentState}`
-                    : callState === 'sandbox'
-                    ? 'Sandbox Ready'
-                    : 'Ready'}
-                </span>
-              </div>
-            </div>
-
-            <div className="flex items-center gap-2.5">
-              <GlowButton
-                variant={isActive ? 'secondary' : 'primary'}
-                onClick={startVoiceSession}
-                className="!text-sm !min-h-[40px]"
-              >
-                {callState === 'connecting'
-                  ? 'Connecting...'
-                  : isActive
-                  ? 'End Voice Call'
-                  : 'Start Live Voice Call'}
-              </GlowButton>
-              {isActive && (
-                <button
-                  type="button"
-                  onClick={toggleMute}
-                  className="px-4 py-2 rounded-full border border-st bg-white text-xs text-tx cursor-pointer"
-                >
-                  {muted ? 'Unmute Mic' : 'Mute Mic'}
-                </button>
-              )}
-            </div>
-          </div>
-
-          <div className="w-full space-y-2">
-            <p className="font-matter-semi-mono text-[10px] uppercase tracking-wider text-tx-tertiary">
-              Quick simulate caller turn
-            </p>
-            <div className="flex flex-wrap gap-1.5">
-              {TEST_PROMPTS.map((p) => (
-                <button
-                  key={p}
-                  type="button"
-                  onClick={() => handleInjectPrompt(p)}
-                  className="text-left text-[11.5px] px-2.5 py-1.5 rounded-lg bg-white border border-st-secondary hover:border-sr-indigo-400 text-tx-secondary hover:text-tx cursor-pointer transition-colors"
-                >
-                  {p}
-                </button>
-              ))}
-            </div>
-          </div>
-        </div>
-
-        {/* Right Transcript & Tool Execution */}
-        <div className="lg:col-span-7 flex flex-col gap-4">
-          <div className="rounded-2xl border border-[#e4e6ef] bg-white p-5 flex-1 flex flex-col justify-between gap-4">
-            <div className="flex items-center justify-between pb-3 border-b border-st-secondary">
-              <span className="font-semibold text-sm text-tx">Live Transcript Stream</span>
-              <span className="text-xs text-tx-tertiary font-matter-semi-mono">
-                {config.voice_pipeline.llm_model}
-              </span>
-            </div>
-            <div className="space-y-2.5 max-h-[300px] overflow-y-auto pr-1">
-              {transcript.map((item, idx) => (
-                <div
-                  key={idx}
-                  className={`p-3 rounded-xl text-xs leading-relaxed ${
-                    item.speaker === 'agent'
-                      ? 'bg-[#f4f7fc] border border-[#dce6f7] text-tx mr-10'
-                      : 'bg-[#fdf5ef] border border-[#f5dfd0] text-tx ml-10'
-                  }`}
-                >
-                  <span className="font-matter-semi-mono text-[10px] uppercase text-tx-tertiary block mb-0.5">
-                    {item.speaker}
-                  </span>
-                  {item.text}
-                </div>
-              ))}
-            </div>
-          </div>
-
-          <div className="rounded-2xl border border-[#e4e6ef] bg-[#0d1117] text-gray-100 p-4 space-y-2">
-            <p className="font-matter-semi-mono text-[10.5px] uppercase tracking-wider text-indigo-300">
-              @function_tool DataChannel Inspector
-            </p>
-            <div className="space-y-1 font-mono text-xs max-h-36 overflow-y-auto">
-              {toolsInvoked.map((fn, i) => (
-                <div key={i} className="text-emerald-300">
-                  → {fn}
-                </div>
-              ))}
-            </div>
-          </div>
-        </div>
+          <Transcript title="Sample conversation" entries={sampleTranscript} logRef={sampleLogRef} announce={false} />
+          <p className="sr-only" role="status">
+            {latestSampleReply && (
+              <span key={sampleTranscript.length}>Receptionist: <span lang={latestSampleReply.language}>{latestSampleReply.text}</span></span>
+            )}
+          </p>
+        </section>
       </div>
     </PortalShell>
+  );
+}
+
+function Transcript({ title, entries, logRef, announce = true }: {
+  title: string;
+  entries: TranscriptEntry[];
+  logRef: React.RefObject<HTMLDivElement | null>;
+  announce?: boolean;
+}) {
+  return (
+    <div className="border-t border-portal-border pt-3">
+      <h3 className="text-sm font-semibold">{title}</h3>
+      {entries.length === 0 && <p className="mt-2 text-sm text-tx-secondary">Your conversation will appear here.</p>}
+      <div ref={logRef} role="log" aria-label={title} aria-live={announce ? undefined : 'off'} tabIndex={entries.length ? 0 : undefined} className="mt-2 max-h-72 space-y-2 overflow-auto p-1">
+        {entries.map((entry, index) => (
+          <div key={index} className={`rounded-lg px-3 py-2 text-sm leading-relaxed wrap-break-word ${entry.speaker === 'user' ? 'bg-portal-bg' : 'bg-sr-indigo-100'}`}>
+            <span className="block font-semibold">{entry.speaker === 'user' ? 'You' : 'Receptionist'}:</span>{' '}
+            <span lang={entry.language}>{entry.text}</span>
+          </div>
+        ))}
+      </div>
+    </div>
   );
 }

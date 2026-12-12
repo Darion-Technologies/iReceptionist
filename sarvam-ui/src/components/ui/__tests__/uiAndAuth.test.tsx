@@ -71,7 +71,8 @@ describe('Modal', () => {
     expect(dialog).toHaveAttribute('aria-modal', 'true');
     expect(screen.getByText('Schedule Visit')).toBeInTheDocument();
 
-    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.getByRole('button', { name: 'Close' })).toHaveFocus();
+    fireEvent(dialog, new Event('cancel', { cancelable: true }));
     expect(onClose).toHaveBeenCalledTimes(1);
 
     fireEvent.click(screen.getByRole('button', { name: 'Close' }));
@@ -152,7 +153,7 @@ describe('AuthProvider & Routing', () => {
     );
 
     await waitFor(() => {
-      expect(screen.getByText('Visit Itinerary Lookup')).toBeInTheDocument();
+      expect(screen.getByRole('heading', { name: 'Manage your scheduled visit' })).toBeInTheDocument();
       expect(screen.getByLabelText('Booking Reference ID')).toBeInTheDocument();
     });
   });

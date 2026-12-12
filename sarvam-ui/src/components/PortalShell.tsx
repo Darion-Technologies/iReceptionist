@@ -1,172 +1,72 @@
-import React, { useEffect, useState } from 'react';
-import { Link, useLocation } from 'react-router-dom';
+import type { ReactNode } from 'react';
+import { Link, NavLink, useLocation } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
-import { BrandWordmark, FourPointStar } from './SarvamPrimitives';
+import { BrandWordmark } from './SarvamPrimitives';
 import { ErrorBoundary } from './ui/ErrorBoundary';
 
 interface PortalShellProps {
   title: string;
   subtitle?: string;
-  badge?: string;
-  isFallback?: boolean;
-  rightSlot?: React.ReactNode;
-  children: React.ReactNode;
+  audience?: 'visitor' | 'workspace';
+  width?: 'form' | 'wide';
+  headingClassName?: string;
+  rightSlot?: ReactNode;
+  children: ReactNode;
 }
 
 export function PortalShell({
   title,
   subtitle,
-  badge,
-  isFallback,
+  audience = 'workspace',
+  width = 'wide',
+  headingClassName = '',
   rightSlot,
   children,
 }: PortalShellProps) {
-  const { pathname } = useLocation();
   const { authMe } = useAuth();
-  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-
-  useEffect(() => {
-    setMobileMenuOpen(false);
-  }, [pathname]);
-
-  useEffect(() => {
-    if (!mobileMenuOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setMobileMenuOpen(false);
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [mobileMenuOpen]);
-
-  const navLinks = [
-    { label: 'Home', to: '/' },
-    { label: 'Agent Studio', to: '/agent-builder' },
-    ...(authMe?.authenticated && authMe.user
-      ? [
-          ...(authMe.user.default_client_id
-            ? [{ label: 'Workspace', to: `/client/${authMe.user.default_client_id}` }]
-            : []),
-          ...(authMe.user.global_role === 'superadmin'
-            ? [{ label: 'Superadmin', to: '/admin' }]
-            : []),
-          { label: 'Account', to: '/account' },
-        ]
-      : [
-          { label: 'Sign in', to: '/login' },
-          { label: 'Create account', to: '/signup' },
-        ]),
-  ];
-
-  const isNavActive = (to: string) =>
-    to === '/'
-      ? pathname === '/'
-      : pathname === to || pathname.startsWith(to.split('/').slice(0, 2).join('/'));
+  const { pathname } = useLocation();
+  const user = authMe?.authenticated ? authMe.user : null;
 
   return (
-    <div className="min-h-screen bg-portal-bg text-tx font-matter flex flex-col">
-      {/* Compact Sticky App Header */}
-      <header className="sticky top-0 z-40 bg-white border-b border-portal-border">
-        <div className="mx-auto w-[94%] max-w-[1440px] h-14 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-6">
-            <Link to="/" className="shrink-0">
-              <BrandWordmark />
-            </Link>
-
-            <nav className="hidden md:flex items-center gap-1" aria-label="App navigation">
-              {navLinks.map((item) => {
-                const active = isNavActive(item.to);
-                return (
-                  <Link
-                    key={item.to}
-                    to={item.to}
-                    className={`px-3 py-1.5 rounded-lg text-[13px] transition-colors ${
-                      active
-                        ? 'bg-sr-indigo-50 text-sr-indigo-800 font-medium'
-                        : 'text-tx-secondary hover:text-tx hover:bg-portal-bg'
-                    }`}
-                  >
-                    {item.label}
-                  </Link>
-                );
-              })}
+    <div className="min-h-screen bg-portal-bg text-tx font-matter">
+      <a className="skip-link" href="#main-content">Skip to main content</a>
+      <header className="border-b border-portal-border bg-white">
+        <div className="site-container flex min-h-14 flex-wrap items-center justify-between gap-x-5 gap-y-1 py-2">
+          <Link to="/" className="site-nav-link" aria-label="iReceptionist home">
+            <BrandWordmark />
+          </Link>
+          {audience === 'visitor' ? (
+            pathname !== '/visit' && (
+              <nav aria-label="Visit navigation">
+                <NavLink to="/visit" className="site-nav-link">Manage a visit</NavLink>
+              </nav>
+            )
+          ) : (user || pathname !== '/login') && (
+            <nav className="flex flex-wrap gap-x-5" aria-label="App navigation">
+              {user ? (
+                <>
+                  {user.global_role === 'superadmin' && <NavLink to="/admin" className="site-nav-link">Platform admin</NavLink>}
+                  {(user.global_role !== 'superadmin' || user.default_client_id) && <NavLink to="/client" className="site-nav-link">Workspace</NavLink>}
+                  {pathname !== '/account' && <NavLink to="/account" className="site-nav-link">Account</NavLink>}
+                </>
+              ) : (
+                <NavLink to="/login" className="site-nav-link text-sr-indigo-800">Sign in</NavLink>
+              )}
             </nav>
-          </div>
-
-          <div className="flex items-center gap-2">
-            {isFallback !== undefined && (
-              <span
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-matter-semi-mono uppercase border ${
-                  isFallback
-                    ? 'bg-amber-50 text-amber-800 border-amber-200'
-                    : 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                }`}
-              >
-                <span className={`w-1.5 h-1.5 rounded-full ${isFallback ? 'bg-amber-500' : 'bg-emerald-500'}`} />
-                {isFallback ? 'Preview' : 'API Live'}
-              </span>
-            )}
-            <button
-              type="button"
-              onClick={() => setMobileMenuOpen((v) => !v)}
-              aria-label="Toggle navigation menu"
-              aria-expanded={mobileMenuOpen}
-              className="md:hidden p-1.5 rounded-lg border border-portal-border text-tx hover:bg-portal-bg cursor-pointer"
-            >
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                {mobileMenuOpen ? (
-                  <path d="M18 6 6 18M6 6l12 12" />
-                ) : (
-                  <path d="M4 6h16M4 12h16M4 18h16" />
-                )}
-              </svg>
-            </button>
-          </div>
+          )}
         </div>
-
-        {mobileMenuOpen && (
-          <nav
-            aria-label="Mobile app navigation"
-            className="md:hidden border-t border-portal-border bg-white px-[3%] py-3 space-y-1 shadow-lg"
-          >
-            {navLinks.map((item) => {
-              const active = isNavActive(item.to);
-              return (
-                <Link
-                  key={item.to}
-                  to={item.to}
-                  onClick={() => setMobileMenuOpen(false)}
-                  className={`block px-3 py-2 rounded-lg text-sm transition-colors ${
-                    active
-                      ? 'bg-sr-indigo-50 text-sr-indigo-800 font-medium'
-                      : 'text-tx-secondary hover:text-tx hover:bg-portal-bg'
-                  }`}
-                >
-                  {item.label}
-                </Link>
-              );
-            })}
-          </nav>
-        )}
       </header>
 
-      <main className="flex-1 mx-auto w-[94%] max-w-[1440px] py-5">
-        <div className="rounded-xl bg-white border border-portal-border px-5 py-4 mb-5 flex flex-col md:flex-row md:items-center justify-between gap-3">
-          <div>
-            {badge && (
-              <div className="inline-flex items-center gap-1.5 text-[10px] font-matter-semi-mono uppercase tracking-wider text-sr-indigo-800 mb-1">
-                <FourPointStar size={10} />
-                <span>{badge}</span>
-              </div>
-            )}
-            <h1 className="font-matter font-semibold text-xl text-tx leading-snug">{title}</h1>
-            {subtitle && <p className="text-xs text-tx-secondary mt-0.5">{subtitle}</p>}
+      <main id="main-content" tabIndex={-1} className={`site-container py-7 sm:py-10 ${width === 'form' ? 'max-w-xl' : ''}`}>
+        <div className={`mb-6 flex flex-wrap items-end justify-between gap-4 ${headingClassName}`}>
+          <div className="min-w-0">
+            <h1 className="page-heading">{title}</h1>
+            {subtitle && <p className="mt-2 max-w-2xl leading-relaxed text-tx-secondary">{subtitle}</p>}
           </div>
-          {rightSlot && <div className="flex flex-wrap items-center gap-2 shrink-0">{rightSlot}</div>}
+          {rightSlot && <div className="flex flex-wrap items-center gap-2">{rightSlot}</div>}
         </div>
 
-        <ErrorBoundary title="Unable to display this section">
+        <ErrorBoundary title="Unable to display this page">
           {children}
         </ErrorBoundary>
       </main>

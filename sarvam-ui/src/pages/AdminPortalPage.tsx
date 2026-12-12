@@ -1,6 +1,8 @@
+import { ScrollableTable } from '../components/ui/ScrollableTable';
 import React, { useEffect, useMemo, useState } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import { DashboardNavItem, DashboardShell } from '../components/DashboardShell';
+import { NavMenuIcon } from '../components/SarvamPrimitives';
 import { AdminFinancePanel } from '../components/portal/AdminFinancePanel';
 import { AdminIntegrationsPanel } from '../components/portal/AdminIntegrationsPanel';
 import { AdminUnitEconomicsPanel } from '../components/portal/AdminUnitEconomicsPanel';
@@ -20,11 +22,20 @@ import {
   safeHref,
 } from '../lib/api';
 
+const adminSections = ['overview', 'clients', 'integrations', 'config', 'schedules', 'usage', 'finance', 'economics', 'support', 'audit'] as const;
+
 export function AdminPortalPage() {
   const [overview, setOverview] = useState<AdminOverviewResponse>(createEmptyAdminOverview);
   const [adminUsage, setAdminUsage] = useState<AdminUsageOverview | null>(null);
   const [adminSupport, setAdminSupport] = useState<AdminSupportResponse | null>(null);
-  const [activeNav, setActiveNav] = useState<'overview' | 'clients' | 'integrations' | 'config' | 'schedules' | 'usage' | 'finance' | 'economics' | 'support' | 'audit'>('overview');
+  const [searchParams, setSearchParams] = useSearchParams();
+  const activeNav = adminSections.find((section) => section === searchParams.get('section')) ?? 'overview';
+  const setActiveNav = (id: string) => {
+    if (id === activeNav || !adminSections.some((section) => section === id)) return;
+    const next = new URLSearchParams(searchParams);
+    next.set('section', id);
+    setSearchParams(next, { preventScrollReset: true });
+  };
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedClientId, setSelectedClientId] = useState('');
   const [configJson, setConfigJson] = useState('');
@@ -224,16 +235,16 @@ export function AdminPortalPage() {
   );
 
   const navItems: DashboardNavItem[] = [
-    { id: 'overview', label: 'Operations Overview', iconKey: 'studio' },
-    { id: 'clients', label: 'Tenants Directory', iconKey: 'building', badge: overview.clients.length },
-    { id: 'integrations', label: 'API Integrations', iconKey: 'plug' },
-    { id: 'config', label: 'Config Studio', iconKey: 'code' },
-    { id: 'schedules', label: 'Global Schedules', iconKey: 'calendar', badge: globalBookings.length },
-    { id: 'usage', label: 'Plans & Usage', iconKey: 'pricing', badge: adminUsage ? `₹${Math.round(adminUsage.totals.mrr_inr / 1000)}k` : undefined },
-    { id: 'finance', label: 'API, Budgets & Finance', iconKey: 'pricing' },
-    { id: 'economics', label: 'Unit Economics', iconKey: 'pricing' },
-    { id: 'support', label: 'Support Queue', iconKey: 'shield', badge: adminSupport?.counts.open || undefined },
-    { id: 'audit', label: 'Audit & Sweep', iconKey: 'shield' },
+    { id: 'overview', label: 'Overview', iconKey: 'studio', group: 'Operations' },
+    { id: 'clients', label: 'Tenants', iconKey: 'building', group: 'Operations' },
+    { id: 'schedules', label: 'Schedules', iconKey: 'calendar', group: 'Operations' },
+    { id: 'support', label: 'Support queue', iconKey: 'shield', group: 'Operations' },
+    { id: 'integrations', label: 'Integrations', iconKey: 'plug', group: 'Platform' },
+    { id: 'config', label: 'Configuration', iconKey: 'code', group: 'Platform' },
+    { id: 'audit', label: 'Audit & maintenance', iconKey: 'shield', group: 'Platform' },
+    { id: 'usage', label: 'Plans & usage', iconKey: 'pricing', group: 'Finance' },
+    { id: 'finance', label: 'Provider costs & budgets', iconKey: 'pricing', group: 'Finance' },
+    { id: 'economics', label: 'Unit economics', iconKey: 'pricing', group: 'Finance' },
   ];
 
   const sectionLabel = navItems.find((n) => n.id === activeNav)?.label ?? 'Operations';
@@ -242,27 +253,23 @@ export function AdminPortalPage() {
     <DashboardShell
       roleLabel="Superadmin"
       clientId={overview.active_client_id || undefined}
-      workspaceName="Control Plane"
-      workspaceSub={`Active: ${overview.active_client_id} · ${overview.storage_backend}`}
-      breadcrumbSection={`Control Plane / ${sectionLabel}`}
+      workspaceName="Platform admin"
+      workspaceSub={overview.environment === 'postgresql' ? '' : overview.environment}
+      sectionTitle={activeNav === 'overview' ? 'Platform overview' : sectionLabel}
+      showSectionArtwork={activeNav === 'overview'}
       navItems={navItems}
       activeNavId={activeNav}
-      onSelectNav={(id) => setActiveNav(id as typeof activeNav)}
+      onSelectNav={setActiveNav}
       searchQuery={searchQuery}
-      onSearchChange={setSearchQuery}
-      searchPlaceholder="Search tenants, client_id, bookings..."
-      isFallback={overview.isFallback}
-      actions={
-        <button
-          type="button"
-          onClick={() => setNewOpen(true)}
-          className="h-8 px-3.5 rounded-lg bg-sr-indigo-700 hover:bg-sr-indigo-800 text-white text-xs font-medium cursor-pointer transition-colors"
-        >
-          + Onboard Tenant
+      onSearchChange={['overview', 'clients', 'schedules'].includes(activeNav) ? setSearchQuery : undefined}
+      searchPlaceholder={activeNav === 'schedules' ? 'Search schedules' : 'Search tenants'}
+      actions={['overview', 'clients'].includes(activeNav) && (
+        <button type="button" onClick={() => setNewOpen(true)} className="action-link action-link-primary text-sm">
+          Add tenant
         </button>
-      }
+      )}
     >
-      {loadError && <ErrorBanner message={`API / Database error: ${loadError}`} onRetry={loadOverview} />}
+      {loadError && <ErrorBanner message={`Couldn’t load platform data. ${loadError}`} onRetry={loadOverview} />}
 
       {toast && (
         <div className="rounded-xl border border-sr-indigo-200 bg-sr-indigo-50 px-4 py-2.5 text-xs text-sr-indigo-900 flex items-center justify-between">
@@ -273,33 +280,42 @@ export function AdminPortalPage() {
         </div>
       )}
 
-      {/* Compact Global KPI Row */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
-        {[
-          { label: 'Active Tenants', value: overview.counts.clients, sub: `DID Target: ${overview.active_client_id}` },
-          { label: 'Total Calls Handled', value: overview.counts.calls, sub: `${overview.counts.active_calls} live rooms` },
-          {
-            label: 'Qualified Leads',
-            value: `${overview.counts.qualified_leads} / ${overview.counts.leads}`,
-            sub: 'Across all tenants',
-          },
-          {
-            label: 'Confirmed Bookings',
-            value: `${overview.counts.confirmed_bookings} / ${overview.counts.bookings}`,
-            sub: `Storage: ${overview.storage_backend}`,
-          },
-        ].map((kpi) => (
-          <div key={kpi.label} className="rounded-xl border border-[#e4e6ef] bg-white px-4 py-3.5">
-            <span className="font-matter-semi-mono text-[10px] uppercase tracking-wider text-tx-tertiary">
-              {kpi.label}
-            </span>
-            <div className="flex items-baseline justify-between gap-2 mt-1.5">
-              <span className="font-matter font-semibold text-2xl text-tx tabular-nums">{kpi.value}</span>
-              <span className="text-[11px] text-tx-tertiary truncate">{kpi.sub}</span>
+      {activeNav === 'overview' && (
+        <nav aria-label="Platform tools" className="grid gap-2 rounded-xl border border-portal-border bg-white p-3 sm:grid-cols-2 xl:grid-cols-4">
+          {[
+            ['clients', 'building', 'Tenants', 'Manage and open client workspaces'],
+            ['integrations', 'plug', 'Integrations', 'Review provider connections and delivery'],
+            ['usage', 'pricing', 'Plans & usage', 'Review subscriptions and invoicing'],
+            ['audit', 'shield', 'Audit & maintenance', 'Review activity and platform operations'],
+          ].map(([id, iconKey, label, description]) => (
+            <Link key={id} to={`/admin?section=${id}`} className="flex items-start gap-3 rounded-lg border border-portal-border-strong px-3 py-2.5 hover:border-sr-indigo-400 hover:bg-sr-indigo-50">
+              <span aria-hidden="true" className="grid size-8 shrink-0 place-items-center rounded-md bg-sr-indigo-100 text-sr-indigo-800">
+                <NavMenuIcon iconKey={iconKey} className="size-4" />
+              </span>
+              <span className="min-w-0">
+                <span className="block text-sm font-semibold text-sr-indigo-900">{label}</span>
+                <span className="mt-1 block text-xs leading-relaxed text-tx-secondary">{description}</span>
+              </span>
+            </Link>
+          ))}
+        </nav>
+      )}
+
+      {activeNav === 'overview' && !loadError && (
+        <dl className="grid grid-cols-2 gap-x-5 gap-y-4 rounded-xl border border-portal-border bg-white p-4 sm:grid-cols-4 sm:p-5">
+          {[
+            ['Tenants', overview.counts.clients],
+            ['Calls in progress', overview.counts.active_calls],
+            ['Qualified leads', overview.counts.qualified_leads],
+            ['Confirmed bookings', overview.counts.confirmed_bookings],
+          ].map(([label, value]) => (
+            <div key={label}>
+              <dt className="text-sm text-tx-secondary">{label}</dt>
+              <dd className="mt-1 text-2xl font-semibold tabular-nums">{value}</dd>
             </div>
-          </div>
-        ))}
-      </div>
+          ))}
+        </dl>
+      )}
 
       {/* OVERVIEW VIEW */}
       {activeNav === 'overview' && (
@@ -315,14 +331,13 @@ export function AdminPortalPage() {
                 Manage Tenants →
               </button>
             </div>
-            <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse text-xs">
+            <ScrollableTable label="Workspace overview" className="w-full text-left border-collapse text-sm">
               <thead>
-                <tr className="border-b border-[#e4e6ef] text-[10.5px] font-matter-semi-mono uppercase text-tx-tertiary bg-[#fafbfe]">
-                  <th className="py-2.5 px-4">Tenant</th>
-                  <th className="py-2.5 px-3">Vertical</th>
-                  <th className="py-2.5 px-3">Inventory</th>
-                  <th className="py-2.5 px-4 text-right">Actions</th>
+                <tr className="border-b border-[#e4e6ef] text-xs text-tx-secondary bg-[#fafbfe]">
+                  <th scope="col" className="py-2.5 px-4">Tenant</th>
+                  <th scope="col" className="py-2.5 px-3">Vertical</th>
+                  <th scope="col" className="py-2.5 px-3">Inventory</th>
+                  <th scope="col" className="py-2.5 px-4 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#eef0f6]">
@@ -364,8 +379,7 @@ export function AdminPortalPage() {
                   </tr>
                 ))}
               </tbody>
-            </table>
-            </div>
+            </ScrollableTable>
           </div>
 
           <div className="xl:col-span-5 space-y-4">
@@ -452,16 +466,15 @@ export function AdminPortalPage() {
               All Configured Tenants ({filteredClients.length})
             </h2>
           </div>
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse text-xs">
+          <ScrollableTable label="Tenant directory" className="w-full text-left border-collapse text-sm">
               <thead>
-                <tr className="border-b border-[#e4e6ef] text-[10.5px] font-matter-semi-mono uppercase text-tx-tertiary bg-[#fafbfe]">
-                  <th className="py-2.5 px-4">Tenant ID</th>
-                  <th className="py-2.5 px-3">Organization</th>
-                  <th className="py-2.5 px-3">City</th>
-                  <th className="py-2.5 px-3">Vertical</th>
-                  <th className="py-2.5 px-3">Pipeline</th>
-                  <th className="py-2.5 px-4 text-right">Actions</th>
+                <tr className="border-b border-[#e4e6ef] text-xs text-tx-secondary bg-[#fafbfe]">
+                  <th scope="col" className="py-2.5 px-4">Tenant ID</th>
+                  <th scope="col" className="py-2.5 px-3">Organization</th>
+                  <th scope="col" className="py-2.5 px-3">City</th>
+                  <th scope="col" className="py-2.5 px-3">Vertical</th>
+                  <th scope="col" className="py-2.5 px-3">Pipeline</th>
+                  <th scope="col" className="py-2.5 px-4 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#eef0f6]">
@@ -514,8 +527,7 @@ export function AdminPortalPage() {
                   </tr>
                 ))}
               </tbody>
-            </table>
-          </div>
+          </ScrollableTable>
         </div>
       )}
 
@@ -584,16 +596,15 @@ export function AdminPortalPage() {
               Cross-Tenant Bookings ({filteredBookings.length})
             </h2>
           </div>
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse text-xs">
+          <ScrollableTable label="Visit schedule" className="w-full text-left border-collapse text-sm">
               <thead>
-                <tr className="border-b border-[#e4e6ef] text-[10.5px] font-matter-semi-mono uppercase text-tx-tertiary bg-[#fafbfe]">
-                  <th className="py-2.5 px-4">Tenant</th>
-                  <th className="py-2.5 px-3">Project / Service</th>
-                  <th className="py-2.5 px-3">Prospect</th>
-                  <th className="py-2.5 px-3">Scheduled</th>
-                  <th className="py-2.5 px-3">Status</th>
-                  <th className="py-2.5 px-4 text-right">Actions</th>
+                <tr className="border-b border-[#e4e6ef] text-xs text-tx-secondary bg-[#fafbfe]">
+                  <th scope="col" className="py-2.5 px-4">Tenant</th>
+                  <th scope="col" className="py-2.5 px-3">Project / Service</th>
+                  <th scope="col" className="py-2.5 px-3">Prospect</th>
+                  <th scope="col" className="py-2.5 px-3">Scheduled</th>
+                  <th scope="col" className="py-2.5 px-3">Status</th>
+                  <th scope="col" className="py-2.5 px-4 text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#eef0f6]">
@@ -629,8 +640,7 @@ export function AdminPortalPage() {
                   </tr>
                 ))}
               </tbody>
-            </table>
-          </div>
+          </ScrollableTable>
         </div>
       )}
 
@@ -662,17 +672,16 @@ export function AdminPortalPage() {
             <div className="px-4 py-3 border-b border-[#e4e6ef] bg-[#fafbfe]">
               <h2 className="font-matter font-semibold text-sm text-tx">Tenant Plans, Quotas &amp; Estimated Margin</h2>
             </div>
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse text-xs">
+            <ScrollableTable label="Workspace usage" className="w-full text-left border-collapse text-sm">
                 <thead>
-                  <tr className="border-b border-[#e4e6ef] text-[10.5px] font-matter-semi-mono uppercase text-tx-tertiary bg-[#fafbfe]">
-                    <th className="py-2.5 px-4">Tenant</th>
-                    <th className="py-2.5 px-3">Plan Tier</th>
-                    <th className="py-2.5 px-3">Voice Minutes</th>
-                    <th className="py-2.5 px-3">Alerts</th>
-                    <th className="py-2.5 px-3">Overage</th>
-                    <th className="py-2.5 px-3">Est. Margin</th>
-                    <th className="py-2.5 px-4">Quota State</th>
+                  <tr className="border-b border-[#e4e6ef] text-xs text-tx-secondary bg-[#fafbfe]">
+                    <th scope="col" className="py-2.5 px-4">Tenant</th>
+                    <th scope="col" className="py-2.5 px-3">Plan Tier</th>
+                    <th scope="col" className="py-2.5 px-3">Voice Minutes</th>
+                    <th scope="col" className="py-2.5 px-3">Alerts</th>
+                    <th scope="col" className="py-2.5 px-3">Overage</th>
+                    <th scope="col" className="py-2.5 px-3">Est. Margin</th>
+                    <th scope="col" className="py-2.5 px-4">Quota State</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#eef0f6]">
@@ -744,8 +753,7 @@ export function AdminPortalPage() {
                     </tr>
                   ))}
                 </tbody>
-              </table>
-            </div>
+            </ScrollableTable>
           </div>
 
           <div className="rounded-xl border border-[#e4e6ef] bg-white overflow-hidden">
@@ -778,16 +786,15 @@ export function AdminPortalPage() {
             {!(adminUsage?.invoices ?? []).length ? (
               <div className="p-6 text-center text-xs text-tx-tertiary">No GST invoices generated yet.</div>
             ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-left border-collapse text-xs">
+              <ScrollableTable label="Plan summaries" className="w-full text-left border-collapse text-sm">
                   <thead>
-                    <tr className="border-b border-[#e4e6ef] text-[10.5px] font-matter-semi-mono uppercase text-tx-tertiary bg-[#fafbfe]">
-                      <th className="py-2.5 px-4">Invoice #</th>
-                      <th className="py-2.5 px-3">Tenant</th>
-                      <th className="py-2.5 px-3">Subtotal + 18% GST</th>
-                      <th className="py-2.5 px-3">Total (INR)</th>
-                      <th className="py-2.5 px-3">Status</th>
-                      <th className="py-2.5 px-4 text-right">Actions</th>
+                    <tr className="border-b border-[#e4e6ef] text-xs text-tx-secondary bg-[#fafbfe]">
+                      <th scope="col" className="py-2.5 px-4">Invoice #</th>
+                      <th scope="col" className="py-2.5 px-3">Tenant</th>
+                      <th scope="col" className="py-2.5 px-3">Subtotal + 18% GST</th>
+                      <th scope="col" className="py-2.5 px-3">Total (INR)</th>
+                      <th scope="col" className="py-2.5 px-3">Status</th>
+                      <th scope="col" className="py-2.5 px-4 text-right">Actions</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[#eef0f6]">
@@ -863,8 +870,7 @@ export function AdminPortalPage() {
                       </tr>
                     ))}
                   </tbody>
-                </table>
-              </div>
+              </ScrollableTable>
             )}
           </div>
         </div>
@@ -881,15 +887,14 @@ export function AdminPortalPage() {
           {!(adminSupport?.tickets ?? []).length ? (
             <div className="p-8 text-center text-xs text-tx-tertiary">No support tickets logged yet.</div>
           ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse text-xs">
+            <ScrollableTable label="Support tickets" className="w-full text-left border-collapse text-sm">
                 <thead>
-                  <tr className="border-b border-[#e4e6ef] text-[10.5px] font-matter-semi-mono uppercase text-tx-tertiary bg-[#fafbfe]">
-                    <th className="py-2.5 px-4">Tenant &amp; Subject</th>
-                    <th className="py-2.5 px-3">Category</th>
-                    <th className="py-2.5 px-3">Priority</th>
-                    <th className="py-2.5 px-3">Status</th>
-                    <th className="py-2.5 px-4 text-right">Actions</th>
+                  <tr className="border-b border-[#e4e6ef] text-xs text-tx-secondary bg-[#fafbfe]">
+                    <th scope="col" className="py-2.5 px-4">Tenant &amp; Subject</th>
+                    <th scope="col" className="py-2.5 px-3">Category</th>
+                    <th scope="col" className="py-2.5 px-3">Priority</th>
+                    <th scope="col" className="py-2.5 px-3">Status</th>
+                    <th scope="col" className="py-2.5 px-4 text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[#eef0f6]">
@@ -975,8 +980,7 @@ export function AdminPortalPage() {
                     </tr>
                   ))}
                 </tbody>
-              </table>
-            </div>
+            </ScrollableTable>
           )}
         </div>
       )}
@@ -1004,11 +1008,12 @@ export function AdminPortalPage() {
       >
         <form onSubmit={handleCreateClient} className="space-y-3.5">
           <div>
-            <label className="block text-xs text-tx-secondary mb-1">Client ID (slug)</label>
+            <label htmlFor="onboard-newId" className="block text-xs text-tx-secondary mb-1">Client ID (slug)</label>
             <input
               type="text"
               required
               pattern="[a-z0-9_-]{2,64}"
+              id="onboard-newId"
               value={newId}
               onChange={(e) => setNewId(e.target.value)}
               placeholder="careplus_dental_hyd"
@@ -1016,8 +1021,9 @@ export function AdminPortalPage() {
             />
           </div>
           <div>
-            <label className="block text-xs text-tx-secondary mb-1">Vertical</label>
+            <label htmlFor="onboard-business-type" className="block text-xs text-tx-secondary mb-1">Business type</label>
             <select
+              id="onboard-business-type"
               value={newVertical}
               onChange={(e) => setNewVertical(e.target.value as 'real_estate' | 'clinic' | 'service_firm')}
               className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9] bg-white text-xs"
@@ -1029,10 +1035,11 @@ export function AdminPortalPage() {
           </div>
           <div className="grid grid-cols-2 gap-3">
             <div>
-              <label className="block text-xs text-tx-secondary mb-1">Organization Name</label>
+              <label htmlFor="onboard-newName" className="block text-xs text-tx-secondary mb-1">Organization Name</label>
               <input
                 type="text"
                 required
+                id="onboard-newName"
                 value={newName}
                 onChange={(e) => setNewName(e.target.value)}
                 placeholder="CarePlus Dental"
@@ -1040,10 +1047,11 @@ export function AdminPortalPage() {
               />
             </div>
             <div>
-              <label className="block text-xs text-tx-secondary mb-1">City</label>
+              <label htmlFor="onboard-newCity" className="block text-xs text-tx-secondary mb-1">City</label>
               <input
                 type="text"
                 required
+                id="onboard-newCity"
                 value={newCity}
                 onChange={(e) => setNewCity(e.target.value)}
                 className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9] text-xs"
@@ -1052,10 +1060,11 @@ export function AdminPortalPage() {
           </div>
           <div className="grid grid-cols-2 gap-3">
             <div>
-              <label className="block text-xs text-tx-secondary mb-1">Escalation Contact</label>
+              <label htmlFor="onboard-newRmName" className="block text-xs text-tx-secondary mb-1">Escalation Contact</label>
               <input
                 type="text"
                 required
+                id="onboard-newRmName"
                 value={newRmName}
                 onChange={(e) => setNewRmName(e.target.value)}
                 placeholder="Dr. Ananya Rao"
@@ -1063,10 +1072,11 @@ export function AdminPortalPage() {
               />
             </div>
             <div>
-              <label className="block text-xs text-tx-secondary mb-1">Phone (E.164)</label>
+              <label htmlFor="onboard-newRmPhone" className="block text-xs text-tx-secondary mb-1">Phone (E.164)</label>
               <input
                 type="tel"
                 required
+                id="onboard-newRmPhone"
                 value={newRmPhone}
                 onChange={(e) => setNewRmPhone(e.target.value)}
                 className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9] text-xs"
@@ -1075,10 +1085,11 @@ export function AdminPortalPage() {
           </div>
 
           <div>
-            <label className="block text-xs text-tx-secondary mb-1">
-              Assign AI Phone Number (DID Pool — optional)
+            <label htmlFor="onboard-ai-number" className="block text-xs text-tx-secondary mb-1">
+              AI phone number (optional)
             </label>
             <select
+              id="onboard-ai-number"
               value={newAssignDid}
               onChange={(e) => setNewAssignDid(e.target.value)}
               className="w-full h-9 px-3 rounded-lg border border-[#dcdfe9] bg-white text-xs font-mono"

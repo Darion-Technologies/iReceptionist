@@ -40,8 +40,10 @@ from ireceptionist.config import (
     save_client_config,
     validate_unique_did,
 )
-from ireceptionist.integrations.storage import QualificationStatus
-from ireceptionist.settings import get_settings
+from ireceptionist.integrations.brochure_storage import BrochureStorage
+from ireceptionist.integrations.storage import LeadRecord, QualificationStatus
+from ireceptionist.integrations.whatsapp_brochure import enabled as brochure_enabled
+from ireceptionist.settings import AppSettings, get_settings
 
 router = APIRouter()
 _FALLBACK_DEMO_LIMITER = SlidingWindowRateLimiter()
@@ -267,7 +269,7 @@ def client_dashboard(
         leads=lead_records,
         bookings=booking_records,
     )
-    leads = [asdict(lead) for lead in lead_records]
+    leads = _leads_with_brochure_status(settings, client_id, lead_records)
     calls = [asdict(call) for call in call_records]
     allowed_ids: set[str] | None = None
     if settings.auth_mode.lower() == "enforced":
@@ -324,7 +326,21 @@ def list_leads(
     client_id: str | None = Query(default=None),
 ) -> list[dict[str, Any]]:
     require_tenant_or_superadmin(client_id, settings, ctx)
-    return [asdict(lead) for lead in storage.list_leads(client_id=client_id)]
+    return _leads_with_brochure_status(settings, client_id, storage.list_leads(client_id=client_id))
+
+
+def _leads_with_brochure_status(
+    settings: AppSettings, client_id: str | None, lead_records: list[LeadRecord]
+) -> list[dict[str, Any]]:
+    statuses = (
+        BrochureStorage(settings.database_url).lead_statuses(client_id, [lead.id for lead in lead_records])
+        if brochure_enabled(settings)
+        else {}
+    )
+    return [
+        asdict(lead) | ({"whatsapp_brochure_status": statuses[lead.id]} if lead.id in statuses else {})
+        for lead in lead_records
+    ]
 
 
 @router.patch("/api/v1/leads/{lead_id}")
@@ -503,7 +519,11 @@ def create_demo_token(
         )
         .with_room_config(
             livekit_api.RoomConfiguration(
-                agents=[livekit_api.RoomAgentDispatch(metadata=dispatch_meta)]
+                agents=[
+                    livekit_api.RoomAgentDispatch(
+                        agent_name=settings.livekit_agent_name.strip(), metadata=dispatch_meta
+                    )
+                ]
             )
         )
         .to_jwt()
