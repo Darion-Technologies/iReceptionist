@@ -95,9 +95,11 @@ Pricing plans at **`₹10–₹13 / effective minute`** (with overage `₹9–�
 | **Languages Included** | English + 1 Regional (Telugu or Hindi) | **All 3 (English, Telugu & Hindi)** auto-switch | Full multilingual + custom pronunciation dictionary |
 | **Google Calendar Sync** | 1 Calendar (1-Click Sign in with Google) | Up to **5 Calendars / Branches** | Unlimited Calendars + Outlook 365 option |
 | **Team Portal Seats** | 2 users | **10 users** | Unlimited users + custom RBAC |
-| **WhatsApp & SMS Confirmations** | 150 notifications / mo | **1,000 notifications / mo** | 5,000+ notifications / mo (custom WABA template) |
+| **Transactional WhatsApp Messages** | **2,000 / mo** | **7,500 / mo** | Custom allowance; finalize before publishing the revised tiers |
 | **CRM & Webhook Sync** | CSV export + Client Portal | Webhook notifications + Public Booking Page | Bi-directional Zoho / HubSpot / Salesforce sync |
 | **Call Recordings & Transcripts** | 30-day retention | **180-day retention** | 365-day retention + custom DPDP purge policy |
+
+**WhatsApp allowance rollout.** The Starter and Growth allowances above apply to transactional WhatsApp messages for the quoted recurring subscription. They exclude SMS, marketing templates and campaigns; confirm the provider classification for brochure templates. The change does not revise the paid pilot or existing contracts. The current public Enterprise card lists 5,000 combined alerts, below the proposed Growth allowance; review a separate Enterprise allowance before these changes go live. Do not automatically charge for additional messages. Before publication, align the public pricing and checkout, plan entitlements and metering, and verify limit handling and customer notices with test accounts. Published provider rates are an estimate, not verified merchant billing.
 
 ### 2.3 Pilot Trial & Abuse Prevention
 
