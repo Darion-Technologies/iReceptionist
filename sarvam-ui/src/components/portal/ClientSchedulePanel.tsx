@@ -165,7 +165,7 @@ export function ClientSchedulePanel({
   const [range, setRange] = useState<'day' | 'all'>('day');
   const { timezone } = data.client.agency;
   const today = localDateIso(0, timezone);
-  const tomorrow = shiftedDay(today, 1);
+
   const now = Date.now();
   const dayFormatter = new Intl.DateTimeFormat('en-CA', { timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit' });
   const selectedDate = timelineDate ? new Date(`${timelineDate}T12:00:00Z`) : null;
@@ -192,60 +192,84 @@ export function ClientSchedulePanel({
   );
   const hasBookingsInRange = Boolean(range === 'all' ? data.bookings.length : dailyBookings.length);
 
-  return (
-    <div className="min-w-0 space-y-5">
-      <section className="grid min-w-0 gap-4 rounded-xl bg-[#171942] p-4 text-white md:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)] sm:p-5" aria-labelledby="schedule-date-heading">
-        <div className="min-w-0">
-          <p className="text-sm font-medium text-indigo-100">
-            {timelineDate === today ? 'Today' : timelineDate === tomorrow ? 'Tomorrow' : 'Schedule overview'}
-          </p>
-          <h2 id="schedule-date-heading" className="mt-1 wrap-break-word text-xl sm:text-2xl font-semibold leading-tight tracking-tight">{dateLabel}</h2>
-          <div className="mt-3 flex flex-wrap items-center gap-2">
-            <button type="button" onClick={() => onTimelineDateChange(today)} className="min-h-11 rounded-lg border border-indigo-300/60 px-3 text-sm font-semibold hover:bg-white/10">Today</button>
-            <div className="inline-flex max-w-full items-center overflow-hidden rounded-lg bg-white text-[#171942]">
-              <button type="button" aria-label="Previous day" disabled={!hasSelectedDate} onClick={() => onTimelineDateChange(shiftedDay(timelineDate, -1))} className="h-11 w-10 shrink-0 border-r border-portal-border text-lg hover:bg-indigo-50 focus-visible:-outline-offset-2 disabled:opacity-50">
-                <span aria-hidden="true">‹</span>
-              </button>
-              <input
-                type="date"
-                aria-label="Schedule date"
-                value={timelineDate}
-                onChange={(event) => onTimelineDateChange(event.target.value)}
-                className="h-11 w-32 min-w-0 bg-white px-2 text-sm focus-visible:-outline-offset-2 [color-scheme:light]"
-              />
-              <button type="button" aria-label="Next day" disabled={!hasSelectedDate} onClick={() => onTimelineDateChange(shiftedDay(timelineDate, 1))} className="h-11 w-10 shrink-0 border-l border-portal-border text-lg hover:bg-indigo-50 focus-visible:-outline-offset-2 disabled:opacity-50">
-                <span aria-hidden="true">›</span>
-              </button>
-            </div>
-          </div>
-          <p className="mt-3 text-sm text-indigo-100">{timezone.replaceAll('_', ' ')}</p>
-        </div>
+  const weekDate = hasSelectedDate ? timelineDate : today;
+  const weekday = new Date(`${weekDate}T12:00:00Z`).getUTCDay();
+  const monday = shiftedDay(weekDate, -((weekday + 6) % 7));
+  const week = Array.from({ length: 7 }, (_, index) => shiftedDay(monday, index));
+  const counts = new Map<string, number>();
+  for (const booking of data.bookings) {
+    if (!isScheduled(booking)) continue;
+    const day = localBookingDay(booking.scheduled_start, dayFormatter);
+    counts.set(day, (counts.get(day) ?? 0) + 1);
+  }
 
-        <div className="min-w-0 border-t border-indigo-300/30 pt-3 md:border-t-0 md:border-l md:pt-0 md:pl-5">
-          <dl className="grid grid-cols-2 gap-3">
-            <div className="min-w-0">
-              <dt className="text-sm text-indigo-100">Scheduled</dt>
-              <dd className="mt-1 text-2xl font-semibold tabular-nums">{timelineDate && !data.isFallback ? scheduled.length : '—'}</dd>
-            </div>
-            <div className="min-w-0 border-l border-indigo-300/30 pl-3">
-              <dt className="text-sm text-indigo-100">Open times</dt>
-              <dd aria-live="polite" className="mt-1 text-2xl font-semibold tabular-nums">{slotsForDay ? openSlots.length : '—'}</dd>
-            </div>
-          </dl>
-          <div className="mt-2 text-sm leading-relaxed">
-            {nextBooking ? (
-              <p className="wrap-break-word"><span className="font-semibold">Up next</span> <span className="text-indigo-100">{nextBooking.prospect_name} · {formatSlotTime(nextBooking.scheduled_start, timezone)}</span></p>
-            ) : slotsForDay && openSlots.length > 0 ? (
-              <a href="#schedule-availability" className="font-semibold text-white underline underline-offset-4">Find an open time <span aria-hidden="true">↓</span></a>
-            ) : (
-              <p className="text-indigo-100">{!timelineDate ? 'Select a date to see its schedule.' : slotsLoading ? 'Checking availability…' : 'No upcoming confirmed bookings for this date.'}</p>
-            )}
-            {pending > 0 && <p className="mt-2 text-amber-100">{pending} awaiting calendar confirmation</p>}
+  function selectDay(day: string) {
+    setRange('day');
+    onTimelineDateChange(day);
+  }
+
+  return (
+    <div className="min-w-0 space-y-4">
+      <section className="rounded-xl border border-portal-border bg-white" aria-labelledby="schedule-date-heading">
+        <div className="flex flex-wrap items-center justify-between gap-3 p-4">
+          <div>
+            <h2 id="schedule-date-heading" className="text-xl font-semibold tracking-tight">{dateLabel}</h2>
+            <p className="mt-1 text-sm text-tx-secondary">{timezone.replaceAll('_', ' ')}</p>
           </div>
+          <div className="flex max-w-full flex-wrap items-center gap-2">
+            <button type="button" onClick={() => selectDay(today)} className={actionStyle}>Today</button>
+            <div className="inline-flex max-w-full items-center rounded-lg border border-portal-border-strong">
+              <button type="button" aria-label="Previous day" disabled={!hasSelectedDate} onClick={() => selectDay(shiftedDay(timelineDate, -1))} className="h-11 w-10 border-r border-portal-border text-xl hover:bg-sf-secondary">‹</button>
+              <input type="date" aria-label="Schedule date" value={timelineDate}
+                onChange={(event) => selectDay(event.target.value)}
+                className="h-11 w-32 min-w-0 px-2 text-sm [color-scheme:light]" />
+              <button type="button" aria-label="Next day" disabled={!hasSelectedDate} onClick={() => selectDay(shiftedDay(timelineDate, 1))} className="h-11 w-10 border-l border-portal-border text-xl hover:bg-sf-secondary">›</button>
+            </div>
+          </div>
+        </div>
+        <div role="group" aria-label="Weekly schedule" className="grid grid-cols-7 gap-1 px-2 pb-3 sm:gap-2 sm:px-4 sm:pb-4">
+          {week.map((day, index) => {
+            const count = counts.get(day) ?? 0;
+            const selected = day === timelineDate;
+            return (
+              <button
+                key={day}
+                type="button"
+                aria-pressed={selected}
+                aria-current={day === today ? 'date' : undefined}
+                onClick={() => selectDay(day)}
+                className={`flex min-w-0 flex-col items-center gap-1 rounded-lg border py-2 text-sm tabular-nums sm:py-3 ${
+                  selected ? 'border-sr-indigo-700 bg-sr-indigo-100 text-sr-indigo-900'
+                    : 'border-transparent bg-sf-secondary text-tx hover:bg-sf-tertiary'
+                }`}
+              >
+                <span className="text-xs">{['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'][index]}</span>
+                <span className="text-lg font-semibold">{Number(day.slice(-2))}</span>
+                {!data.isFallback && (
+                  <span className="text-xs">
+                    <span className="max-sm:sr-only">{count} scheduled</span>
+                    <span aria-hidden="true" className={`block size-1.5 rounded-full sm:hidden ${count ? "bg-sr-indigo-700" : "bg-transparent"}`} />
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+        <div className="flex flex-wrap items-center gap-x-5 gap-y-2 border-t border-portal-border px-4 py-3 text-sm">
+          <span>Scheduled <strong>{timelineDate && !data.isFallback ? scheduled.length : '—'}</strong></span>
+          <a href="#schedule-availability" className="text-sr-indigo-700 hover:underline">
+            Open times <strong aria-live="polite">{slotsForDay ? openSlots.length : '—'}</strong>
+          </a>
+          {pending > 0 && <span className="text-amber-900">{pending} awaiting calendar confirmation</span>}
+          {nextBooking && (
+            <p className="wrap-anywhere sm:ml-auto">
+              <strong>Up next</strong> {nextBooking.prospect_name} · {formatSlotTime(nextBooking.scheduled_start, timezone)}
+            </p>
+          )}
         </div>
       </section>
 
-      <div className="grid min-w-0 items-start gap-4 xl:grid-cols-[minmax(0,1.2fr)_minmax(320px,0.8fr)]">
+      <div className="grid min-w-0 items-start gap-4 md:grid-cols-[minmax(0,1.3fr)_minmax(300px,1fr)]">
         <section aria-labelledby="schedule-agenda-heading" className="min-w-0 rounded-xl border border-portal-border bg-white">
           <header className="flex flex-wrap items-center justify-between gap-3 border-b border-portal-border px-4 py-4">
             <div>
@@ -330,7 +354,7 @@ export function ClientSchedulePanel({
                               else onRetrySlots();
                             }}
                             aria-label={`Book at ${slot.label}`}
-                            className="flex min-h-12 w-full flex-wrap items-center justify-between gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-2 text-left text-sm text-emerald-950 hover:border-emerald-400 hover:bg-emerald-100"
+                            className="flex min-h-12 w-full flex-wrap items-center justify-between gap-1 rounded-lg border border-portal-border-strong bg-white px-2.5 py-2 text-left text-sm text-sr-indigo-900 hover:border-sr-indigo-500 hover:bg-sr-indigo-100"
                           >
                             <span className="font-semibold tabular-nums">{slot.label.split(' – ')[0]}</span>
                             <span aria-hidden="true" className="text-xs font-medium">+ Book</span>
