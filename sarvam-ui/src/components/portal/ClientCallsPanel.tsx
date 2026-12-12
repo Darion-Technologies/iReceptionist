@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { formatSlotTime, type CallSessionRecord, type TranscriptEntry } from '../../lib/api';
 import { ErrorBanner } from '../ui/StateViews';
@@ -35,6 +35,7 @@ function callCategory(status: string) {
 
 function statusLabel(status: string) {
   if (status === 'active') return 'In progress';
+  if (status === 'unverified') return 'Status unverified';
   return status ? status.replaceAll('_', ' ').replace(/^./, (letter) => letter.toUpperCase()) : 'Status unavailable';
 }
 
@@ -61,7 +62,25 @@ export function ClientCallsPanel({
   const [filter, setFilter] = useState<(typeof filters)[number]['id']>('all');
   const reader = useRef<HTMLHeadingElement>(null);
   const selected = allCalls.find((call) => call.id === selectedCallId);
-  const visibleCalls = calls.filter((call) => filter === 'all' || callCategory(call.status) === filter);
+  const live = selected?.status === 'active';
+  const summary = selected?.caller_number !== 'ERASED' && !live ? selected?.metadata?.call_summary : null;
+  const timeline = useRef<HTMLOListElement>(null);
+  const followLatest = useRef(true);
+  const [actionsOnly, setActionsOnly] = useState(false);
+  const actions = transcriptEntries.filter((entry) => entry.speaker === 'tool');
+  const entries = actionsOnly ? actions : transcriptEntries;
+  const visibleCalls = calls
+    .filter((call) => filter === 'all' || callCategory(call.status) === filter)
+    .sort((a, b) => Number(b.status === 'active') - Number(a.status === 'active'));
+
+  useEffect(() => {
+    followLatest.current = true;
+    setActionsOnly(false);
+  }, [selectedCallId]);
+
+  useEffect(() => {
+    if (live && timeline.current && followLatest.current) timeline.current.scrollTop = timeline.current.scrollHeight;
+  }, [live, entries.length, selectedCallId, actionsOnly]);
   const noData = unavailable || loading;
   const metric = (value: number) => noData ? null : value;
 
@@ -69,10 +88,10 @@ export function ClientCallsPanel({
     <div className="min-w-0 space-y-5">
       <WorkspaceOverview
         id="calls-overview"
-        title="See what happened on each call"
-        description="Review outcomes, open a conversation, or flag a call that needs attention."
+        title="Calls and conversations"
+        description="Follow live conversations and agent actions, then review the call summary."
         metrics={[
-          { label: 'Recorded', value: metric(allCalls.length) },
+          { label: 'In progress', value: metric(allCalls.filter((call) => call.status === 'active').length) },
           { label: 'Completed', value: metric(allCalls.filter((call) => call.status === 'completed').length) },
           { label: 'Failed or missed', value: metric(allCalls.filter((call) => callCategory(call.status) === 'issue').length) },
         ]}
@@ -126,24 +145,46 @@ export function ClientCallsPanel({
 
         <section className="min-w-0 rounded-xl border border-portal-border bg-white" aria-labelledby="call-transcript-title">
           <header className="border-b border-portal-border px-4 py-4">
-            <h2 id="call-transcript-title" ref={reader} tabIndex={-1} className="scroll-mt-20 text-lg font-semibold">Transcript</h2>
+            <h2 id="call-transcript-title" ref={reader} tabIndex={-1} className="scroll-mt-20 text-lg font-semibold">{live ? 'Live conversation' : 'Transcript'}</h2>
+            {live && <p className="mt-1 text-sm text-tx-secondary">Updates every two seconds as turns are saved.</p>}
             {selected && <p className="mt-1 wrap-break-word text-sm text-tx-secondary">{callerLabel(selected)} · {formatSlotTime(selected.started_at, timezone)}</p>}
           </header>
           <div className="space-y-4 p-4">
+            {summary && (
+              <section aria-label="Call summary" className="rounded-lg border border-portal-border bg-portal-surface p-4">
+                <h3 className="font-semibold">{selected?.metadata?.summary_source === 'ai' ? 'AI call summary' : 'Call highlights'}</h3>
+                <p className="mt-2 whitespace-pre-line wrap-anywhere text-sm leading-relaxed">{summary}</p>
+              </section>
+            )}
+            {selectedCallId && (
+              <div className="flex flex-wrap gap-2 text-sm">
+                <button type="button" aria-pressed={!actionsOnly} className={`${actionClass} aria-pressed:bg-sf-tertiary aria-pressed:font-semibold`} onClick={() => setActionsOnly(false)}>Conversation</button>
+                <button type="button" aria-pressed={actionsOnly} className={`${actionClass} aria-pressed:bg-sf-tertiary aria-pressed:font-semibold`} onClick={() => setActionsOnly(true)}>Agent actions ({actions.length})</button>
+              </div>
+            )}
             {!selectedCallId ? (
               <p className="text-sm text-tx-secondary">{allCalls.length ? 'Select a call from the log to read its conversation.' : 'Recorded conversations will appear here after you select a call.'}</p>
             ) : transcriptStatus === 'loading' ? (
               <p role="status" className="text-sm text-tx-secondary">Loading transcript…</p>
             ) : transcriptStatus === 'error' ? (
               <ErrorBanner message="We couldn’t load this transcript." onRetry={onRetryTranscript} />
-            ) : transcriptEntries.length === 0 ? (
-              <p role="status" className="text-sm text-tx-secondary">No transcript has been saved for this call.</p>
+            ) : entries.length === 0 ? (
+              <p role="status" className="text-sm text-tx-secondary">{actionsOnly ? 'No agent actions recorded.' : live ? 'Waiting for the first turn…' : 'No transcript has been saved for this call.'}</p>
             ) : (
-              <ol className="space-y-3" aria-label="Conversation">
-                {transcriptEntries.map((entry) => {
-                  const speaker = entry.speaker === 'agent' || entry.speaker === 'assistant' ? 'Receptionist' : ['user', 'caller'].includes(entry.speaker) ? 'Caller' : entry.speaker ? statusLabel(entry.speaker) : 'Call event';
+              <ol
+                ref={timeline}
+                aria-live={live ? 'polite' : 'off'}
+                onScroll={(event) => {
+                  const list = event.currentTarget;
+                  followLatest.current = list.scrollHeight - list.scrollTop - list.clientHeight < 48;
+                }}
+                className="max-h-[60dvh] space-y-3 overflow-y-auto"
+                aria-label={actionsOnly ? 'Agent actions' : 'Conversation'}
+              >
+                {entries.map((entry, index) => {
+                  const speaker = entry.speaker === 'tool' ? 'Agent action' : entry.speaker === 'agent' || entry.speaker === 'assistant' ? 'Receptionist' : ['user', 'caller'].includes(entry.speaker) ? 'Caller' : entry.speaker ? statusLabel(entry.speaker) : 'Call event';
                   return (
-                    <li key={entry.id} className={`rounded-xl border px-3.5 py-3 ${speaker === 'Receptionist' ? 'border-sr-indigo-200 bg-sr-indigo-50' : 'border-portal-border bg-portal-surface'}`}>
+                    <li key={entry.id ?? `${entry.created_at}-${index}`} className={`rounded-xl border px-3.5 py-3 ${entry.speaker === 'tool' ? 'border-portal-border border-l-4 border-l-sr-indigo-700 bg-white' : speaker === 'Receptionist' ? 'border-sr-indigo-200 bg-sr-indigo-50' : 'border-portal-border bg-portal-surface'}`}>
                       <p className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-xs text-tx-secondary">
                         <strong className="text-sm text-tx">{speaker}</strong>
                         <time dateTime={entry.created_at}>{formatSlotTime(entry.created_at, timezone)}</time>

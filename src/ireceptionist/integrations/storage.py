@@ -427,7 +427,7 @@ class CallStorage:
         if self.is_postgres_enabled:
             with pg_connection(self._database_url, tenant_id="*") as conn:
                 conn.execute(
-                    "UPDATE call_sessions SET metadata = COALESCE(metadata, '{}'::jsonb) || %s::jsonb WHERE id = %s::uuid",
+                    "UPDATE call_sessions SET metadata = COALESCE(metadata, '{}'::jsonb) || %s::jsonb WHERE id = %s::uuid AND caller_number IS DISTINCT FROM 'ERASED'",
                     (json.dumps(patch), call_session_id),
                 )
                 conn.commit()
@@ -440,11 +440,11 @@ class CallStorage:
                 existing = json.loads(row["metadata"] or "{}") if row else {}
                 existing.update(patch)
                 conn.execute(
-                    "UPDATE call_sessions SET metadata = ? WHERE id = ?",
+                    "UPDATE call_sessions SET metadata = ? WHERE id = ? AND caller_number IS NOT 'ERASED'",
                     (json.dumps(existing), call_session_id),
                 )
                 conn.commit()
-        if call_session_id in self._sessions:
+        if call_session_id in self._sessions and self._sessions[call_session_id].caller_number != "ERASED":
             self._sessions[call_session_id].metadata.update(patch)
 
     def append_transcript(
@@ -1785,7 +1785,7 @@ class CallStorage:
             ):
                 for cid in call_ids:
                     cur.execute(
-                        "UPDATE call_sessions SET caller_number = 'ERASED' WHERE id = %s::uuid",
+                        "UPDATE call_sessions SET caller_number = 'ERASED', metadata = metadata - 'call_summary' - 'summary_source' WHERE id = %s::uuid",
                         (cid,),
                     )
                     cur.execute(
@@ -1810,7 +1810,7 @@ class CallStorage:
             with self._sqlite_conn() as conn:
                 for cid in call_ids:
                     conn.execute(
-                        "UPDATE call_sessions SET caller_number = 'ERASED' WHERE id = ?",
+                        "UPDATE call_sessions SET caller_number = 'ERASED', metadata = json_remove(metadata, '$.call_summary', '$.summary_source') WHERE id = ?",
                         (cid,),
                     )
                     cur = conn.execute(
@@ -1837,6 +1837,8 @@ class CallStorage:
             for cid in call_set:
                 if cid in self._sessions:
                     self._sessions[cid].caller_number = "ERASED"
+                    self._sessions[cid].metadata.pop("call_summary", None)
+                    self._sessions[cid].metadata.pop("summary_source", None)
             for entry in self._transcripts:
                 if entry.call_session_id in call_set:
                     entry.content = "[Redacted per DPDP request]"

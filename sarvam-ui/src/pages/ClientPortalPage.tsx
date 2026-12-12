@@ -20,6 +20,7 @@ import { useAuth } from '../context/AuthContext';
 import {
   apiFetch,
   BookingConfirmationStatus,
+  CallSessionRecord,
   ClientDashboardResponse,
   ClientSlotsResponse,
   ClientSupportResponse,
@@ -145,7 +146,22 @@ export function ClientPortalPage() {
     entries: TranscriptEntry[];
   } | null>(null);
   const [transcriptAttempt, setTranscriptAttempt] = useState(0);
-  const selectedCallId = selectedCall?.clientId === clientId ? selectedCall.id : null;
+  const workspaceCalls = useMemo(() => {
+    if (data.client.client_id !== clientId) return [];
+    // A lost worker can leave an old session open indefinitely. Keep its history visible.
+    const staleBefore = Date.now() - 24 * 60 * 60 * 1000;
+    return data.calls.map((call) =>
+      call.status === 'active' && (call.ended_at || Date.parse(call.started_at) < staleBefore)
+        ? { ...call, status: 'unverified' }
+        : call
+    );
+  }, [data.calls, data.client.client_id, clientId]);
+  const activeCalls = workspaceCalls.filter((call) => call.status === 'active');
+  const selectedCallId = selectedCall?.clientId === clientId
+    ? selectedCall.id
+    : activeCalls[0]?.id ?? workspaceCalls[0]?.id ?? null;
+  const watchingLive = activeCalls.some((call) => call.id === selectedCallId);
+  const [refreshFailed, setRefreshFailed] = useState(false);
   const currentTranscript = transcript?.clientId === clientId && transcript.callId === selectedCallId ? transcript : null;
 
   // Modals & workspace profile state
@@ -229,18 +245,56 @@ export function ClientPortalPage() {
   };
 
   useEffect(() => {
+    if (activeNav !== 'calls' || loading || data.client.client_id !== clientId) return;
+    const request = new AbortController();
+    let timer: number;
+    const refresh = async () => {
+      if (!document.hidden) {
+        try {
+          const calls = await apiFetch<CallSessionRecord[]>(
+            `/api/v1/calls?client_id=${encodeURIComponent(clientId)}`, { signal: request.signal }
+          );
+          if (request.signal.aborted) return;
+          setData((current) => current.client.client_id === clientId ? { ...current, calls } : current);
+          setRefreshFailed(false);
+        } catch {
+          if (request.signal.aborted) return;
+          setRefreshFailed(true);
+        }
+      }
+      timer = window.setTimeout(refresh, 4000);
+    };
+    void refresh();
+    return () => {
+      request.abort();
+      window.clearTimeout(timer);
+    };
+  }, [activeNav, clientId, data.client.client_id, loading]);
+
+  useEffect(() => {
     if (activeNav !== 'calls' || !selectedCallId) return;
     const request = new AbortController();
-    setTranscript({ clientId, callId: selectedCallId, status: 'loading', entries: [] });
-    apiFetch<TranscriptEntry[]>(`/api/v1/calls/${encodeURIComponent(selectedCallId)}/transcript`, { signal: request.signal })
-      .then((entries) => {
-        if (!request.signal.aborted) setTranscript({ clientId, callId: selectedCallId, status: 'ready', entries });
-      })
-      .catch(() => {
-        if (!request.signal.aborted) setTranscript({ clientId, callId: selectedCallId, status: 'error', entries: [] });
-      });
-    return () => request.abort();
-  }, [activeNav, clientId, selectedCallId, transcriptAttempt]);
+    let timer: number;
+    const callId = selectedCallId;
+    const refresh = async () => {
+      try {
+        const entries = await apiFetch<TranscriptEntry[]>(
+          `/api/v1/calls/${encodeURIComponent(callId)}/transcript`, { signal: request.signal }
+        );
+        if (request.signal.aborted) return;
+        setTranscript({ clientId, callId, status: 'ready', entries });
+      } catch {
+        if (request.signal.aborted) return;
+        setTranscript({ clientId, callId, status: 'error', entries: [] });
+      }
+      if (watchingLive) timer = window.setTimeout(refresh, 2000);
+    };
+    void refresh();
+    return () => {
+      request.abort();
+      window.clearTimeout(timer);
+    };
+  }, [activeNav, clientId, selectedCallId, transcriptAttempt, watchingLive]);
 
   const loadDashboard = async (id: string) => {
     const request = ++dashboardRequest.current;
@@ -264,9 +318,6 @@ export function ClientPortalPage() {
       setCalDuration(res.client.integrations.visit_duration_minutes || 60);
       setCalStartHour(res.client.integrations.slot_window_start_hour ?? 9);
       setCalEndHour(res.client.integrations.slot_window_end_hour ?? 19);
-      setSelectedCall((current) =>
-        current?.clientId === id ? current : (res.calls[0] ? { clientId: id, id: res.calls[0].id } : null)
-      );
     } catch (err) {
       if (request !== dashboardRequest.current) return;
       setData(createEmptyDashboard(id));
@@ -1095,19 +1146,19 @@ export function ClientPortalPage() {
 
   const filteredCalls = useMemo(
     () =>
-      data.calls.filter(
+      workspaceCalls.filter(
         (c) =>
           !q ||
           `${c.caller_number} ${c.called_did} ${c.room_name} ${c.telephony_provider} ${c.status}`
             .toLowerCase()
             .includes(q)
       ),
-    [data.calls, q]
+    [workspaceCalls, q]
   );
 
   const navItems: DashboardNavItem[] = [
     { id: 'schedule', label: `${terms.visitNoun} & slots`, iconKey: 'calendar', group: 'Operations' },
-    { id: 'calls', label: 'Calls', iconKey: 'phone', group: 'Operations' },
+    { id: 'calls', label: 'Calls', iconKey: 'phone', group: 'Operations', badge: activeNav === 'calls' && activeCalls.length ? `${activeCalls.length} live` : undefined },
     { id: 'leads', label: 'Leads', iconKey: 'work', group: 'Operations' },
     { id: 'recovery', label: 'Follow-up & reporting', iconKey: 'studio', group: 'Operations' },
     { id: 'inventory', label: `${terms.itemPlural} & FAQs`, iconKey: 'doc', group: 'Receptionist' },
@@ -1224,11 +1275,14 @@ export function ClientPortalPage() {
         />
       )}
 
+      {activeNav === 'calls' && refreshFailed && (
+        <p role="status" className="text-sm text-amber-900">Call log updates paused. Retrying automatically…</p>
+      )}
       {activeNav === 'calls' && (
         <ClientCallsPanel
           clientId={clientId}
           timezone={data.client.agency.timezone}
-          allCalls={data.client.client_id === clientId ? data.calls : []}
+          allCalls={workspaceCalls}
           calls={data.client.client_id === clientId ? filteredCalls : []}
           loading={loading && (data.client.client_id !== clientId || Boolean(data.isFallback))}
           unavailable={Boolean(data.isFallback)}

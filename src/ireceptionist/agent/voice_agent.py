@@ -21,6 +21,7 @@ from livekit.agents import (
 )
 from livekit.agents.voice.room_io import AudioInputOptions, RoomOptions
 
+from ireceptionist.agent.call_review import action_description, summarize_call
 from ireceptionist.agent.pipeline import (
     WebRtcNoiseSuppressionProcessor,
     build_llm_with_fallback,
@@ -702,9 +703,13 @@ async def entrypoint(ctx: agents.JobContext) -> None:
         zipped = getattr(event, "zipped", None)
         if not callable(zipped):
             return
-        for fn_call, _fn_out in zipped():
+        for fn_call, fn_out in zipped():
             name = getattr(fn_call, "name", "tool")
             args = getattr(fn_call, "arguments", "")
+            description = action_description(
+                name, getattr(fn_out, "output", None), bool(getattr(fn_out, "is_error", False))
+            )
+            _enqueue_transcript(call_record.id, "tool", description)
             _publish_room_event(
                 ctx,
                 {
@@ -766,8 +771,7 @@ async def entrypoint(ctx: agents.JobContext) -> None:
             or any(item.brochure_url.strip() for item in config.inventory)
         )
     )
-    if brochure_store or msg91_brochure_ready:
-        ctx.add_shutdown_callback(_wait_for_call_finalization)
+    ctx.add_shutdown_callback(_wait_for_call_finalization)
 
     @session.on("close")
     def _on_session_close(_event) -> None:
@@ -790,29 +794,6 @@ async def entrypoint(ctx: agents.JobContext) -> None:
             duration_sec = await asyncio.to_thread(
                 storage.complete_call_session, call_record.id
             )
-            try:
-                transcript_rows = await asyncio.to_thread(storage.get_transcript, call_record.id)
-                caller_turns = [
-                    e.content.strip()[:120]
-                    for e in transcript_rows
-                    if e.speaker == "caller" and e.content.strip()
-                ]
-                meta_patch: dict[str, Any] = {}
-                if state.preferred_language:
-                    meta_patch["preferred_language"] = state.preferred_language
-                if caller_turns:
-                    summary_parts = [f"Discussed: {' / '.join(caller_turns[:3])}"]
-                    if state.caller_name:
-                        summary_parts.insert(0, f"Caller {state.caller_name}")
-                    meta_patch["call_summary"] = ". ".join(summary_parts)[:380]
-                if meta_patch:
-                    await asyncio.to_thread(
-                        storage.update_call_metadata,
-                        call_record.id,
-                        meta_patch,
-                    )
-            except Exception:
-                logger.debug("Skipping call summary metadata write", exc_info=True)
             if brochure_store and state.brochure_lead_id and not state.brochure_sent_in_call:
                 try:
                     await asyncio.to_thread(
@@ -935,6 +916,17 @@ async def entrypoint(ctx: agents.JobContext) -> None:
                     await ctx.delete_room()
                 except Exception:
                     logger.debug("Skipping room deletion after hangup", exc_info=True)
+            try:
+                transcript_rows = await asyncio.to_thread(storage.get_transcript, call_record.id)
+                summary, source = await summarize_call(
+                    transcript_rows, profile.llm_provider, profile.llm_model, settings
+                )
+                meta_patch = {"call_summary": summary, "summary_source": source}
+                if state.preferred_language:
+                    meta_patch["preferred_language"] = state.preferred_language
+                await asyncio.to_thread(storage.update_call_metadata, call_record.id, meta_patch)
+            except Exception:
+                logger.debug("Skipping call summary metadata write", exc_info=True)
             logger.info("Closed call session %s for room %s", call_record.id, ctx.room.name)
 
         finalize_task = asyncio.create_task(_finalize_call_session())

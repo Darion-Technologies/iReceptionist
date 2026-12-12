@@ -108,6 +108,7 @@ export interface CallSessionRecord {
   status: string;
   started_at: string;
   ended_at?: string | null;
+  metadata?: { call_summary?: string; summary_source?: 'ai' | 'activity' };
 }
 
 export interface TranscriptEntry {
