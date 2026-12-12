@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import random
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -29,6 +30,7 @@ from ireceptionist.integrations import (
 from ireceptionist.integrations.billing_storage import BillingStorage
 from ireceptionist.integrations.messaging import visit_reference
 from ireceptionist.integrations.storage import QualificationStatus, is_placeholder_value
+from ireceptionist.integrations.telephony_storage import format_e164
 from ireceptionist.knowledge import KnowledgeStorage
 from ireceptionist.settings import AppSettings
 
@@ -44,6 +46,37 @@ class CallContextState:
     brochure_lead_id: str | None = None
     hangup_requested: bool = False
     hangup_reason: str = ""
+    room_name: str = ""
+    sip_participant_identity: str = ""
+
+
+def _normalize_caller_phone(raw: str) -> str:
+    clean = (raw or "").strip()
+    if is_placeholder_value(clean):
+        return ""
+    e164 = format_e164(clean, default_country_code="91")
+    return e164 or clean
+
+
+def _is_within_operating_hours(config: ClientConfig, now: datetime | None = None) -> bool:
+    """Return True if current agency local time is inside configured weekday/weekend hours."""
+    tz = ZoneInfo(config.agency.timezone)
+    local_now = now.astimezone(tz) if now else datetime.now(tz)
+    window = (
+        config.agency.operating_hours.weekends
+        if local_now.weekday() >= 5
+        else config.agency.operating_hours.weekdays
+    )
+    if "-" not in window:
+        return True
+    try:
+        start_s, end_s = [part.strip() for part in window.split("-", 1)]
+        sh, sm = [int(x) for x in start_s.split(":", 1)]
+        eh, em = [int(x) for x in end_s.split(":", 1)]
+        cur_mins = local_now.hour * 60 + local_now.minute
+        return (sh * 60 + sm) <= cur_mins <= (eh * 60 + em)
+    except (ValueError, TypeError):
+        return True
 
 
 _CALENDAR_CHECK_FILLERS = (
@@ -220,7 +253,7 @@ class ReceptionistToolset:
             brochure_opt_in = _coerce_bool(whatsapp_brochure_opt_in)
             clean_timeline = "" if is_placeholder_value(acquisition_timeline) else acquisition_timeline.strip()
             locations = preferred_locations or []
-            raw_phone = "" if is_placeholder_value(caller_phone) else caller_phone.strip()
+            raw_phone = _normalize_caller_phone(caller_phone)
             raw_name = "" if is_placeholder_value(caller_name) else caller_name.strip()
             phone = raw_phone or state.caller_phone
             name = raw_name or state.caller_name or "Prospective Buyer"
@@ -228,6 +261,8 @@ class ReceptionistToolset:
                 state.caller_name = name
             if phone and not is_placeholder_value(phone):
                 state.caller_phone = phone
+                if state.call_session_id:
+                    storage.update_call_caller_number(state.call_session_id, phone)
 
             status, eval_reason = evaluate_qualification(
                 config=config,
@@ -333,13 +368,15 @@ class ReceptionistToolset:
             end_dt = start_dt + timedelta(minutes=config.integrations.visit_duration_minutes)
 
             raw_name = "" if is_placeholder_value(prospect_name) else prospect_name.strip()
-            raw_phone = "" if is_placeholder_value(prospect_phone) else prospect_phone.strip()
+            raw_phone = _normalize_caller_phone(prospect_phone)
             final_name = raw_name or state.caller_name or "Prospective Buyer"
             final_phone = raw_phone or state.caller_phone
             if not is_placeholder_value(final_name):
                 state.caller_name = final_name
             if final_phone and not is_placeholder_value(final_phone):
                 state.caller_phone = final_phone
+                if state.call_session_id:
+                    storage.update_call_caller_number(state.call_session_id, final_phone)
             if (
                 state.last_lead_id is None
                 and not is_placeholder_value(final_name)
@@ -487,7 +524,10 @@ class ReceptionistToolset:
                 reason: Summary of why the caller requested human assistance.
                 caller_phone: Caller callback number.
             """
-            phone = caller_phone.strip() or state.caller_phone
+            phone = _normalize_caller_phone(caller_phone) or state.caller_phone
+            if phone and state.call_session_id:
+                state.caller_phone = phone
+                storage.update_call_caller_number(state.call_session_id, phone)
             if state.call_session_id:
                 storage.append_transcript(
                     call_session_id=state.call_session_id,
@@ -500,6 +540,323 @@ class ReceptionistToolset:
                     "assigned_agent": config.agency.failover_agent_name,
                     "agent_phone": config.agency.failover_agent_phone,
                     "caller_phone": phone,
+                }
+            )
+
+        @function_tool
+        async def check_my_bookings(
+            ctx: RunContext,
+            caller_phone: str = "",
+        ) -> str:
+            """Check upcoming and recent site-visit bookings for the caller's phone number.
+
+            Args:
+                caller_phone: Optional phone number if not already recognized on caller ID.
+            """
+            phone = _normalize_caller_phone(caller_phone) or state.caller_phone
+            if not phone:
+                return json.dumps(
+                    {"error": "Caller phone number is not on file yet. Ask the caller for their mobile number."}
+                )
+            if caller_phone.strip() and state.call_session_id:
+                state.caller_phone = phone
+                await asyncio.to_thread(
+                    storage.update_call_caller_number, state.call_session_id, phone
+                )
+            history = await asyncio.to_thread(
+                storage.get_caller_history, config.client_id, phone, limit_calls=1, limit_bookings=5
+            )
+            tz = ZoneInfo(config.agency.timezone)
+            bookings_out = [
+                {
+                    "booking_id": bk.id,
+                    "visit_id": visit_reference(bk.id),
+                    "project_name": bk.project_name,
+                    "visit_time": bk.scheduled_start.astimezone(tz).strftime("%d %b %Y, %I:%M %p").replace(" 0", " "),
+                    "confirmation_status": bk.confirmation_status,
+                }
+                for bk in history["bookings"]
+            ]
+            return json.dumps(
+                {
+                    "caller_phone": phone,
+                    "bookings": bookings_out,
+                    "instruction": "Read only project_name, visit_time, and status naturally. NEVER read booking_id or visit_id codes aloud.",
+                }
+            )
+
+        @function_tool
+        async def recall_previous_calls(
+            ctx: RunContext,
+            caller_phone: str = "",
+        ) -> str:
+            """Recall recent call logs and summaries for a returning caller's phone number.
+
+            Args:
+                caller_phone: Optional phone number if not already recognized on caller ID.
+            """
+            phone = _normalize_caller_phone(caller_phone) or state.caller_phone
+            if not phone:
+                return json.dumps(
+                    {"error": "Caller phone number is not on file yet. Ask the caller for their mobile number."}
+                )
+            history = await asyncio.to_thread(
+                storage.get_caller_history,
+                config.client_id,
+                phone,
+                limit_calls=3,
+                limit_bookings=0,
+                exclude_call_session_id=state.call_session_id,
+            )
+            return json.dumps(
+                {
+                    "caller_phone": phone,
+                    "previous_calls": history["calls"],
+                }
+            )
+
+        @function_tool
+        async def reschedule_site_visit(
+            ctx: RunContext,
+            booking_id: str,
+            new_start_iso: str,
+            caller_phone: str = "",
+        ) -> str:
+            """Reschedule an existing site visit for this caller to a new checked slot.
+
+            Args:
+                booking_id: The booking_id returned by check_my_bookings.
+                new_start_iso: New ISO-8601 start timestamp from check_calendar_availability.
+                caller_phone: Optional caller phone number.
+            """
+            phone = _normalize_caller_phone(caller_phone) or state.caller_phone
+            history = await asyncio.to_thread(
+                storage.get_caller_history, config.client_id, phone, limit_calls=0, limit_bookings=10
+            ) if phone else {"bookings": []}
+            existing = next((b for b in history["bookings"] if b.id == booking_id.strip()), None)
+            if existing is None:
+                return json.dumps({"error": "No matching booking found for this caller."})
+            try:
+                new_start = datetime.fromisoformat(new_start_iso.strip())
+            except ValueError:
+                return json.dumps({"error": "Invalid new_start_iso timestamp."})
+            tz = ZoneInfo(config.agency.timezone)
+            if new_start.tzinfo is None:
+                new_start = new_start.replace(tzinfo=tz)
+            duration = config.integrations.visit_duration_minutes
+            new_end = new_start + timedelta(minutes=duration)
+            cal_link = ""
+            try:
+                if existing.calendar_event_id:
+                    new_start, new_end = await asyncio.to_thread(
+                        calendar.reschedule_event,
+                        event_id=existing.calendar_event_id,
+                        new_start=new_start,
+                        duration_minutes=duration,
+                        calendar_id=config.integrations.google_calendar_id,
+                    )
+            except Exception as exc:  # noqa: BLE001
+                return json.dumps({"error": str(exc)})
+            try:
+                updated = await asyncio.to_thread(
+                    storage.reschedule_booking,
+                    existing.id,
+                    new_start,
+                    new_end,
+                    confirmation_status="rescheduled",
+                )
+            except BookingConflictError as exc:
+                return json.dumps({"error": str(exc)})
+            visit_display = new_start.astimezone(tz).strftime("%d %b %Y, %I:%M %p").replace(" 0", " ")
+            if phone:
+                await messaging.send_visit_confirmations(
+                    agency_name=config.agency.name,
+                    project_name=existing.project_name,
+                    visit_time_display=visit_display,
+                    prospect_name=state.caller_name or "Prospective Buyer",
+                    prospect_phone=phone,
+                    agent_name=config.agency.failover_agent_name,
+                    agent_phone=config.agency.failover_agent_phone,
+                    calendar_link=cal_link,
+                    whatsapp_enabled=config.integrations.whatsapp_enabled,
+                    sms_enabled=config.integrations.sms_enabled,
+                    booking_id=existing.id,
+                    confirmation_status="rescheduled",
+                )
+            return json.dumps(
+                {
+                    "booking_id": existing.id,
+                    "visit_id": visit_reference(existing.id),
+                    "confirmation_status": updated.confirmation_status if updated else "rescheduled",
+                    "visit_time": visit_display,
+                    "instruction": "Confirm the new date and time politely. Do NOT read booking_id or visit_id aloud.",
+                }
+            )
+
+        @function_tool
+        async def cancel_site_visit(
+            ctx: RunContext,
+            booking_id: str,
+            reason: str = "caller_requested",
+            caller_phone: str = "",
+        ) -> str:
+            """Cancel an existing site visit for this caller.
+
+            Args:
+                booking_id: The booking_id returned by check_my_bookings.
+                reason: Short reason for cancellation.
+                caller_phone: Optional caller phone number.
+            """
+            phone = _normalize_caller_phone(caller_phone) or state.caller_phone
+            history = await asyncio.to_thread(
+                storage.get_caller_history, config.client_id, phone, limit_calls=0, limit_bookings=10
+            ) if phone else {"bookings": []}
+            existing = next((b for b in history["bookings"] if b.id == booking_id.strip()), None)
+            if existing is None:
+                return json.dumps({"error": "No matching booking found for this caller."})
+            if existing.calendar_event_id:
+                try:
+                    await asyncio.to_thread(
+                        calendar.cancel_event,
+                        event_id=existing.calendar_event_id,
+                        calendar_id=config.integrations.google_calendar_id,
+                    )
+                except Exception:
+                    logging.getLogger(__name__).warning("Skipping calendar cancel for %s", existing.id, exc_info=True)
+            await asyncio.to_thread(storage.update_booking_status, existing.id, "cancelled")
+            if state.call_session_id:
+                await asyncio.to_thread(
+                    storage.append_transcript,
+                    call_session_id=state.call_session_id,
+                    speaker="system",
+                    content=f"Booking {visit_reference(existing.id)} cancelled ({reason}).",
+                )
+            return json.dumps(
+                {
+                    "booking_id": existing.id,
+                    "confirmation_status": "cancelled",
+                    "project_name": existing.project_name,
+                }
+            )
+
+        @function_tool
+        async def transfer_call_to_human(
+            ctx: RunContext,
+            reason: str,
+            caller_phone: str = "",
+        ) -> str:
+            """Forward the live phone call to a real human relationship manager ONLY when truly necessary.
+
+            Use only if the caller insists on a live manager, needs price/discount negotiation,
+            has a legal/contract dispute, or you cannot resolve their issue after 2 attempts.
+
+            Args:
+                reason: Clear summary of why live human transfer is needed.
+                caller_phone: Optional caller phone number.
+            """
+            phone = _normalize_caller_phone(caller_phone) or state.caller_phone
+            target_raw = (
+                config.integrations.transfer_target_phone.strip()
+                or config.agency.failover_agent_phone.strip()
+            )
+            target_e164 = format_e164(target_raw, default_country_code="91")
+
+            async def _fallback(outcome: str, note: str) -> str:
+                if state.call_session_id:
+                    await asyncio.to_thread(
+                        storage.append_transcript,
+                        call_session_id=state.call_session_id,
+                        speaker="system",
+                        content=f"Live transfer fallback ({outcome}) for {phone}: {note}",
+                    )
+                    await asyncio.to_thread(
+                        storage.update_call_metadata,
+                        state.call_session_id,
+                        {"transfer_outcome": outcome, "transfer_reason": reason},
+                    )
+                return json.dumps(
+                    {
+                        "status": outcome,
+                        "assigned_agent": config.agency.failover_agent_name,
+                        "agent_phone": target_e164 or config.agency.failover_agent_phone,
+                        "caller_phone": phone,
+                        "note": note,
+                    }
+                )
+
+            if not config.integrations.live_transfer_enabled or not target_e164:
+                return await _fallback("callback_logged", "Live transfer not configured.")
+
+            if config.integrations.transfer_only_during_hours and not _is_within_operating_hours(config):
+                return await _fallback(
+                    "outside_hours_callback",
+                    "Team is outside operating hours; callback logged for relationship manager.",
+                )
+
+            if not (
+                state.room_name
+                and state.sip_participant_identity
+                and settings is not None
+                and settings.livekit_url.strip()
+                and settings.livekit_api_key.strip()
+                and settings.livekit_api_secret.strip()
+            ):
+                return await _fallback(
+                    "callback_logged",
+                    "Call is not an active SIP trunk session; callback logged instead.",
+                )
+
+            if ctx is not None:
+                if hasattr(ctx, "wait_for_playout"):
+                    await ctx.wait_for_playout()
+                session = getattr(ctx, "session", None)
+                if session is not None:
+                    session.say(
+                        f"Certainly, I am connecting you to {config.agency.failover_agent_name} now. Please hold for a moment.",
+                        allow_interruptions=False,
+                    )
+                    if hasattr(ctx, "wait_for_playout"):
+                        await ctx.wait_for_playout()
+
+            try:
+                from livekit import api as livekit_api
+
+                lk = livekit_api.LiveKitAPI(
+                    url=settings.livekit_url.strip(),
+                    api_key=settings.livekit_api_key.strip(),
+                    api_secret=settings.livekit_api_secret.strip(),
+                )
+                try:
+                    await lk.sip.transfer_sip_participant(
+                        livekit_api.TransferSIPParticipantRequest(
+                            room_name=state.room_name,
+                            participant_identity=state.sip_participant_identity,
+                            transfer_to=f"tel:{target_e164}",
+                            play_dialtone=False,
+                        )
+                    )
+                finally:
+                    await lk.aclose()
+            except Exception as exc:  # noqa: BLE001
+                return await _fallback("transfer_failed_callback", f"SIP transfer failed: {type(exc).__name__}")
+
+            if state.call_session_id:
+                await asyncio.to_thread(
+                    storage.append_transcript,
+                    call_session_id=state.call_session_id,
+                    speaker="system",
+                    content=f"Call transferred live to {config.agency.failover_agent_name} ({target_e164}): {reason}",
+                )
+                await asyncio.to_thread(
+                    storage.update_call_metadata,
+                    state.call_session_id,
+                    {"transfer_outcome": "transferred", "transfer_target": target_e164, "transfer_reason": reason},
+                )
+            return json.dumps(
+                {
+                    "status": "transferred",
+                    "transferred_to": config.agency.failover_agent_name,
+                    "target_phone": target_e164,
                 }
             )
 
@@ -556,6 +913,11 @@ class ReceptionistToolset:
             record_qualified_lead,
             check_calendar_availability,
             book_site_visit,
+            check_my_bookings,
+            recall_previous_calls,
+            reschedule_site_visit,
+            cancel_site_visit,
+            transfer_call_to_human,
             request_human_callback,
             end_call,
         ]

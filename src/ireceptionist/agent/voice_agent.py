@@ -205,14 +205,53 @@ def prewarm(proc: agents.JobProcess) -> None:
         logger.warning("Skipping DB prewarm in worker process", exc_info=True)
 
 
-def _extract_caller_phone(ctx: agents.JobContext) -> str:
+def _parse_sip_phone(raw: Any) -> str:
+    """Extract and normalize a phone number from a SIP URI, header, or participant identity."""
+    from ireceptionist.integrations.telephony_storage import format_e164
+
+    text = str(raw or "").strip()
+    if not text:
+        return ""
+    sip_match = re.search(r"(?:sip:|tel:)?(\+?\d{7,15})(?:@|$|>|;)", text)
+    candidate = sip_match.group(1) if sip_match else text
+    return format_e164(candidate, default_country_code="91")
+
+
+def _extract_caller_phone(
+    ctx: agents.JobContext, job_meta: dict[str, Any] | None = None
+) -> str:
     for participant in ctx.room.remote_participants.values():
         attrs = getattr(participant, "attributes", {}) or {}
-        phone = attrs.get("sip.phoneNumber") or attrs.get("sip.from")
-        if phone:
-            return str(phone)
-        if participant.identity.startswith("+"):
-            return participant.identity
+        for key in (
+            "sip.phoneNumber",
+            "sip.h.x-caller-phone",
+            "sip.h.X-Caller-Phone",
+            "sip.callerId",
+            "sip.h.P-Asserted-Identity",
+            "sip.from",
+        ):
+            parsed = _parse_sip_phone(attrs.get(key))
+            if parsed:
+                return parsed
+        parsed_id = _parse_sip_phone(getattr(participant, "identity", ""))
+        if parsed_id:
+            return parsed_id
+    meta = job_meta or {}
+    for key in ("caller_phone", "phone", "to_phone"):
+        parsed = _parse_sip_phone(meta.get(key))
+        if parsed:
+            return parsed
+    return _parse_sip_phone(getattr(ctx.room, "name", ""))
+
+
+def _extract_sip_participant_identity(ctx: agents.JobContext) -> str:
+    """Return the LiveKit identity of the remote SIP participant, if any."""
+    for participant in ctx.room.remote_participants.values():
+        attrs = getattr(participant, "attributes", {}) or {}
+        if any(k.startswith("sip.") for k in attrs) or str(
+            getattr(participant, "identity", "")
+        ).startswith(("sip_", "+")):
+            return str(participant.identity)
     return ""
 
 
@@ -403,10 +442,11 @@ async def entrypoint(ctx: agents.JobContext) -> None:
     )
 
     caller_phone = (
-        outbound_rec.to_phone
+        _parse_sip_phone(outbound_rec.to_phone)
         if outbound_rec is not None and outbound_rec.to_phone
-        else _extract_caller_phone(ctx)
+        else _extract_caller_phone(ctx, job_meta)
     )
+    sip_participant_id = _extract_sip_participant_identity(ctx)
 
     async def _noop_returning() -> None:
         return None
@@ -473,6 +513,8 @@ async def entrypoint(ctx: agents.JobContext) -> None:
         caller_phone=caller_phone,
         caller_name=returning_caller.caller_name if returning_caller else "",
         last_lead_id=returning_caller.last_lead_id if returning_caller else None,
+        room_name=ctx.room.name,
+        sip_participant_identity=sip_participant_id,
     )
     toolset = ReceptionistToolset(
         config=config,
@@ -729,6 +771,24 @@ async def entrypoint(ctx: agents.JobContext) -> None:
             duration_sec = await asyncio.to_thread(
                 storage.complete_call_session, call_record.id
             )
+            try:
+                transcript_rows = await asyncio.to_thread(storage.get_transcript, call_record.id)
+                caller_turns = [
+                    e.content.strip()[:120]
+                    for e in transcript_rows
+                    if e.speaker == "caller" and e.content.strip()
+                ]
+                if caller_turns:
+                    summary_parts = [f"Discussed: {' / '.join(caller_turns[:3])}"]
+                    if state.caller_name:
+                        summary_parts.insert(0, f"Caller {state.caller_name}")
+                    await asyncio.to_thread(
+                        storage.update_call_metadata,
+                        call_record.id,
+                        {"call_summary": ". ".join(summary_parts)[:380]},
+                    )
+            except Exception:
+                logger.debug("Skipping call summary metadata write", exc_info=True)
             if brochure_store and state.brochure_lead_id:
                 try:
                     await asyncio.to_thread(
@@ -739,7 +799,13 @@ async def entrypoint(ctx: agents.JobContext) -> None:
             elif msg91_brochure_ready and state.brochure_lead_id:
                 try:
                     lead = await asyncio.to_thread(storage.get_lead, state.brochure_lead_id)
-                    if lead and lead.caller_phone:
+                    recipient_phone = _parse_sip_phone(
+                        (lead.caller_phone if lead else "")
+                        or state.caller_phone
+                        or call_record.caller_number
+                        or (returning_caller.caller_phone if returning_caller else "")
+                    )
+                    if lead and recipient_phone:
                         bookings = await asyncio.to_thread(storage.list_bookings, client_id=config.client_id)
                         call_booking = next(
                             (
@@ -787,8 +853,8 @@ async def entrypoint(ctx: agents.JobContext) -> None:
                             else ""
                         )
                         await messaging.send_brochure_message(
-                            prospect_name=lead.caller_name or "there",
-                            prospect_phone=lead.caller_phone,
+                            prospect_name=lead.caller_name or state.caller_name or "there",
+                            prospect_phone=recipient_phone,
                             listing_details=details or "Your enquiry",
                             brochure_url=doc_url,
                             brochure_filename=doc_filename,

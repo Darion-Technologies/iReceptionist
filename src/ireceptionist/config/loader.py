@@ -488,19 +488,35 @@ def build_agent_instructions(
         caller_lines.append(
             "- No caller ID detected (browser/anonymous call) — ask for their mobile number naturally when booking or logging a callback."
         )
-    if returning_caller is not None and getattr(returning_caller, "caller_name", ""):
-        first_caller_name = str(returning_caller.caller_name).split()[0]
-        caller_lines.append(
-            f"- Returning caller recognized: {returning_caller.caller_name}. You ALREADY know their name — DO NOT ask for their name again. "
-            f'Address them with respectful courtesy: use "{first_caller_name} గారు" in Telugu, "{first_caller_name} जी" in Hindi, '
-            f'and polite phrasing in English (never casual bare-name commands like "Done {first_caller_name}" or "సరే {first_caller_name}").'
-        )
+    if returning_caller is not None:
+        r_name = (getattr(returning_caller, "caller_name", "") or "").strip()
+        if r_name:
+            first_caller_name = r_name.split()[0]
+            caller_lines.append(
+                f"- Returning caller recognized: {r_name}. You ALREADY know their name — DO NOT ask for their name again. "
+                f'Address them with respectful courtesy: use "{first_caller_name} గారు" in Telugu, "{first_caller_name} जी" in Hindi, '
+                f'and polite phrasing in English (never casual bare-name commands like "Done {first_caller_name}" or "సరే {first_caller_name}").'
+            )
         locs = getattr(returning_caller, "preferred_locations", None) or []
         cat = getattr(returning_caller, "asset_category", "") or ""
         if locs or cat:
             prior_parts = [p for p in (cat.replace("_", " "), ", ".join(locs)) if p]
             caller_lines.append(
                 f"- Prior interest on file: {'; '.join(prior_parts)}. Refer to this ONLY if the caller asks about their earlier inquiry or next steps; never force it unasked."
+            )
+        upcoming = getattr(returning_caller, "upcoming_booking", None)
+        if upcoming is not None:
+            tz = ZoneInfo(config.agency.timezone)
+            when = upcoming.scheduled_start.astimezone(tz).strftime("%d %b %Y, %I:%M %p").replace(" 0", " ")
+            caller_lines.append(
+                f"- Existing upcoming site visit on file: {upcoming.project_name} on {when} (status: {upcoming.confirmation_status}). "
+                "If they ask about their booking, confirm this directly without reading any booking IDs."
+            )
+        recent_calls = getattr(returning_caller, "recent_calls", None) or []
+        if recent_calls and recent_calls[0].get("summary"):
+            caller_lines.append(
+                f"- Previous call log summary ({recent_calls[0].get('started_at', '')[:10]}): {recent_calls[0]['summary']}. "
+                "Use this context naturally if they refer to an earlier call."
             )
     caller_block = "\n".join(caller_lines)
     persona_name = (getattr(config.agency, "agent_name", "") or "Kavya").strip() or "Kavya"
@@ -556,7 +572,9 @@ TOOLS & GUARDRAILS:
 - Call `record_qualified_lead` only after the caller actually tells you their {qual_label} (never fabricate values).
 - Always call `check_calendar_availability` before offering {slot_label}.
 - Call `book_site_visit` only after the caller confirms a slot and offering.
-- For negotiation, complex terms, or human callback requests, call `request_human_callback` for {config.agency.failover_agent_name}.
+- If the caller asks about an existing booking, past call, or wants to reschedule/cancel, use `check_my_bookings`, `recall_previous_calls`, `reschedule_site_visit`, or `cancel_site_visit`.
+- Remember the caller's phone number for all WhatsApp/SMS confirmations and brochures; if they give a new number during the call, pass it to tools so it is saved.
+- Use `transfer_call_to_human` ONLY when truly necessary and you cannot handle the request yourself (caller insists on a live manager, price/discount negotiation, legal/contract dispute, or unresolved issue after 2 attempts). Never transfer for standard pricing, availability, FAQs, booking checks, or {slot_label} scheduling. If live transfer is unavailable or outside operating hours, use `request_human_callback` for {config.agency.failover_agent_name}.
 - When the caller says goodbye or clearly finishes the conversation (for example "bye", "okay thanks, that's all", "talk later", "ఉంటానండీ"), close warmly and gracefully (never abruptly like "సరే, సరే") and call `end_call` in the same turn so the call hangs up cleanly:
   - English: "It was lovely speaking with you — take care and have a wonderful day, bye!"
   - Telugu: "చాలా సంతోషం అండీ, మీకు ఏ అవసరం ఉన్నా మళ్ళీ call చేయండి — take care, bye అండీ!"

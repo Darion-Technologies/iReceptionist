@@ -146,6 +146,8 @@ class ReturningCallerProfile:
     asset_category: str = ""
     budget_max_inr: int | None = None
     upcoming_booking: SiteVisitBookingRecord | None = None
+    recent_bookings: list[SiteVisitBookingRecord] = field(default_factory=list)
+    recent_calls: list[dict[str, Any]] = field(default_factory=list)
 
 
 _PLACEHOLDER_VALUES = frozenset(
@@ -392,6 +394,57 @@ class CallStorage:
             rec.ended_at = now
             duration_seconds = max(duration_seconds, max(0, int((now - rec.started_at).total_seconds())))
         return duration_seconds
+
+    def update_call_caller_number(
+        self, call_session_id: str, caller_number: str
+    ) -> None:
+        clean = (caller_number or "").strip()
+        if not call_session_id or not clean:
+            return
+        if self.is_postgres_enabled:
+            with pg_connection(self._database_url, tenant_id="*") as conn:
+                conn.execute(
+                    "UPDATE call_sessions SET caller_number = %s WHERE id = %s::uuid",
+                    (clean, call_session_id),
+                )
+                conn.commit()
+        elif self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                conn.execute(
+                    "UPDATE call_sessions SET caller_number = ? WHERE id = ?",
+                    (clean, call_session_id),
+                )
+                conn.commit()
+        if call_session_id in self._sessions:
+            self._sessions[call_session_id].caller_number = clean
+
+    def update_call_metadata(
+        self, call_session_id: str, patch: dict[str, Any]
+    ) -> None:
+        if not call_session_id or not patch:
+            return
+        if self.is_postgres_enabled:
+            with pg_connection(self._database_url, tenant_id="*") as conn:
+                conn.execute(
+                    "UPDATE call_sessions SET metadata = COALESCE(metadata, '{}'::jsonb) || %s::jsonb WHERE id = %s::uuid",
+                    (json.dumps(patch), call_session_id),
+                )
+                conn.commit()
+        elif self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                row = conn.execute(
+                    "SELECT metadata FROM call_sessions WHERE id = ?",
+                    (call_session_id,),
+                ).fetchone()
+                existing = json.loads(row["metadata"] or "{}") if row else {}
+                existing.update(patch)
+                conn.execute(
+                    "UPDATE call_sessions SET metadata = ? WHERE id = ?",
+                    (json.dumps(existing), call_session_id),
+                )
+                conn.commit()
+        if call_session_id in self._sessions:
+            self._sessions[call_session_id].metadata.update(patch)
 
     def append_transcript(
         self,
@@ -1538,18 +1591,27 @@ class CallStorage:
             return True
         return len(a) >= 10 and len(b) >= 10 and a[-10:] == b[-10:]
 
-    def find_returning_caller(
-        self, client_id: str, phone: str
-    ) -> ReturningCallerProfile | None:
-        """Look up the most recent saved caller name and context for an inbound phone number."""
+    def get_caller_history(
+        self,
+        client_id: str,
+        phone: str,
+        *,
+        limit_calls: int = 3,
+        limit_bookings: int = 5,
+        exclude_call_session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Return matching leads, bookings, and concise recent call log summaries for one caller."""
         if is_placeholder_value(phone):
-            return None
+            return {"leads": [], "bookings": [], "calls": []}
 
-        all_calls, all_leads, all_bookings = self.list_dashboard_records(client_id=client_id)
+        all_calls, all_leads, all_bookings = self.list_dashboard_records(
+            client_id=client_id, limit=None
+        )
         matching_sessions = [
             s
             for s in all_calls
             if self._phone_matches(s.caller_number, phone)
+            and (not exclude_call_session_id or s.id != exclude_call_session_id)
         ]
         matching_session_ids = {s.id for s in matching_sessions}
 
@@ -1559,44 +1621,79 @@ class CallStorage:
             if self._phone_matches(lead.caller_phone, phone)
             or (lead.call_session_id and lead.call_session_id in matching_session_ids)
         ]
-        if not matching_leads:
+        lead_ids = {ld.id for ld in matching_leads}
+
+        matching_bookings = [
+            bk
+            for bk in sorted(all_bookings, key=lambda item: item.scheduled_start, reverse=True)
+            if bk.lead_id in lead_ids
+            or (bk.call_session_id and bk.call_session_id in matching_session_ids)
+        ][:limit_bookings]
+
+        recent_calls: list[dict[str, Any]] = []
+        for sess in sorted(matching_sessions, key=lambda item: item.started_at, reverse=True)[:limit_calls]:
+            summary = str((sess.metadata or {}).get("call_summary") or "").strip()
+            if not summary:
+                entries = self.get_transcript(sess.id)
+                snippets = [
+                    f"{'Caller' if e.speaker == 'caller' else 'Agent'}: {e.content[:120]}"
+                    for e in entries
+                    if e.speaker in {"caller", "agent"} and e.content.strip()
+                ]
+                summary = " | ".join(snippets[:4])
+            recent_calls.append(
+                {
+                    "call_session_id": sess.id,
+                    "started_at": sess.started_at.isoformat(),
+                    "status": sess.status,
+                    "direction": str((sess.metadata or {}).get("direction") or "inbound"),
+                    "summary": summary[:400],
+                }
+            )
+
+        return {
+            "leads": matching_leads,
+            "bookings": matching_bookings,
+            "calls": recent_calls,
+        }
+
+    def find_returning_caller(
+        self, client_id: str, phone: str
+    ) -> ReturningCallerProfile | None:
+        """Look up saved caller name, bookings, and call history for an inbound phone number."""
+        history = self.get_caller_history(client_id, phone, limit_calls=3, limit_bookings=5)
+        matching_leads: list[LeadRecord] = history["leads"]
+        matching_bookings: list[SiteVisitBookingRecord] = history["bookings"]
+        recent_calls: list[dict[str, Any]] = history["calls"]
+
+        if not matching_leads and not matching_bookings and not recent_calls:
             return None
 
         named_lead = next(
             (ld for ld in matching_leads if not is_placeholder_value(ld.caller_name)),
             None,
         )
-        if named_lead is None:
-            return None
-
-        latest_lead = matching_leads[0]
-        lead_ids = {ld.id for ld in matching_leads}
+        latest_lead = matching_leads[0] if matching_leads else None
         now_utc = datetime.now(UTC)
         upcoming_booking = next(
             (
                 bk
-                for bk in sorted(
-                    all_bookings,
-                    key=lambda item: item.scheduled_start,
-                )
-                if bk.confirmation_status != "cancelled"
-                and bk.scheduled_start >= now_utc
-                and (
-                    bk.lead_id in lead_ids
-                    or (bk.call_session_id and bk.call_session_id in matching_session_ids)
-                )
+                for bk in sorted(matching_bookings, key=lambda item: item.scheduled_start)
+                if bk.confirmation_status != "cancelled" and bk.scheduled_start >= now_utc
             ),
             None,
         )
 
         return ReturningCallerProfile(
-            caller_name=named_lead.caller_name.strip(),
+            caller_name=named_lead.caller_name.strip() if named_lead else "",
             caller_phone=phone.strip(),
-            last_lead_id=latest_lead.id,
-            preferred_locations=list(latest_lead.preferred_locations or []),
-            asset_category=latest_lead.asset_category or "",
-            budget_max_inr=latest_lead.budget_max_inr,
+            last_lead_id=latest_lead.id if latest_lead else None,
+            preferred_locations=list(latest_lead.preferred_locations or []) if latest_lead else [],
+            asset_category=(latest_lead.asset_category or "") if latest_lead else "",
+            budget_max_inr=latest_lead.budget_max_inr if latest_lead else None,
             upcoming_booking=upcoming_booking,
+            recent_bookings=matching_bookings,
+            recent_calls=recent_calls,
         )
 
     def export_caller_data(self, client_id: str, phone: str) -> dict[str, Any]:

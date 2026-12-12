@@ -70,6 +70,9 @@ class ClientIntegrations(BaseModel):
     notification_webhook_url: str = ""
     whatsapp_enabled: bool = True
     sms_enabled: bool = True
+    live_transfer_enabled: bool = True
+    transfer_target_phone: str = ""
+    transfer_only_during_hours: bool = True
 
 
 class ClientConfig(BaseModel):
