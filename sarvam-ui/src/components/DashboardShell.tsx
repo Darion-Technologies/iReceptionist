@@ -287,7 +287,7 @@ export function DashboardShell({
   const sidebarBody = (
     <div className="flex flex-col lg:min-h-dvh border-r border-portal-border bg-white">
       <div className="shrink-0 border-b border-portal-border px-5 py-3">
-        <Link to="/" className="site-nav-link" aria-label="iReceptionist home">
+        <Link to={location.pathname} className="site-nav-link" aria-label="Dashboard home">
           <BrandWordmark />
         </Link>
         {workspaces && workspaces.length > 1 && clientId ? (

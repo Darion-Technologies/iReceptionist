@@ -1,5 +1,5 @@
 import React, { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { BrowserRouter, Link, Route, Routes, useLocation, useNavigate, useNavigationType } from 'react-router-dom';
+import { BrowserRouter, Link, Navigate, Route, Routes, useLocation, useNavigate, useNavigationType } from 'react-router-dom';
 import { PortalShell } from './components/PortalShell';
 import { ErrorBoundary } from './components/ui/ErrorBoundary';
 import { SkeletonBlock } from './components/ui/StateViews';
@@ -78,6 +78,14 @@ function RouteLoadingSkeleton() {
       </div>
     </div>
   );
+}
+
+function HomePage() {
+  const { authMe, loading, error } = useAuth();
+  if (loading) return <RouteLoadingSkeleton />;
+  if (error || !authMe?.authenticated || !authMe.user) return <LandingPage />;
+  if (authMe.user.global_role === 'superadmin') return <Navigate to="/admin" replace />;
+  return <ClientEntryRedirect />;
 }
 
 function ClientEntryRedirect() {
@@ -200,7 +208,7 @@ export function AppRoutes() {
     <ErrorBoundary title="Unable to render this page">
       <Suspense fallback={<RouteLoadingSkeleton />}>
         <Routes>
-          <Route path="/" element={<LandingPage />} />
+          <Route path="/" element={<HomePage />} />
           <Route path="/pricing" element={<PricingPage />} />
           <Route path="/contact" element={<ContactPage />} />
           <Route path="/terms" element={<TermsPage />} />
