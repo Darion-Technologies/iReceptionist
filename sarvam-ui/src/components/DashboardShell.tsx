@@ -127,7 +127,7 @@ export function DashboardShell({
   const navigationGroups = [...new Set(navItems.map((item) => item.group ?? 'Workspace'))];
   const linkedWorkspace = clientId || authMe?.user?.default_client_id;
   const showPlatformLink = roleLabel === 'Client Portal' && authMe?.authenticated && authMe.user?.global_role === 'superadmin';
-  const shortcutClass = 'flex min-h-11 items-center gap-2.5 rounded-lg px-2.5 text-sm text-tx-secondary hover:bg-portal-bg hover:text-tx';
+  const shortcutClass = 'flex min-h-11 items-center gap-2.5 rounded-lg px-2.5 text-sm text-tx-secondary hover:bg-sf-secondary hover:text-tx';
 
   const sidebarBody = (
     <div className="flex h-full min-h-0 flex-col border-r border-portal-border bg-white">
@@ -162,8 +162,8 @@ export function DashboardShell({
                       onSelectNav(item.id);
                     }}
                     className={`flex min-h-11 w-full cursor-pointer items-center gap-2.5 rounded-lg border px-2.5 py-2 text-left text-sm ${
-                      active ? 'border-sr-indigo-200 bg-sr-indigo-100 font-semibold text-sr-indigo-900'
-                        : 'border-transparent text-tx-secondary hover:bg-portal-bg hover:text-tx'
+                      active ? 'border-st bg-sf-tertiary font-semibold text-tx'
+                        : 'border-transparent text-tx-secondary hover:bg-sf-secondary hover:text-tx'
                     }`}
                   >
                     <span aria-hidden="true" className="shrink-0">
