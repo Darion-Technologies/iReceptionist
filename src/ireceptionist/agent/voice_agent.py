@@ -288,12 +288,18 @@ def _parse_sip_phone(raw: Any) -> str:
         return ""
     sip_match = re.search(r"(?:sip:|tel:)?(\+?\d{7,15})(?:@|$|>|;)", text)
     candidate = sip_match.group(1) if sip_match else text
-    return format_e164(candidate, default_country_code="91")
+    try:
+        return format_e164(candidate, default_country_code="91")
+    except ValueError:
+        return ""
 
 
 def _extract_caller_phone(
     ctx: agents.JobContext, job_meta: dict[str, Any] | None = None
 ) -> str:
+    if (job_meta or {}).get("source") == "web_demo":
+        # Browser identities and room suffixes are random, even when entirely numeric.
+        return ""
     for participant in ctx.room.remote_participants.values():
         attrs = getattr(participant, "attributes", {}) or {}
         for key in (

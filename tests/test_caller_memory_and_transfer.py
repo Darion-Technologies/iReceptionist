@@ -43,6 +43,13 @@ def _tool_by_name(tools: list, name: str):
     return next(t for t in tools if getattr(t, "__name__", "") == name or getattr(getattr(t, "info", None), "name", "") == name)
 
 
+def test_browser_ids_are_not_caller_numbers():
+    participant = SimpleNamespace(identity="web-a1b23c", attributes={})
+    room = SimpleNamespace(name="demo-realty-12345678", remote_participants={"web": participant})
+    assert _extract_caller_phone(SimpleNamespace(room=room), {"source": "web_demo"}) == ""
+    assert _parse_sip_phone("web-a1b23c") == ""
+
+
 def test_parse_and_extract_caller_phone():
     assert _parse_sip_phone("<sip:+917702856454@sip.plivo.com>") == "+917702856454"
     assert _parse_sip_phone("7702856454") == "+917702856454"
