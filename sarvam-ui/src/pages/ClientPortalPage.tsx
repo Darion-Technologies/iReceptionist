@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { DashboardNavItem, DashboardShell } from '../components/DashboardShell';
+import { AlertBanner, calendarAlert, usageAlert, WorkspaceNotifications, type WorkspaceAlert } from '../components/portal/WorkspaceAlerts';
 import { ClientBillingPanel } from '../components/portal/ClientBillingPanel';
 import { ClientCalendarPanel } from '../components/portal/ClientCalendarPanel';
 import { ClientCallsPanel } from '../components/portal/ClientCallsPanel';
@@ -1123,6 +1124,11 @@ export function ClientPortalPage() {
   const searchable = ['schedule', 'leads', 'calls'].includes(activeNav);
   const sectionTitle = navItems.find((n) => n.id === activeNav)?.label ?? terms.visitNoun;
 
+  const planAlert = usageSummary?.client_id === clientId ? usageAlert(usageSummary) : null;
+  const alerts: WorkspaceAlert[] = [];
+  if (planAlert) alerts.push(planAlert);
+  if (liveSlots?.google_sync?.error) alerts.push(calendarAlert);
+
   return (
     <DashboardShell
       roleLabel="Client Portal"
@@ -1137,6 +1143,7 @@ export function ClientPortalPage() {
       onSearchChange={searchable ? setSearchQuery : undefined}
       searchPlaceholder={searchPlaceholder}
       workspaces={data.all_clients}
+      notifications={<WorkspaceNotifications key={clientId} alerts={alerts} onSelect={setActiveNav} />}
       actions={
         activeNav === 'schedule' ? (
           <>
@@ -1152,29 +1159,8 @@ export function ClientPortalPage() {
         ) : undefined
       }
     >
-      {usageSummary && usageSummary.usage.quota_alert !== 'ok' && (
-        <div
-          className={`rounded-xl border px-4 py-2.5 text-xs flex items-center justify-between ${
-            usageSummary.usage.quota_alert === 'failover_cap_reached'
-              ? 'border-red-200 bg-red-50 text-red-900'
-              : 'border-amber-200 bg-amber-50 text-amber-900'
-          }`}
-        >
-          <span>
-            {usageSummary.usage.quota_alert === 'failover_cap_reached'
-              ? `Monthly voice quota reached (${usageSummary.usage.voice_minutes_used}/${usageSummary.subscription.included_voice_minutes} mins). New calls transfer directly to your RM failover phone.`
-              : usageSummary.usage.quota_alert === 'overage_active'
-              ? `Included voice/message allowance reached (${usageSummary.usage.voice_minutes_used}/${usageSummary.subscription.included_voice_minutes} mins). Auto-overage is active (₹${usageSummary.usage.overage_inr.toFixed(2)} accrued).`
-              : `Approaching monthly quota: ${usageSummary.usage.minutes_pct}% of voice minutes used.`}
-          </span>
-          <button
-            type="button"
-            onClick={() => setActiveNav('usage')}
-            className="font-semibold underline cursor-pointer shrink-0 ml-3"
-          >
-            Review Plan
-          </button>
-        </div>
+      {planAlert && (
+        <AlertBanner alert={planAlert} onSelect={activeNav === 'usage' ? undefined : () => setActiveNav('usage')} />
       )}
 
       {loadError && (

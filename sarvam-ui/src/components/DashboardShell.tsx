@@ -26,6 +26,7 @@ interface DashboardShellProps {
   searchQuery?: string;
   onSearchChange?: (q: string) => void;
   searchPlaceholder?: string;
+  notifications?: React.ReactNode;
   actions?: React.ReactNode;
   children: React.ReactNode;
 }
@@ -135,6 +136,7 @@ export function DashboardShell({
   searchQuery,
   onSearchChange,
   searchPlaceholder = 'Search callers, phone, bookings...',
+  notifications,
   actions,
   children,
 }: DashboardShellProps) {
@@ -335,8 +337,8 @@ export function DashboardShell({
       {/* Main Column */}
       <div className="flex-1 min-w-0 flex flex-col">
         {/* Top Command Bar */}
-        <header className={`sticky top-0 z-20 border-b border-portal-border bg-white ${onSearchChange ? '' : 'lg:hidden'}`}>
-          <div className="min-h-14 py-1 px-4 md:px-6 flex flex-wrap items-center justify-between gap-2">
+        <header className={`sticky top-0 z-20 border-b border-portal-border bg-white ${onSearchChange || notifications ? '' : 'lg:hidden'}`}>
+          <div className="relative min-h-14 py-1 px-4 md:px-6 flex items-center justify-between gap-2">
             <div className="flex items-center gap-3 min-w-0">
               <button
                 ref={navButtonRef}
@@ -351,20 +353,20 @@ export function DashboardShell({
                   <path d="M4 6h16M4 12h16M4 18h16" />
                 </svg>
               </button>
-              <p className="truncate text-sm font-semibold lg:hidden">{workspaceName}</p>
+              <p className="truncate text-sm font-semibold md:max-w-[16vw] lg:hidden">{workspaceName}</p>
             </div>
 
-            <div className="flex flex-wrap items-center justify-end gap-2">
+            <div className="flex shrink-0 items-center justify-end gap-2">
               {onSearchChange && (
                 <>
-                  <div className="relative hidden md:block">
+                  <div className="absolute left-1/2 hidden w-[min(45%,30rem)] -translate-x-1/2 md:block">
                     <input
                       type="search"
                       value={searchQuery ?? ''}
                       onChange={(e) => onSearchChange(e.target.value)}
                       placeholder={searchPlaceholder}
                       aria-label="Search workspace"
-                      className="h-10 w-56 lg:w-64 rounded-lg border border-form-control bg-white pl-8 pr-3 text-sm text-tx placeholder:text-tx-tertiary focus:outline-none focus:border-sr-indigo-500 focus:bg-white transition-colors"
+                      className="h-10 w-full rounded-lg border border-form-control bg-white pl-8 pr-3 text-sm text-tx placeholder:text-tx-tertiary focus:outline-none focus:border-sr-indigo-500 focus:bg-white transition-colors"
                     />
                     <svg
                       width="13"
@@ -395,6 +397,7 @@ export function DashboardShell({
                   </button>
                 </>
               )}
+              {notifications}
             </div>
           </div>
 

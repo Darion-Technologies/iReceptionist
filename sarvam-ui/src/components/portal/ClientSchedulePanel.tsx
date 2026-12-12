@@ -1,3 +1,4 @@
+import { AlertBanner, calendarAlert } from './WorkspaceAlerts';
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
 import { ErrorBanner } from '../ui/StateViews';
@@ -340,7 +341,7 @@ export function ClientSchedulePanel({
               <ErrorBanner message="We couldn’t load calendar availability." onRetry={onRetrySlots} />
             ) : (
               <>
-                {slotsForDay.google_sync.error && <p role="status" className="rounded-lg bg-amber-50 p-3 text-sm text-amber-950">Google Calendar couldn’t be checked. These times reflect workspace bookings only.</p>}
+                {slotsForDay.google_sync.error && <AlertBanner alert={calendarAlert} />}
                 {openSlots.length > 0 ? (
                   <>
                     <p className="text-sm text-tx-secondary">Choose a time to start a booking.</p>
