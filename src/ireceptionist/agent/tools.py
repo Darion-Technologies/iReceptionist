@@ -72,6 +72,30 @@ async def _tool_filler(
         yield
 
 
+def _coerce_optional_int(value: int | str | None) -> int | None:
+    """Handle LLMs passing string 'null', empty string, or numeric strings for optional int args."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    cleaned = value.strip().lower().replace(",", "")
+    if cleaned in {"", "null", "none", "n/a", "na", "unknown"}:
+        return None
+    try:
+        return int(float(cleaned))
+    except ValueError:
+        return None
+
+
+def _coerce_bool(value: bool | str | None) -> bool:
+    """Handle LLMs passing 'true'/'false' strings for boolean tool args."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in {"true", "1", "yes"}
+    return bool(value)
+
+
 def evaluate_qualification(
     *,
     config: ClientConfig,
@@ -169,13 +193,13 @@ class ReceptionistToolset:
             ctx: RunContext,
             caller_name: str,
             caller_phone: str,
-            budget_min_inr: int | None = None,
-            budget_max_inr: int | None = None,
+            budget_min_inr: int | str | None = None,
+            budget_max_inr: int | str | None = None,
             preferred_locations: list[str] | None = None,
             asset_category: str = "",
             acquisition_timeline: str = "",
             notes: str = "",
-            whatsapp_brochure_opt_in: bool = False,
+            whatsapp_brochure_opt_in: bool | str = False,
         ) -> str:
             """Record or update prospect qualification details in the CRM/database.
 
@@ -191,6 +215,10 @@ class ReceptionistToolset:
                 whatsapp_brochure_opt_in: True only if the caller explicitly agreed to receive
                     this business's brochure on WhatsApp at the recorded phone number.
             """
+            parsed_min = _coerce_optional_int(budget_min_inr)
+            parsed_max = _coerce_optional_int(budget_max_inr)
+            brochure_opt_in = _coerce_bool(whatsapp_brochure_opt_in)
+            clean_timeline = "" if is_placeholder_value(acquisition_timeline) else acquisition_timeline.strip()
             locations = preferred_locations or []
             raw_phone = "" if is_placeholder_value(caller_phone) else caller_phone.strip()
             raw_name = "" if is_placeholder_value(caller_name) else caller_name.strip()
@@ -203,10 +231,10 @@ class ReceptionistToolset:
 
             status, eval_reason = evaluate_qualification(
                 config=config,
-                budget_max_inr=budget_max_inr,
-                budget_min_inr=budget_min_inr,
+                budget_max_inr=parsed_max,
+                budget_min_inr=parsed_min,
                 preferred_locations=locations,
-                acquisition_timeline=acquisition_timeline,
+                acquisition_timeline=clean_timeline,
             )
             combined_notes = f"{eval_reason} {notes}".strip()
 
@@ -214,17 +242,17 @@ class ReceptionistToolset:
                 client_id=config.client_id,
                 caller_name=name,
                 caller_phone=phone,
-                budget_min_inr=budget_min_inr,
-                budget_max_inr=budget_max_inr,
+                budget_min_inr=parsed_min,
+                budget_max_inr=parsed_max,
                 preferred_locations=locations,
                 asset_category=asset_category,
-                acquisition_timeline=acquisition_timeline,
+                acquisition_timeline=clean_timeline,
                 qualification_status=status,
                 qualification_notes=combined_notes,
                 call_session_id=state.call_session_id,
             )
             state.last_lead_id = lead.id
-            state.brochure_lead_id = lead.id if whatsapp_brochure_opt_in else None
+            state.brochure_lead_id = lead.id if brochure_opt_in else None
 
             return json.dumps(
                 {

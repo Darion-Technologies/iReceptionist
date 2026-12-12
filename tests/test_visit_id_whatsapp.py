@@ -115,3 +115,17 @@ async def test_brochure_without_booking_uses_no_visit_booked():
     msg = d.sent_messages[0]["message"]
     assert "No visit booked" in msg
     assert "https://example.com/default.pdf" in msg
+
+
+def test_tool_arg_coercion_handles_llm_string_literals():
+    from ireceptionist.agent.tools import _coerce_bool, _coerce_optional_int
+
+    assert _coerce_optional_int("null") is None
+    assert _coerce_optional_int("None") is None
+    assert _coerce_optional_int("") is None
+    assert _coerce_optional_int("5000000") == 5000000
+    assert _coerce_optional_int("50,00,000") == 5000000
+    assert _coerce_optional_int(8500000) == 8500000
+    assert _coerce_bool("true") is True
+    assert _coerce_bool("false") is False
+    assert _coerce_bool(True) is True
