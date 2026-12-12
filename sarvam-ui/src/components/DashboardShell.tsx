@@ -1,7 +1,7 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
-import { apiFetch } from '../lib/api';
+import { apiFetch, type ClientDashboardResponse } from '../lib/api';
 import { BrandWordmark, NavMenuIcon } from './SarvamPrimitives';
 import { ErrorBoundary } from './ui/ErrorBoundary';
 
@@ -22,12 +22,104 @@ interface DashboardShellProps {
   navItems: DashboardNavItem[];
   activeNavId: string;
   onSelectNav: (id: string) => void;
-  workspaceSwitcher?: React.ReactNode;
+  workspaces?: ClientDashboardResponse['all_clients'];
   searchQuery?: string;
   onSearchChange?: (q: string) => void;
   searchPlaceholder?: string;
   actions?: React.ReactNode;
   children: React.ReactNode;
+}
+
+function WorkspaceSwitcher({ workspaces, currentId, onSelect }: {
+  workspaces: ClientDashboardResponse['all_clients'];
+  currentId: string;
+  onSelect: (id: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState('');
+  const container = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const current = workspaces.find((workspace) => workspace.client_id === currentId);
+  const search = query.trim().toLowerCase();
+  const matches = workspaces.filter(({ name, city, client_id }) =>
+    [name, city, client_id].some((value) => value?.toLowerCase().includes(search))
+  );
+
+  useEffect(() => {
+    if (!open) return;
+    const closeOutside = (event: PointerEvent) => {
+      if (!container.current?.contains(event.target as Node)) setOpen(false);
+    };
+    document.addEventListener('pointerdown', closeOutside);
+    return () => document.removeEventListener('pointerdown', closeOutside);
+  }, [open]);
+
+  return (
+    <div
+      ref={container}
+      className="mt-3"
+      onBlur={(event) => {
+        if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) setOpen(false);
+      }}
+      onKeyDown={(event) => {
+        if (!open || event.key !== 'Escape') return;
+        event.stopPropagation();
+        setOpen(false);
+        trigger.current?.focus();
+      }}
+    >
+      <button
+        ref={trigger}
+        type="button"
+        aria-expanded={open}
+        onClick={() => {
+          setQuery('');
+          setOpen(!open);
+        }}
+        className="flex w-full items-center gap-2 rounded-lg border border-st bg-sf-secondary p-2.5 text-left hover:bg-sf-tertiary"
+      >
+        <span className="min-w-0 flex-1">
+          <span className="block text-xs text-tx-secondary">Switch workspace</span>
+          <span className="block wrap-anywhere text-sm font-semibold">{current?.name || currentId}</span>
+          {current?.city && <span className="block wrap-anywhere text-xs text-tx-secondary">{current.city}</span>}
+        </span>
+        <span aria-hidden="true" className={`size-2 shrink-0 border-r-2 border-b-2 ${open ? 'rotate-225' : 'rotate-45'}`} />
+      </button>
+      {open && (
+        <div className="mt-2">
+          <input
+            autoFocus
+            type="search"
+            aria-label="Search workspaces by name, city or ID"
+            placeholder="Name, city or ID"
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            className="app-field"
+          />
+          <ul aria-label="Workspaces" className="mt-2 space-y-1">
+            {matches.map(({ client_id, name, city }) => (
+              <li key={client_id}>
+                <button
+                  type="button"
+                  aria-current={client_id === currentId ? 'true' : undefined}
+                  onClick={() => {
+                    setOpen(false);
+                    if (client_id === currentId) trigger.current?.focus();
+                    else onSelect(client_id);
+                  }}
+                  className="w-full rounded-lg px-2 py-2 text-left wrap-anywhere hover:bg-sf-secondary aria-current:bg-sf-tertiary"
+                >
+                  <span className="block text-sm font-medium">{client_id === currentId && '✓ '}{name}</span>
+                  <span className="block text-xs text-tx-secondary">{[city, client_id].filter(Boolean).join(' · ')}</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+          {!matches.length && <p role="status" className="py-2 text-sm">No matching workspaces.</p>}
+        </div>
+      )}
+    </div>
+  );
 }
 
 export function DashboardShell({
@@ -39,7 +131,7 @@ export function DashboardShell({
   navItems,
   activeNavId,
   onSelectNav,
-  workspaceSwitcher,
+  workspaces,
   searchQuery,
   onSearchChange,
   searchPlaceholder = 'Search callers, phone, bookings...',
@@ -135,9 +227,24 @@ export function DashboardShell({
         <Link to="/" className="site-nav-link" aria-label="iReceptionist home">
           <BrandWordmark />
         </Link>
-        <p className="mt-2 break-words font-semibold">{workspaceName}</p>
-        {workspaceSub && <p className="mt-1 break-words text-sm text-tx-secondary">{workspaceSub}</p>}
-        {workspaceSwitcher && <div className="mt-3">{workspaceSwitcher}</div>}
+        {workspaces && workspaces.length > 1 && clientId ? (
+          <WorkspaceSwitcher
+            key={clientId}
+            workspaces={workspaces}
+            currentId={clientId}
+            onSelect={(id) => {
+              setMobileSidebarOpen(false);
+              setMobileSearchOpen(false);
+              navigate(`/client/${encodeURIComponent(id)}`);
+              sectionRef.current?.focus();
+            }}
+          />
+        ) : (
+          <>
+            <p className="mt-2 break-words font-semibold">{workspaceName}</p>
+            {workspaceSub && <p className="mt-1 break-words text-sm text-tx-secondary">{workspaceSub}</p>}
+          </>
+        )}
       </div>
 
       <nav className="flex-1 space-y-4 p-3 lg:space-y-2 lg:py-2" aria-label={`${roleLabel} sections`}>

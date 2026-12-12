@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { Link, useParams, useSearchParams } from 'react-router-dom';
 import { DashboardNavItem, DashboardShell } from '../components/DashboardShell';
 import { ClientBillingPanel } from '../components/portal/ClientBillingPanel';
 import { ClientCalendarPanel } from '../components/portal/ClientCalendarPanel';
@@ -62,7 +62,6 @@ const clientSections = ['schedule', 'recovery', 'knowledge', 'leads', 'calls', '
 
 export function ClientPortalPage() {
   const { clientId = '' } = useParams();
-  const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const { authMe } = useAuth();
 
@@ -1137,22 +1136,7 @@ export function ClientPortalPage() {
       searchQuery={searchQuery}
       onSearchChange={searchable ? setSearchQuery : undefined}
       searchPlaceholder={searchPlaceholder}
-      workspaceSwitcher={
-        data.all_clients.length > 1 ? (
-          <select
-            aria-label="Switch client tenant"
-            value={clientId}
-            onChange={(e) => navigate(`/client/${e.target.value}`)}
-            className="w-full h-8 px-2.5 rounded-lg border border-portal-border-strong bg-white text-xs text-tx cursor-pointer focus:outline-none focus:border-sr-indigo-500"
-          >
-            {data.all_clients.map((c) => (
-              <option key={c.client_id} value={c.client_id}>
-                {c.name} ({c.client_id})
-              </option>
-            ))}
-          </select>
-        ) : undefined
-      }
+      workspaces={data.all_clients}
       actions={
         activeNav === 'schedule' ? (
           <>
