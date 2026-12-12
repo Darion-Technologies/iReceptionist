@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DashboardShell } from '../../DashboardShell';
+import { ClientCallsPanel } from "../ClientCallsPanel";
 import { ClientSchedulePanel, isBookableSlot } from '../ClientSchedulePanel';
 import { RecoveryAndBiPanel } from '../RecoveryAndBiPanel';
 import { OrgSecurityPanel } from '../OrgSecurityPanel';
@@ -474,4 +475,26 @@ describe('Portal Phase 14-21 Panels', () => {
       expect(screen.getByText('INV-SRV-09')).toBeInTheDocument();
     });
   });
+});
+
+it('shows live caller needs and suppresses erased details', () => {
+  const call = {
+    id: '1', client_id: 'demo', room_name: 'test', caller_number: '123', called_did: '',
+    telephony_provider: 'web', status: 'active', started_at: '2026-01-01T00:00:00Z',
+    metadata: { discovery: { language: 'te-IN', missing: ['budget'],
+      details: {location: {status: 'confirmed', value: 'Mokila'}} } },
+  };
+  const panel = (caller_number: string) => (
+    <MemoryRouter><ClientCallsPanel clientId="demo" timezone="Asia/Kolkata" calls={[call]}
+      allCalls={[{...call, caller_number}]} loading={false} unavailable={false}
+      selectedCallId="1" transcriptEntries={[]} transcriptStatus="ready" busy={false}
+      onSelectCall={vi.fn()} onRetryTranscript={vi.fn()} onReportIssue={vi.fn()} onDeleteCall={vi.fn()} />
+    </MemoryRouter>
+  );
+  const { rerender } = render(panel('123'));
+  fireEvent.click(screen.getByText(/Caller needs · Telugu/));
+  expect(screen.getByText('Mokila')).toBeTruthy();
+  expect(screen.getByText(/Open questions · budget/)).toBeTruthy();
+  rerender(panel('ERASED'));
+  expect(screen.queryByText('Mokila')).toBeNull();
 });

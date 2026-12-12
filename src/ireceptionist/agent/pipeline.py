@@ -103,7 +103,7 @@ def _build_groq_instance(model: str, api_key: str) -> groq.LLM:
     kwargs: dict[str, Any] = {
         "model": model,
         "temperature": 0.6,
-        "max_completion_tokens": 160,
+        "max_completion_tokens": 512,
         "max_retries": 0,
     }
     if model.startswith("openai/gpt-oss"):
@@ -140,7 +140,7 @@ def build_llm(profile: VoicePipelineProfile, settings: AppSettings) -> Any:
             base_url="https://api.sarvam.ai/v1",
             api_key=settings.sarvam_api_key,
             temperature=0.65,
-            max_completion_tokens=110,
+            max_completion_tokens=512,
             max_retries=0,
         )
 
@@ -157,7 +157,7 @@ def build_llm(profile: VoicePipelineProfile, settings: AppSettings) -> Any:
         kwargs = {
             "model": profile.llm_model or settings.openai_model,
             "temperature": 0.6,
-            "max_completion_tokens": 160,
+            "max_completion_tokens": 512,
         }
         if settings.openai_api_key:
             kwargs["api_key"] = settings.openai_api_key
@@ -180,7 +180,7 @@ def build_llm_with_fallback(profile: VoicePipelineProfile, settings: AppSettings
             openai.LLM(
                 model=settings.openai_model,
                 temperature=0.6,
-                max_completion_tokens=160,
+                max_completion_tokens=512,
                 api_key=settings.openai_api_key,
             )
         )

@@ -1785,7 +1785,7 @@ class CallStorage:
             ):
                 for cid in call_ids:
                     cur.execute(
-                        "UPDATE call_sessions SET caller_number = 'ERASED', metadata = metadata - 'call_summary' - 'summary_source' WHERE id = %s::uuid",
+                        "UPDATE call_sessions SET caller_number = 'ERASED', metadata = metadata - 'discovery' - 'call_summary' - 'summary_source' WHERE id = %s::uuid",
                         (cid,),
                     )
                     cur.execute(
@@ -1810,7 +1810,7 @@ class CallStorage:
             with self._sqlite_conn() as conn:
                 for cid in call_ids:
                     conn.execute(
-                        "UPDATE call_sessions SET caller_number = 'ERASED', metadata = json_remove(metadata, '$.call_summary', '$.summary_source') WHERE id = ?",
+                        "UPDATE call_sessions SET caller_number = 'ERASED', metadata = json_remove(metadata, '$.discovery', '$.call_summary', '$.summary_source') WHERE id = ?",
                         (cid,),
                     )
                     cur = conn.execute(
@@ -1837,6 +1837,7 @@ class CallStorage:
             for cid in call_set:
                 if cid in self._sessions:
                     self._sessions[cid].caller_number = "ERASED"
+                    self._sessions[cid].metadata.pop("discovery", None)
                     self._sessions[cid].metadata.pop("call_summary", None)
                     self._sessions[cid].metadata.pop("summary_source", None)
             for entry in self._transcripts:

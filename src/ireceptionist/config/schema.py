@@ -36,6 +36,8 @@ class VoicePipelineProfile(BaseModel):
 
 
 class QualificationRules(BaseModel):
+    priorities: list[str] = Field(default_factory=list, max_length=12)
+    extra_questions: list[str] = Field(default_factory=list, max_length=12)
     min_budget_inr: int = Field(default=0, ge=0)
     currency_display: str = "INR (Lakhs / Crores)"
     target_localities: list[str] = Field(default_factory=list)

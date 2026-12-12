@@ -63,6 +63,7 @@ export function ClientCallsPanel({
   const reader = useRef<HTMLHeadingElement>(null);
   const selected = allCalls.find((call) => call.id === selectedCallId);
   const live = selected?.status === 'active';
+  const discovery = selected?.caller_number === 'ERASED' ? undefined : selected?.metadata?.discovery;
   const summary = selected?.caller_number !== 'ERASED' && !live ? selected?.metadata?.call_summary : null;
   const timeline = useRef<HTMLOListElement>(null);
   const followLatest = useRef(true);
@@ -150,6 +151,31 @@ export function ClientCallsPanel({
             {selected && <p className="mt-1 wrap-break-word text-sm text-tx-secondary">{callerLabel(selected)} · {formatSlotTime(selected.started_at, timezone)}</p>}
           </header>
           <div className="space-y-4 p-4">
+            {discovery && (
+              <details className="rounded-lg border border-portal-border bg-portal-surface p-3 text-sm">
+                <summary className="cursor-pointer font-medium">
+                  Caller needs · {({'te-IN': 'Telugu', 'hi-IN': 'Hindi', 'en-IN': 'English'} as Record<string, string>)[discovery.language] || discovery.language}
+                  {!discovery.incomplete && discovery.score !== undefined && ` · ${discovery.band} ${discovery.score}/100`}
+                  <span className="ml-2 font-normal text-tx-secondary">{discovery.missing.length} open</span>
+                </summary>
+                <dl className="mt-3 grid grid-cols-[minmax(0,2fr)_minmax(0,3fr)] gap-2 wrap-anywhere">
+                  {Object.entries(discovery.details).map(([field, detail]) => (
+                    <div key={field} className="contents">
+                      <dt className="capitalize text-tx-secondary">{field.replaceAll('_', ' ')}</dt>
+                      <dd>{detail.value.replaceAll('_', ' ')} {detail.status !== 'confirmed' && `(${detail.status})`}</dd>
+                    </div>
+                  ))}
+                </dl>
+                {discovery.missing.length > 0 && (
+                  <p className="mt-3 border-t border-portal-border pt-2 text-tx-secondary wrap-anywhere">
+                    Open questions · {discovery.missing.join(', ').replaceAll('_', ' ')}
+                  </p>
+                )}
+                {discovery.incomplete ? <p className="mt-2">Some details may be missing. Check the transcript.</p> :
+                  discovery.score === undefined && ('purchase_intent' in discovery.details || discovery.missing.includes('purchase_intent')) &&
+                    <p className="mt-2">Lead not yet scored</p>}
+              </details>
+            )}
             {summary && (
               <section aria-label="Call summary" className="rounded-lg border border-portal-border bg-portal-surface p-4">
                 <h3 className="font-semibold">{selected?.metadata?.summary_source === 'ai' ? 'AI call summary' : 'Call highlights'}</h3>

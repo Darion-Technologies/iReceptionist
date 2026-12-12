@@ -18,6 +18,7 @@ from livekit.agents import RunContext, function_tool
 
 from ireceptionist.api.auth_routes import create_visit_manage_token
 from ireceptionist.api.billing_routes import meter_booking_notifications
+from ireceptionist.config.discovery import GOODBYE, local
 from ireceptionist.config.loader import format_inr_lakhs
 from ireceptionist.config.schema import ClientConfig
 from ireceptionist.integrations import (
@@ -49,6 +50,11 @@ class CallContextState:
     room_name: str = ""
     sip_participant_identity: str = ""
     preferred_language: str = ""
+    locked_language: str = ""
+    capture_incomplete: bool = False
+    facts: dict[str, dict[str, str]] = field(default_factory=dict)
+    recorded_lead_id: str | None = None
+    lead_notes: str = ""
     brochure_sent_in_call: bool = False
     pending_bg_tasks: list[asyncio.Task[Any]] = field(default_factory=list)
 
@@ -276,6 +282,13 @@ class ReceptionistToolset:
                 if state.call_session_id:
                     storage.update_call_caller_number(state.call_session_id, phone)
 
+            previous = storage.get_lead(state.recorded_lead_id) if state.recorded_lead_id else None
+            if previous:
+                parsed_min = previous.budget_min_inr if parsed_min is None else parsed_min
+                parsed_max = previous.budget_max_inr if parsed_max is None else parsed_max
+                clean_timeline = clean_timeline or previous.acquisition_timeline
+                locations = locations or previous.preferred_locations
+                asset_category = asset_category or previous.asset_category
             status, eval_reason = evaluate_qualification(
                 config=config,
                 budget_max_inr=parsed_max,
@@ -283,21 +296,25 @@ class ReceptionistToolset:
                 preferred_locations=locations,
                 acquisition_timeline=clean_timeline,
             )
-            combined_notes = f"{eval_reason} {notes}".strip()
+            state.lead_notes = notes.strip() or state.lead_notes
+            combined_notes = f"{eval_reason} {state.lead_notes}".strip()
 
-            lead = storage.save_lead(
-                client_id=config.client_id,
-                caller_name=name,
-                caller_phone=phone,
-                budget_min_inr=parsed_min,
-                budget_max_inr=parsed_max,
-                preferred_locations=locations,
-                asset_category=asset_category,
-                acquisition_timeline=clean_timeline,
-                qualification_status=status,
-                qualification_notes=combined_notes,
-                call_session_id=state.call_session_id,
-            )
+            fields = {
+                "caller_name": name,
+                "caller_phone": phone,
+                "budget_min_inr": parsed_min,
+                "budget_max_inr": parsed_max,
+                "preferred_locations": locations,
+                "asset_category": asset_category,
+                "acquisition_timeline": clean_timeline,
+                "qualification_status": status,
+                "qualification_notes": combined_notes,
+            }
+            lead = (storage.update_lead_details(previous.id, **fields) if previous else
+                    storage.save_lead(client_id=config.client_id, call_session_id=state.call_session_id, **fields))
+            if lead is None:
+                return json.dumps({"error": "lead unavailable"})
+            state.recorded_lead_id = lead.id
             state.last_lead_id = lead.id
             state.brochure_lead_id = lead.id if brochure_opt_in else None
 
@@ -328,7 +345,7 @@ class ReceptionistToolset:
                     }
                 )
 
-            async with _tool_filler(ctx, _CALENDAR_CHECK_FILLERS):
+            async with _tool_filler(ctx, local(state.preferred_language, _CALENDAR_CHECK_FILLERS, ("ఒక్క క్షణం అండీ, చూస్తున్నాను.",), ("एक क्षण दीजिए जी, जाँच रही हूँ।",))):
                 slots = await asyncio.to_thread(
                     calendar.get_available_slots,
                     target_date=parsed_date,
@@ -456,7 +473,7 @@ class ReceptionistToolset:
             final_status = "confirmed"
             cal_start = start_dt
             try:
-                async with _tool_filler(ctx, _BOOKING_FILLERS):
+                async with _tool_filler(ctx, local(state.preferred_language, _BOOKING_FILLERS, ("ఒక్క క్షణం అండీ, చూస్తున్నాను.",), ("एक क्षण दीजिए जी, जाँच रही हूँ।",))):
                     cal_result = await asyncio.to_thread(
                         calendar.book_site_visit,
                         project_name=project_name,
@@ -847,7 +864,7 @@ class ReceptionistToolset:
                 session = getattr(ctx, "session", None)
                 if session is not None:
                     session.say(
-                        f"Certainly, I am connecting you to {config.agency.failover_agent_name} now. Please hold for a moment.",
+                        local(state.preferred_language, f"Certainly, I am connecting you to {config.agency.failover_agent_name} now. Please hold for a moment.", "ఒక్క క్షణం అండీ, మా ప్రతినిధితో కలుపుతున్నాను.", "कृपया रुकिए जी, आपको हमारे प्रतिनिधि से जोड़ रही हूँ।"),
                         allow_interruptions=False,
                     )
                     if hasattr(ctx, "wait_for_playout"):
@@ -1042,7 +1059,7 @@ class ReceptionistToolset:
                             farewell_message.strip()
                             or f"Thanks for calling {config.agency.name}. Have a great day, bye!"
                         )
-                        session.say(goodbye, allow_interruptions=False)
+                        session.say(local(state.preferred_language, goodbye, *GOODBYE), allow_interruptions=False)
                     session.shutdown(drain=True)
 
         tools: list[Any] = [
@@ -1108,6 +1125,8 @@ class ReceptionistToolset:
                 Args:
                     language_code: Target BCP-47 Indian language code ("en-IN", "te-IN", or "hi-IN").
                 """
+                if state.locked_language and language_code != state.locked_language:
+                    return json.dumps({"error": "stay in " + state.locked_language})
                 state.preferred_language = language_code
                 if state.call_session_id:
                     _fire_background(
@@ -1117,6 +1136,9 @@ class ReceptionistToolset:
                             {"preferred_language": language_code},
                         )
                     )
+                if config.voice_pipeline.tts_provider in ("cartesia", "elevenlabs"):
+                    tts.update_options(language=language_code.split("-")[0])
+                    return json.dumps({"language_code": language_code})
                 if getattr(tts, "is_cloned_voice", False):
                     tts.update_options(
                         target_language_code=language_code,

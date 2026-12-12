@@ -39,6 +39,8 @@ export interface ClientConfig {
     allow_interruptions: boolean;
   };
   qualification: {
+    priorities?: string[];
+    extra_questions?: string[];
     min_budget_inr: number;
     currency_display: string;
     target_localities: string[];
@@ -108,7 +110,16 @@ export interface CallSessionRecord {
   status: string;
   started_at: string;
   ended_at?: string | null;
-  metadata?: { call_summary?: string; summary_source?: 'ai' | 'activity' };
+  metadata?: {
+    discovery?: {
+      incomplete?: boolean;
+      language: string;
+      details: Record<string, {status: string; value: string}>;
+      missing: string[];
+      score?: number;
+      band?: string;
+    };
+    call_summary?: string; summary_source?: 'ai' | 'activity' };
 }
 
 export interface TranscriptEntry {

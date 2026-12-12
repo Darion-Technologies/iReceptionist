@@ -14,6 +14,10 @@ interface Props {
   onWsRmNameChange: (v: string) => void;
   wsRmPhone: string;
   onWsRmPhoneChange: (v: string) => void;
+  wsPriorities: string;
+  onWsPrioritiesChange: (value: string) => void;
+  wsExtraQuestions: string;
+  onWsExtraQuestionsChange: (value: string) => void;
   wsLocalitiesCsv: string;
   onWsLocalitiesCsvChange: (v: string) => void;
   cfgSaving: boolean;
@@ -39,6 +43,10 @@ export function ClientInventoryPanel({
   onWsRmNameChange,
   wsRmPhone,
   onWsRmPhoneChange,
+  wsPriorities,
+  onWsPrioritiesChange,
+  wsExtraQuestions,
+  onWsExtraQuestionsChange,
   wsLocalitiesCsv,
   onWsLocalitiesCsvChange,
   cfgSaving,
@@ -137,6 +145,18 @@ export function ClientInventoryPanel({
               className="w-full h-8 px-2.5 rounded-lg border border-portal-border-strong"
             />
           </div>
+          <label className="block text-tx-secondary">
+            Discovery priorities (up to 12, comma-separated)
+            <input value={wsPriorities} onChange={e => onWsPrioritiesChange(e.target.value)}
+              placeholder="location, budget, timeline" maxLength={360}
+              className="mt-1 w-full h-8 px-2.5 rounded-lg border border-portal-border-strong" />
+          </label>
+          <label className="block text-tx-secondary">
+            Additional details to ask about (up to 12, comma-separated)
+            <input value={wsExtraQuestions} onChange={e => onWsExtraQuestionsChange(e.target.value)}
+              placeholder="commute, parking" maxLength={360}
+              className="mt-1 w-full h-8 px-2.5 rounded-lg border border-portal-border-strong" />
+          </label>
         </div>
       </form>
 

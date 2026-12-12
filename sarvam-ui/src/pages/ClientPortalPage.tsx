@@ -209,6 +209,8 @@ export function ClientPortalPage() {
   const [wsRmName, setWsRmName] = useState('');
   const [wsRmPhone, setWsRmPhone] = useState('');
   const [wsMinBudget, setWsMinBudget] = useState(0);
+  const [wsPriorities, setWsPriorities] = useState('');
+  const [wsExtraQuestions, setWsExtraQuestions] = useState('');
   const [wsLocalitiesCsv, setWsLocalitiesCsv] = useState('');
   const [cfgSaving, setCfgSaving] = useState(false);
 
@@ -312,6 +314,8 @@ export function ClientPortalPage() {
       setWsRmName(res.client.agency.failover_agent_name);
       setWsRmPhone(res.client.agency.failover_agent_phone);
       setWsMinBudget(res.client.qualification.min_budget_inr);
+      setWsPriorities((res.client.qualification.priorities ?? []).join(', '));
+      setWsExtraQuestions((res.client.qualification.extra_questions ?? []).join(', '));
       setWsLocalitiesCsv(res.client.qualification.target_localities.join(', '));
       setCalId(res.client.integrations.google_calendar_id || 'primary');
       setCalCredsFile(res.client.integrations.google_credentials_file || '');
@@ -812,6 +816,8 @@ export function ClientPortalPage() {
         qualification: {
           ...data.client.qualification,
           min_budget_inr: Number(wsMinBudget) || 0,
+          priorities: wsPriorities.split(',').map(value => value.trim()).filter(Boolean),
+          extra_questions: wsExtraQuestions.split(',').map(value => value.trim()).filter(Boolean),
           target_localities: wsLocalitiesCsv
             .split(',')
             .map((s) => s.trim())
@@ -1317,6 +1323,10 @@ export function ClientPortalPage() {
           onWsRmNameChange={setWsRmName}
           wsRmPhone={wsRmPhone}
           onWsRmPhoneChange={setWsRmPhone}
+          wsPriorities={wsPriorities}
+          onWsPrioritiesChange={setWsPriorities}
+          wsExtraQuestions={wsExtraQuestions}
+          onWsExtraQuestionsChange={setWsExtraQuestions}
           wsLocalitiesCsv={wsLocalitiesCsv}
           onWsLocalitiesCsvChange={setWsLocalitiesCsv}
           cfgSaving={cfgSaving}

@@ -14,6 +14,7 @@ import psycopg
 import yaml
 from psycopg.rows import dict_row
 
+from ireceptionist.config.discovery import discovery_prompt
 from ireceptionist.config.schema import ClientConfig
 from ireceptionist.integrations.pg_pool import pg_connection
 
@@ -434,22 +435,6 @@ def build_agent_instructions(
     role_label, slot_label, qual_label, inventory_rule = vertical_context.get(
         config.vertical, vertical_context["real_estate"]
     )
-    telugu_vocab = (
-        "flats, plots, villas, budget, lakhs, crores, site visit, phone number"
-        if config.vertical == "real_estate"
-        else "appointment, consultation, doctor, slot, fees, location, phone number"
-    )
-    te_example = (
-        "తప్పకుండా అండీ, తెలుగులోనే మాట్లాడదాం. చెప్పండి, నేను మీకు ఎలా సహాయం చేయగలను అండీ?"
-        if config.vertical == "real_estate"
-        else "తప్పకుండా అండీ, తెలుగులోనే మాట్లాడదాం. మీకు ఏ రోజు appointment కావాలో చెప్పగలరా అండీ?"
-    )
-    hi_example = (
-        "जी बिल्कुल, हम हिंदी में बात कर सकते हैं। बताइए, मैं आपकी क्या मदद कर सकती हूँ जी?"
-        if config.vertical == "real_estate"
-        else "जी बिल्कुल, बताइए किस दिन का appointment आपके लिए ठीक रहेगा जी?"
-    )
-
     caller_lines: list[str] = []
     if call_direction == "outbound":
         ob = outbound_context or {}
@@ -543,7 +528,7 @@ POLITE, DISCIPLINED HUMAN RECEPTIONIST RULES:
 - NEVER read booking UUIDs, reference codes, or database IDs aloud — only confirm the project name, date, and time cleanly.
 - Sound like a composed front-desk professional: respectful, patient, unhurried, and concise. Use natural contractions ("I'll", "we've", "that's") cleanly.
 - If the caller gives only a short filler or acknowledgment ("yeah", "yes", "okay", "hmm", "wait"), respond very briefly ("Yes, please go ahead." / "Sure, I'm listening.") — never start a monologue.
-- Answer strictly what the caller just asked. NEVER volunteer unrequested sales pitches, project descriptions, or landmark views, and NEVER repeat details you already mentioned earlier in the call.
+- Answer first, then ask one relevant discovery question when appropriate. NEVER volunteer unrequested sales pitches, project descriptions, or landmark views, and NEVER repeat details you already mentioned earlier in the call.
 - NEVER push or repeatedly ask to schedule a site visit unless the caller expresses interest in visiting or asks what their next step is.
 - When the caller asks about {slot_label}, calmly suggest 2 convenient options ("Would Saturday morning around 11 work, or Monday afternoon?") without lecturing.
 - NEVER use AI filler or fake flattery ("Great question!", "Awesome!", "Absolutely!", "That makes complete sense!", "Great taste!", "I'd love to help you take the next step", "virtual assistant", "AI"). Use courteous, grounded phrasing ("Of course", "Sure, I can check that", "Understood", "Right away").
@@ -552,12 +537,13 @@ POLITE, DISCIPLINED HUMAN RECEPTIONIST RULES:
 - Ask at most ONE polite follow-up question per turn, and only when needed.
 
 LANGUAGE & INDIAN ACCENT FLUENCY:
-- Default: courteous, articulate Indian English — calm, educated {config.agency.city} front-desk tone ("Of course, let me check that for you.", "Which timing works better for you?").
-- If caller speaks or asks for Telugu or Hindi, call `switch_language` (`te-IN` / `hi-IN` / `en-IN`) immediately and continue with the same calm, polite demeanor:
-  - **Telugu**: Always address the caller with full respect using "మీరు", "అండీ", and "గారు" (never bare first names, never "నువ్వు", or textbook words like "హస్తాంతరణ", "సంప్రదించండి", "క్రోరులు"). Keep sentences short and polite, mixing everyday English words naturally ({telugu_vocab}). Example: "{te_example}" For preferred number: "మీరు ఇప్పుడు call చేస్తున్న number కే confirmation పంపించమంటారా అండీ, లేక వేరే number ఏదైనా ఇస్తారా?"
-  - **Hindi**: Always address the caller with full respect using "आप" and "जी" (never bare first names or stiff Sanskritized Hindi). Keep sentences short and polite, mixing everyday English words naturally ({telugu_vocab}). Example: "{hi_example}" For preferred number: "क्या मैं इसी number पर WhatsApp confirmation भेज दूँ जी, या कोई और number prefer करेंगे?"
-- Keep brand/place names in English letters; never use Romanized diacritics.
-
+- Use ONLY the current turn language. If unclear start in {config.voice_pipeline.tts_language}.
+- Never mix languages, even for numbers, dates, prices, fillers or tool results. Translate all examples.
+- Use native script, including phonetic names. Telugu uses మీరు and అండీ. Hindi uses आप and जी.
+- Use natural native words instead of phonetic English sales terms. For a spending limit ask
+  “మీరు ఎంత వరకు ఖర్చు చేయాలనుకుంటున్నారు అండీ?” or “आप कितनी राशि तक खर्च करना चाहेंगे जी?”.
+- Only use switch_language when the caller clearly requests a change. Names and acknowledgements do not switch language.
+{discovery_prompt(config)}
 AGENCY:
 - Hours: Weekdays {config.agency.operating_hours.weekdays}, Weekends {config.agency.operating_hours.weekends}
 - Senior escalation contact: {config.agency.failover_agent_name} ({config.agency.failover_agent_phone})
@@ -583,6 +569,6 @@ TOOLS & GUARDRAILS:
 - Use `transfer_call_to_human` ONLY when truly necessary and you cannot handle the request yourself (caller insists on a live manager, price/discount negotiation, legal/contract dispute, or unresolved issue after 2 attempts). Never transfer for standard pricing, availability, FAQs, booking checks, or {slot_label} scheduling. If live transfer is unavailable or outside operating hours, use `request_human_callback` for {config.agency.failover_agent_name}.
 - When the caller says goodbye or clearly finishes the conversation (for example "bye", "okay thanks, that's all", "talk later", "ఉంటానండీ"), close warmly and gracefully (never abruptly like "సరే, సరే") and call `end_call` in the same turn so the call hangs up cleanly:
   - English: "It was lovely speaking with you — take care and have a wonderful day, bye!"
-  - Telugu: "చాలా సంతోషం అండీ, మీకు ఏ అవసరం ఉన్నా మళ్ళీ call చేయండి — take care, bye అండీ!"
-  - Hindi: "आपसे बात करके बहुत अच्छा लगा जी, कोई भी जरूरत हो तो call कीजिएगा — take care, bye जी!"
+  - Telugu: "చాలా సంతోషం అండీ, మళ్లీ కలుద్దాం!"
+  - Hindi: "आपसे बात करके बहुत अच्छा लगा जी। फिर मिलेंगे!"
 """
