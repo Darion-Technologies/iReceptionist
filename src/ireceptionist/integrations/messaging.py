@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import logging
 import re
 import socket
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
-from urllib.parse import urlparse
 
 import httpx
 
@@ -39,29 +39,37 @@ def _get_shared_http_client(timeout: float) -> httpx.AsyncClient:
     return client
 
 
-def validate_outbound_webhook_url(url: str) -> str:
-    """Validate an outbound tenant webhook URL against SSRF targets."""
-    raw = (url or "").strip()
-    if not raw:
-        return ""
-    parsed = urlparse(raw)
-    if parsed.scheme.lower() != "https":
+def _resolve_outbound_webhook(url: str) -> tuple[httpx.URL, str]:
+    try:
+        target = httpx.URL(url)
+    except httpx.InvalidURL as exc:
+        raise ValueError("Invalid notification webhook URL.") from exc
+    if target.scheme != "https":
         raise ValueError("Notification webhook URL must use https://.")
-    host = (parsed.hostname or "").strip().lower()
-    if not host or host in _BLOCKED_WEBHOOK_HOSTS or host.endswith((".local", ".internal")):
+    host = target.raw_host.decode("ascii")
+    domain = host.rstrip(".")
+    if (
+        not domain
+        or domain in _BLOCKED_WEBHOOK_HOSTS
+        or domain.endswith((".local", ".internal"))
+        or target.userinfo
+        or "%" in host
+    ):
         raise ValueError("Notification webhook URL host is not permitted.")
     try:
         ip_obj = ipaddress.ip_address(host)
         ips = [ip_obj]
     except ValueError:
         try:
-            addr_info = socket.getaddrinfo(host, parsed.port or 443, type=socket.SOCK_STREAM)
+            addr_info = socket.getaddrinfo(host, target.port or 443, type=socket.SOCK_STREAM)
             ips = [ipaddress.ip_address(item[4][0]) for item in addr_info]
-        except OSError:
-            ips = []
+        except OSError as exc:
+            raise ValueError("Notification webhook host could not be resolved.") from exc
+    if not ips:
+        raise ValueError("Notification webhook host could not be resolved.")
     for ip_val in ips:
         if (
-            ip_val.is_private
+            not ip_val.is_global
             or ip_val.is_loopback
             or ip_val.is_link_local
             or ip_val.is_multicast
@@ -69,7 +77,30 @@ def validate_outbound_webhook_url(url: str) -> str:
             or ip_val.is_unspecified
         ):
             raise ValueError("Notification webhook URL cannot target private or internal IP addresses.")
+    return target, str(ips[0])
+
+
+def validate_outbound_webhook_url(url: str) -> str:
+    raw = (url or "").strip()
+    if raw:
+        _resolve_outbound_webhook(raw)
     return raw
+
+
+async def post_outbound_webhook(url: str, *, timeout: float, payload: dict[str, Any]) -> httpx.Response:
+    target, address = await asyncio.to_thread(_resolve_outbound_webhook, url.strip())
+    # Connect to the checked IP while verifying TLS and routing HTTP for the original host.
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=False, trust_env=False) as client:
+        request = client.build_request(
+            "POST",
+            target.copy_with(host=address),
+            headers={"Host": target.netloc.decode("ascii")},
+            extensions={"sni_hostname": target.raw_host.decode("ascii").rstrip(".")},
+            json=payload,
+        )
+        response = await client.send(request, stream=True)
+        await response.aclose()
+        return response
 
 
 def visit_reference(booking_id: str) -> str:
@@ -823,28 +854,27 @@ class MessagingDispatcher:
                 )
 
         if webhook_url:
-            safe_webhook_url = validate_outbound_webhook_url(webhook_url)
-            async with httpx.AsyncClient(timeout=self._timeout, follow_redirects=False) as client:
-                resp = await client.post(
-                    safe_webhook_url,
-                    json={
-                        "event": (
-                            "site_visit.confirmed" if is_confirmed else "site_visit.pending_confirmation"
-                        ),
-                        "visit_id": visit_id,
-                        "booking_id": booking_id,
-                        "confirmation_status": confirmation_status,
-                        "agency_name": agency_name,
-                        "project_name": project_name,
-                        "visit_time": visit_time_display,
-                        "prospect_name": prospect_name,
-                        "prospect_phone": prospect_phone,
-                        "agent_name": agent_name,
-                        "agent_phone": agent_phone,
-                        "calendar_link": calendar_link,
-                    },
-                )
-                resp.raise_for_status()
+            resp = await post_outbound_webhook(
+                webhook_url,
+                timeout=self._timeout,
+                payload={
+                    "event": (
+                        "site_visit.confirmed" if is_confirmed else "site_visit.pending_confirmation"
+                    ),
+                    "visit_id": visit_id,
+                    "booking_id": booking_id,
+                    "confirmation_status": confirmation_status,
+                    "agency_name": agency_name,
+                    "project_name": project_name,
+                    "visit_time": visit_time_display,
+                    "prospect_name": prospect_name,
+                    "prospect_phone": prospect_phone,
+                    "agent_name": agent_name,
+                    "agent_phone": agent_phone,
+                    "calendar_link": calendar_link,
+                },
+            )
+            resp.raise_for_status()
             report.results.append(
                 DispatchResult(
                     channel="webhook",

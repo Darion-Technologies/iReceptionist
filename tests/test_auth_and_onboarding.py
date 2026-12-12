@@ -189,11 +189,12 @@ def test_team_invite_google_sso_and_session_revocation(
     start = sso_client.get("/api/v1/auth/google/start?mode=json").json()
     state = parse_qs(urlparse(start["auth_url"]).query)["state"][0]
 
-    async def fake_login_exchange(**_: object) -> dict[str, str]:
+    async def fake_login_exchange(**_: object) -> dict[str, str | bool]:
         return {
             "email": "newfounder@gmail.com",
             "name": "Aditi Verma",
             "sub": "google-sub-9988",
+            "email_verified": True,
         }
 
     import sys

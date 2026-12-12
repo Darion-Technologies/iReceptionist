@@ -302,6 +302,8 @@ export interface AuthUser {
   email: string;
   full_name: string;
   phone: string;
+  has_password?: boolean;
+  google_connected?: boolean;
   phone_verified?: boolean;
   email_verified?: boolean;
   global_role: 'superadmin' | 'user';

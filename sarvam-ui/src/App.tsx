@@ -30,7 +30,7 @@ const AgentBuilderPage = lazy(() =>
   import('./pages/AgentBuilderPage').then((m) => ({ default: m.AgentBuilderPage }))
 );
 const AccountPage = lazy(() =>
-  import('./pages/AuthPages').then((m) => ({ default: m.AccountPage }))
+  import('./pages/AccountSettingsPage').then((m) => ({ default: m.AccountPage }))
 );
 const ForgotPasswordPage = lazy(() =>
   import('./pages/AuthPages').then((m) => ({ default: m.ForgotPasswordPage }))

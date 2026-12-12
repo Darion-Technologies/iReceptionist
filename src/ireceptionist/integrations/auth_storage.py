@@ -253,6 +253,7 @@ class AuthStorage:
         self._reset_tokens: dict[str, dict[str, Any]] = {}
         self._verification_tokens: dict[str, dict[str, Any]] = {}
         self._mobile_otps: dict[str, list[dict[str, Any]]] = {}
+        self._mobile_otp_lock = threading.Lock()
         self._branches: list[BranchRecord] = []
         self._departments: list[DepartmentRecord] = []
         self._audit_logs: list[SecurityAuditRecord] = []
@@ -504,62 +505,62 @@ class AuthStorage:
                 return self._row_to_user(r, is_sqlite=True) if r else None
         return self._users.get(user_id)
 
-    def link_google_sub(self, user_id: str, google_sub: str) -> None:
+    def link_google_sub(self, user_id: str, google_sub: str) -> bool:
         if not google_sub:
-            return
+            return False
         if self.is_postgres_enabled:
             with pg_connection(self._database_url, tenant_id="*") as conn, conn.cursor() as cur:
-                cur.execute("UPDATE users SET google_sub = %s WHERE id = %s::uuid", (google_sub, user_id))
+                cur.execute(
+                    "UPDATE users SET google_sub = %s WHERE id = %s::uuid AND google_sub IS NULL",
+                    (google_sub, user_id),
+                )
+                linked = cur.rowcount == 1
                 conn.commit()
             self._invalidate_session_cache(user_id=user_id)
-            return
+            return linked
         if self.is_sqlite_enabled:
             with self._sqlite_conn() as conn:
-                conn.execute("UPDATE users SET google_sub = ? WHERE id = ?", (google_sub, user_id))
+                linked = conn.execute(
+                    "UPDATE users SET google_sub = ? WHERE id = ? AND google_sub IS NULL",
+                    (google_sub, user_id),
+                ).rowcount == 1
                 conn.commit()
             self._invalidate_session_cache(user_id=user_id)
-            return
-        if user_id in self._users:
-            self._users[user_id].google_sub = google_sub
+            return linked
+        user = self._users.get(user_id)
+        if user is None or user.google_sub is not None:
+            return False
+        user.google_sub = google_sub
         self._invalidate_session_cache(user_id=user_id)
+        return True
 
-    def update_user_profile(
-        self, user_id: str, *, full_name: str | None = None, phone: str | None = None
-    ) -> UserRecord | None:
-        user = self.get_user_by_id(user_id)
-        if user is None:
-            return None
-        new_name = full_name.strip() if full_name is not None else user.full_name
-        new_phone = phone.strip() if phone is not None else user.phone
+    def update_user_profile(self, user_id: str, *, full_name: str | None = None) -> UserRecord | None:
+        if full_name is None:
+            return self.get_user_by_id(user_id)
+        new_name = full_name.strip()
         if self.is_postgres_enabled:
             with (
-                pg_connection(
-                    self._database_url,
-                    row_factory=dict_row,
-                    tenant_id="*",
-                ) as conn,
+                pg_connection(self._database_url, row_factory=dict_row, tenant_id="*") as conn,
                 conn.cursor() as cur,
             ):
                 cur.execute(
-                    "UPDATE users SET full_name = %s, phone = %s WHERE id = %s::uuid RETURNING *",
-                    (new_name, new_phone, user_id),
+                    "UPDATE users SET full_name = %s WHERE id = %s::uuid RETURNING *",
+                    (new_name, user_id),
                 )
-                r = cur.fetchone()
+                row = cur.fetchone()
                 conn.commit()
-                self._invalidate_session_cache(user_id=user_id)
-                return self._row_to_user(r) if r else None
+            self._invalidate_session_cache(user_id=user_id)
+            return self._row_to_user(row) if row else None
         if self.is_sqlite_enabled:
             with self._sqlite_conn() as conn:
-                conn.execute(
-                    "UPDATE users SET full_name = ?, phone = ? WHERE id = ?",
-                    (new_name, new_phone, user_id),
-                )
+                conn.execute("UPDATE users SET full_name = ? WHERE id = ?", (new_name, user_id))
                 conn.commit()
             self._invalidate_session_cache(user_id=user_id)
             return self.get_user_by_id(user_id)
-        user.full_name = new_name
-        user.phone = new_phone
-        self._invalidate_session_cache(user_id=user_id)
+        user = self.get_user_by_id(user_id)
+        if user is not None:
+            user.full_name = new_name
+            self._invalidate_session_cache(user_id=user_id)
         return user
 
     def update_password(self, user_id: str, new_password: str) -> bool:
@@ -583,7 +584,7 @@ class AuthStorage:
         return False
 
     def upsert_membership(
-        self, *, user_id: str, client_id: str, role: ClientRole
+        self, *, user_id: str, client_id: str, role: ClientRole, preserve_existing_role: bool = False
     ) -> MembershipRecord:
         now = datetime.now(UTC)
         if self.is_postgres_enabled:
@@ -599,10 +600,11 @@ class AuthStorage:
                     """
                     INSERT INTO client_memberships (user_id, client_id, role)
                     VALUES (%s::uuid, %s, %s)
-                    ON CONFLICT (user_id, client_id) DO UPDATE SET role = EXCLUDED.role
+                    ON CONFLICT (user_id, client_id) DO UPDATE SET role =
+                        CASE WHEN %s THEN client_memberships.role ELSE EXCLUDED.role END
                     RETURNING *
                     """,
-                    (user_id, client_id, role),
+                    (user_id, client_id, role, preserve_existing_role),
                 )
                 r = cur.fetchone()
                 conn.commit()
@@ -615,9 +617,10 @@ class AuthStorage:
                     """
                     INSERT INTO client_memberships (id, user_id, client_id, role, created_at)
                     VALUES (?, ?, ?, ?, ?)
-                    ON CONFLICT(user_id, client_id) DO UPDATE SET role = excluded.role
+                    ON CONFLICT(user_id, client_id) DO UPDATE SET role =
+                        CASE WHEN ? THEN client_memberships.role ELSE excluded.role END
                     """,
-                    (mid, user_id, client_id, role, now.isoformat()),
+                    (mid, user_id, client_id, role, now.isoformat(), preserve_existing_role),
                 )
                 conn.commit()
                 r = conn.execute(
@@ -628,8 +631,9 @@ class AuthStorage:
                 return self._row_to_membership(r, is_sqlite=True)
         for m in self._memberships:
             if m.user_id == user_id and m.client_id == client_id:
-                m.role = role
-                self._invalidate_session_cache(user_id=user_id)
+                if not preserve_existing_role:
+                    m.role = role
+                    self._invalidate_session_cache(user_id=user_id)
                 return m
         rec = MembershipRecord(id=str(uuid4()), user_id=user_id, client_id=client_id, role=role, created_at=now)
         self._memberships.append(rec)
@@ -1326,8 +1330,8 @@ class AuthStorage:
         if self.is_postgres_enabled:
             with pg_connection(self._database_url, tenant_id="*") as conn, conn.cursor() as cur:
                 cur.execute(
-                    "UPDATE users SET phone = %s WHERE id = %s::uuid",
-                    (clean_phone, user_id),
+                    "SELECT id FROM users WHERE id = %s::uuid FOR UPDATE",
+                    (user_id,),
                 )
                 cur.execute(
                     """
@@ -1339,7 +1343,7 @@ class AuthStorage:
                 conn.commit()
         elif self.is_sqlite_enabled:
             with self._sqlite_conn() as conn:
-                conn.execute("UPDATE users SET phone = ? WHERE id = ?", (clean_phone, user_id))
+                conn.execute("BEGIN IMMEDIATE")
                 conn.execute(
                     """
                     INSERT INTO mobile_verification_otps (id, user_id, phone, otp_hash, attempts, expires_at, created_at)
@@ -1349,18 +1353,17 @@ class AuthStorage:
                 )
                 conn.commit()
         else:
-            if user_id in self._users:
-                self._users[user_id].phone = clean_phone
-            self._mobile_otps.setdefault(user_id, []).append(
-                {
-                    "id": otp_id,
-                    "phone": clean_phone,
-                    "otp_hash": otp_hash,
-                    "attempts": 0,
-                    "expires_at": expires_at,
-                    "verified_at": None,
-                }
-            )
+            with self._mobile_otp_lock:
+                self._mobile_otps.setdefault(user_id, []).append(
+                    {
+                        "id": otp_id,
+                        "phone": clean_phone,
+                        "otp_hash": otp_hash,
+                        "attempts": 0,
+                        "expires_at": expires_at,
+                        "verified_at": None,
+                    }
+                )
         return raw_otp
 
     def verify_mobile_otp(
@@ -1369,8 +1372,9 @@ class AuthStorage:
         otp: str,
         *,
         max_attempts: int = 5,
+        expected_phone: str | None = None,
     ) -> UserRecord | None:
-        """Verify the latest unexpired SMS OTP challenge and set `phone_verified_at`."""
+        """Consume the latest challenge and commit its phone and verification timestamp together."""
         user = self.get_user_by_id(user_id)
         if user is None:
             return None
@@ -1384,16 +1388,23 @@ class AuthStorage:
                 pg_connection(self._database_url, row_factory=dict_row, tenant_id="*") as conn,
                 conn.cursor() as cur,
             ):
+                cur.execute("SELECT id FROM users WHERE id = %s::uuid FOR UPDATE", (user_id,))
                 cur.execute(
                     """
                     SELECT * FROM mobile_verification_otps
-                    WHERE user_id = %s::uuid AND verified_at IS NULL
-                    ORDER BY created_at DESC LIMIT 1
+                    WHERE user_id = %s::uuid
+                    ORDER BY created_at DESC, id DESC LIMIT 1
                     """,
                     (user_id,),
                 )
                 row = cur.fetchone()
-                if not row or _parse_dt(row["expires_at"]) <= now or int(row["attempts"]) >= max_attempts:
+                if (
+                    not row
+                    or row["verified_at"] is not None
+                    or _parse_dt(row["expires_at"]) <= datetime.now(UTC)
+                    or int(row["attempts"]) >= max_attempts
+                    or (expected_phone is not None and row["phone"] != expected_phone)
+                ):
                     return None
                 expected_hash = _hash_session_token(f"{user_id}:{row['phone']}:{cleaned_otp}")
                 if not hmac.compare_digest(expected_hash, str(row["otp_hash"])):
@@ -1418,15 +1429,22 @@ class AuthStorage:
 
         if self.is_sqlite_enabled:
             with self._sqlite_conn() as conn:
+                conn.execute("BEGIN IMMEDIATE")
                 row = conn.execute(
                     """
                     SELECT * FROM mobile_verification_otps
-                    WHERE user_id = ? AND verified_at IS NULL
-                    ORDER BY created_at DESC LIMIT 1
+                    WHERE user_id = ?
+                    ORDER BY created_at DESC, rowid DESC LIMIT 1
                     """,
                     (user_id,),
                 ).fetchone()
-                if not row or _parse_dt(row["expires_at"]) <= now or int(row["attempts"]) >= max_attempts:
+                if (
+                    not row
+                    or row["verified_at"] is not None
+                    or _parse_dt(row["expires_at"]) <= datetime.now(UTC)
+                    or int(row["attempts"]) >= max_attempts
+                    or (expected_phone is not None and row["phone"] != expected_phone)
+                ):
                     return None
                 expected_hash = _hash_session_token(f"{user_id}:{row['phone']}:{cleaned_otp}")
                 if not hmac.compare_digest(expected_hash, str(row["otp_hash"])):
@@ -1448,19 +1466,25 @@ class AuthStorage:
             self._invalidate_session_cache(user_id=user_id)
             return self.get_user_by_id(user_id)
 
-        challenges = [c for c in self._mobile_otps.get(user_id, []) if c["verified_at"] is None]
-        if not challenges:
-            return None
-        latest = challenges[-1]
-        if latest["expires_at"] <= now or latest["attempts"] >= max_attempts:
-            return None
-        expected_hash = _hash_session_token(f"{user_id}:{latest['phone']}:{cleaned_otp}")
-        if not hmac.compare_digest(expected_hash, str(latest["otp_hash"])):
-            latest["attempts"] += 1
-            return None
-        latest["verified_at"] = now
-        user.phone = str(latest["phone"])
-        user.phone_verified_at = now
+        with self._mobile_otp_lock:
+            challenges = self._mobile_otps.get(user_id, [])
+            if not challenges:
+                return None
+            latest = challenges[-1]
+            if (
+                latest["verified_at"] is not None
+                or latest["expires_at"] <= datetime.now(UTC)
+                or latest["attempts"] >= max_attempts
+                or (expected_phone is not None and latest["phone"] != expected_phone)
+            ):
+                return None
+            expected_hash = _hash_session_token(f"{user_id}:{latest['phone']}:{cleaned_otp}")
+            if not hmac.compare_digest(expected_hash, str(latest["otp_hash"])):
+                latest["attempts"] += 1
+                return None
+            latest["verified_at"] = now
+            user.phone = str(latest["phone"])
+            user.phone_verified_at = now
         self._invalidate_session_cache(user_id=user_id)
         return user
 

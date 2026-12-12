@@ -151,6 +151,8 @@ def _serialize_user(user: UserRecord, memberships: list[MembershipRecord]) -> di
         "full_name": user.full_name,
         "phone": user.phone,
         "global_role": user.global_role,
+        "has_password": bool(user.password_hash),
+        "google_connected": bool(user.google_sub),
         "email_verified": user.email_verified_at is not None,
         "email_verified_at": user.email_verified_at.isoformat() if user.email_verified_at else None,
         "phone_verified": user.phone_verified_at is not None,
@@ -255,6 +257,19 @@ def _require_client_admin(client_id: str, settings: SettingsDep, ctx: SessionCon
             status_code=403,
             detail="Only workspace owners or managers can perform this action.",
         )
+
+
+def _require_owner_role_authority(
+    client_id: str, settings: SettingsDep, ctx: SessionContext
+) -> None:
+    if settings.auth_mode.lower() != "enforced":
+        return
+    if ctx.user and (
+        ctx.user.global_role == "superadmin"
+        or any(m.client_id == client_id and m.role == "client_owner" for m in ctx.memberships)
+    ):
+        return
+    raise HTTPException(403, "Only workspace owners can grant or modify owner memberships.")
 
 
 _EPHEMERAL_VISIT_SECRET = secrets.token_hex(32)
@@ -389,6 +404,7 @@ class MobileOtpSendRequest(BaseModel):
 
 class MobileOtpVerifyRequest(BaseModel):
     otp: str = Field(min_length=4, max_length=12)
+    phone: str | None = Field(default=None, max_length=32)
 
 
 class MemberRoleUpdateRequest(BaseModel):
@@ -882,7 +898,8 @@ def verify_mobile_otp_route(
 ) -> dict[str, Any]:
     if ctx.user is None:
         raise HTTPException(status_code=401, detail="Sign in required.")
-    verified_user = auth_store.verify_mobile_otp(ctx.user.id, payload.otp)
+    expected_phone = normalize_and_validate_phone(payload.phone) if payload.phone is not None else None
+    verified_user = auth_store.verify_mobile_otp(ctx.user.id, payload.otp, expected_phone=expected_phone)
     if verified_user is None:
         raise HTTPException(
             status_code=400,
@@ -919,6 +936,10 @@ def update_account(
 ) -> dict[str, Any]:
     if ctx.user is None:
         raise HTTPException(status_code=401, detail="Sign in required to update your profile.")
+    if payload.phone is not None and payload.phone.strip() != ctx.user.phone:
+        raise HTTPException(status_code=422, detail="Verify a new mobile number before changing it.")
+    if payload.full_name is not None and len(payload.full_name.strip()) < 2:
+        raise HTTPException(status_code=422, detail="Enter a name with at least two characters.")
     if payload.new_password:
         if ctx.user.password_hash and not verify_password(
             payload.current_password or "", ctx.user.password_hash
@@ -932,9 +953,7 @@ def update_account(
             user_agent=request.headers.get("User-Agent", ""),
         )
         _set_session_cookie(response, new_token, settings)
-    updated = auth_store.update_user_profile(
-        ctx.user.id, full_name=payload.full_name, phone=payload.phone
-    )
+    updated = auth_store.update_user_profile(ctx.user.id, full_name=payload.full_name)
     assert updated is not None
     return {"user": _serialize_user(updated, ctx.memberships)}
 
@@ -1029,16 +1048,21 @@ def reset_password(
     return {"reset": True}
 
 
+_GOOGLE_SSO_COOKIE = "ireceptionist_google_sso"
+
+
 @router.get("/api/v1/auth/google/start", response_model=None)
 def google_sso_start(
     request: Request,
+    response: Response,
     settings: SettingsDep,
+    ctx: SessionCtxDep,
     mode: str = Query(default="redirect"),
     next_path: str = Query(default="/client/darion_demo_realty"),
 ) -> dict[str, Any] | RedirectResponse:
     safe_next = (
         next_path
-        if next_path.startswith("/") and not next_path.startswith("//")
+        if next_path.startswith("/") and not next_path.startswith("//") and "\\" not in next_path
         else "/client/darion_demo_realty"
     )
     if not is_google_oauth_configured(settings):
@@ -1053,8 +1077,10 @@ def google_sso_start(
 
     redirect_uri = str(request.url_for("google_sso_callback"))
     code_verifier, code_challenge = generate_pkce_pair()
+    nonce = secrets.token_urlsafe(32)
+    session_binding = hashlib.sha256(ctx.raw_token.encode()).hexdigest()
     state = create_signed_state(
-        client_id="_sso",
+        client_id=f"_sso:{session_binding}:{nonce}",
         return_to=safe_next,
         settings=settings,
         pkce_verifier=code_verifier,
@@ -1065,9 +1091,14 @@ def google_sso_start(
         state=state,
         code_challenge=code_challenge,
     )
-    if mode == "json":
-        return {"oauth_configured": True, "auth_url": auth_url}
-    return RedirectResponse(url=auth_url, status_code=302)
+    redirect = RedirectResponse(url=auth_url, status_code=302) if mode != "json" else None
+    cookie_response = response if redirect is None else redirect
+    cookie_response.set_cookie(
+        _GOOGLE_SSO_COOKIE, nonce, max_age=600, httponly=True,
+        secure=settings.app_env.lower() == "production",
+        samesite="lax", path="/api/v1/auth/google",
+    )
+    return {"oauth_configured": True, "auth_url": auth_url} if redirect is None else redirect
 
 
 @router.get("/api/v1/auth/google/callback", name="google_sso_callback")
@@ -1075,6 +1106,7 @@ async def google_sso_callback(
     request: Request,
     settings: SettingsDep,
     auth_store: AuthStorageDep,
+    ctx: SessionCtxDep,
     code: str = Query(default=""),
     state: str = Query(default=""),
     error: str = Query(default=""),
@@ -1084,7 +1116,11 @@ async def google_sso_callback(
         return RedirectResponse(url=f"/login?{qs}", status_code=302)
 
     try:
-        _, return_to, pkce_verifier = verify_signed_state_with_pkce(state, settings)
+        flow, return_to, pkce_verifier = verify_signed_state_with_pkce(state, settings)
+        session_binding = hashlib.sha256(ctx.raw_token.encode()).hexdigest()
+        nonce = request.cookies.get(_GOOGLE_SSO_COOKIE, "")
+        if not nonce or flow != f"_sso:{session_binding}:{nonce}":
+            raise ValueError("Google sign-in session changed. Start again.")
         redirect_uri = str(request.url_for("google_sso_callback"))
         info = await exchange_login_code(
             code=code,
@@ -1097,8 +1133,9 @@ async def google_sso_callback(
         return RedirectResponse(url=f"/login?{qs}", status_code=302)
 
     email = info.get("email", "")
-    if not email:
-        qs = urlencode({"auth_error": "Google account did not share an email address."})
+    google_sub = info.get("sub", "")
+    if not email or not google_sub or not info.get("email_verified"):
+        qs = urlencode({"auth_error": "Google must share a verified email and account identifier."})
         return RedirectResponse(url=f"/login?{qs}", status_code=302)
 
     user = auth_store.get_user_by_email(email)
@@ -1117,16 +1154,22 @@ async def google_sso_callback(
         user = auth_store.create_user(
             email=email,
             full_name=info.get("name") or email.split("@")[0],
-            google_sub=info.get("sub") or None,
+            google_sub=google_sub,
         )
         auth_store.upsert_membership(user_id=user.id, client_id=slug, role="client_owner")
         target = f"/onboarding?client_id={slug}"
     else:
-        if not info.get("email_verified"):
-            qs = urlencode({"auth_error": "Google email must be verified to sign in to an existing account."})
+        if not user.is_active or (user.google_sub and user.google_sub != google_sub):
+            qs = urlencode({"auth_error": "Google sign-in is unavailable for this account."})
             return RedirectResponse(url=f"/login?{qs}", status_code=302)
-        if info.get("sub"):
-            auth_store.link_google_sub(user.id, info["sub"])
+        if user.google_sub is None and (
+            ctx.user is None
+            or ctx.user.id != user.id
+            or user.email_verified_at is None
+            or not auth_store.link_google_sub(user.id, google_sub)
+        ):
+            qs = urlencode({"auth_error": "Sign in with your existing credentials and verify your email before connecting Google."})
+            return RedirectResponse(url=f"/login?{qs}", status_code=302)
         memberships = auth_store.list_memberships_for_user(user.id)
         if return_to not in ("/", "/login", "/signup"):
             target = return_to
@@ -1154,6 +1197,7 @@ async def google_sso_callback(
     )
     resp = RedirectResponse(url=target, status_code=302)
     _set_session_cookie(resp, raw_token, settings)
+    resp.delete_cookie(_GOOGLE_SSO_COOKIE, path="/api/v1/auth/google")
     return resp
 
 
@@ -1182,13 +1226,8 @@ def update_client_member_role(
     target = next((m for m in members if m["id"] == membership_id), None)
     if target is None:
         raise HTTPException(status_code=404, detail="Team membership not found.")
-    if settings.auth_mode.lower() == "enforced" and ctx.user and ctx.user.global_role != "superadmin":
-        caller_role = next((m.role for m in ctx.memberships if m.client_id == client_id), None)
-        if (payload.role == "client_owner" or target["role"] == "client_owner") and caller_role != "client_owner":
-            raise HTTPException(
-                status_code=403,
-                detail="Only workspace owners can grant or modify owner memberships.",
-            )
+    if payload.role == "client_owner" or target["role"] == "client_owner":
+        _require_owner_role_authority(client_id, settings, ctx)
     if (
         target["role"] == "client_owner"
         and payload.role != "client_owner"
@@ -1214,6 +1253,8 @@ def remove_client_member(
     target = next((m for m in members if m["id"] == membership_id), None)
     if target is None:
         raise HTTPException(status_code=404, detail="Team membership not found.")
+    if target["role"] == "client_owner":
+        _require_owner_role_authority(client_id, settings, ctx)
     if target["role"] == "client_owner" and sum(1 for m in members if m["role"] == "client_owner") <= 1:
         raise HTTPException(status_code=409, detail="Cannot remove the last workspace owner.")
     removed = auth_store.remove_member(client_id, membership_id)
@@ -1231,6 +1272,8 @@ def create_team_invite(
     ctx: SessionCtxDep,
 ) -> dict[str, Any]:
     _require_client_admin(client_id, settings, ctx)
+    if payload.role == "client_owner":
+        _require_owner_role_authority(client_id, settings, ctx)
     try:
         load_client_config(client_id, settings.client_configs_dir, database_url=settings.database_url)
     except ClientConfigNotFoundError as exc:
@@ -1239,7 +1282,7 @@ def create_team_invite(
     existing_user = auth_store.get_user_by_email(payload.email)
     if existing_user:
         m = auth_store.upsert_membership(
-            user_id=existing_user.id, client_id=client_id, role=payload.role
+            user_id=existing_user.id, client_id=client_id, role=payload.role, preserve_existing_role=True
         )
         return {
             "mode": "added_existing_user",
@@ -1369,6 +1412,17 @@ async def accept_team_invite(
     ):
         raise HTTPException(status_code=404, detail="Invite link is invalid, revoked, or has expired.")
 
+    if invite.role == "client_owner" and settings.auth_mode.lower() == "enforced":
+        inviter = auth_store.get_user_by_id(invite.invited_by_user_id) if invite.invited_by_user_id else None
+        if not inviter or not inviter.is_active or (
+            inviter.global_role != "superadmin"
+            and not any(
+                m.client_id == invite.client_id and m.role == "client_owner"
+                for m in auth_store.list_memberships_for_user(inviter.id)
+            )
+        ):
+            raise HTTPException(403, "This owner invitation is no longer authorized.")
+
     norm_phone = normalize_and_validate_phone(payload.phone)
     user = auth_store.get_user_by_email(invite.email)
     if user is None:
@@ -1378,7 +1432,6 @@ async def accept_team_invite(
             full_name=payload.full_name,
             phone=norm_phone,
         )
-        auth_store.mark_email_verified(user.id)
     else:
         signed_in_as_invitee = ctx.user is not None and ctx.user.id == user.id
         if not signed_in_as_invitee and (
@@ -1392,7 +1445,7 @@ async def accept_team_invite(
     if not auth_store.mark_invite_accepted(token):
         raise HTTPException(status_code=409, detail="Invite link has already been accepted or revoked.")
     membership = auth_store.upsert_membership(
-        user_id=user.id, client_id=invite.client_id, role=invite.role
+        user_id=user.id, client_id=invite.client_id, role=invite.role, preserve_existing_role=True
     )
     auth_store.log_security_event(
         event_type="team.invite_accepted",

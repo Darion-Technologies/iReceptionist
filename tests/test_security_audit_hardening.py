@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
 import json
 import shutil
+import socket
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -28,6 +32,7 @@ from ireceptionist.api.deps import (
 from ireceptionist.api.rate_limit import get_client_ip
 from ireceptionist.integrations.messaging import (
     MessagingDispatcher,
+    post_outbound_webhook,
     validate_outbound_webhook_url,
 )
 from ireceptionist.settings import AppSettings, get_settings
@@ -183,12 +188,91 @@ def test_client_manager_cannot_promote_to_owner_or_demote_sole_owner(tmp_path: P
     )
     assert demote.status_code == 403
 
+    invite_url = f"/api/v1/clients/{cid}/invites"
+    assert mgr.post(invite_url, json={"email": "mgr@beta.in", "role": "client_owner"}).status_code == 403
+    preserved = mgr.post(invite_url, json={"email": "owner@beta.in", "role": "viewer"})
+    assert preserved.status_code == 201
+    assert preserved.json()["role"] == "client_owner"
+    assert mgr.delete(f"/api/v1/clients/{cid}/members/{owner_mem['id']}").status_code == 403
+
     # Sole owner cannot demote themselves below client_owner
     self_demote = owner.patch(
         f"/api/v1/clients/{cid}/members/{owner_mem['id']}",
         json={"role": "viewer"},
     )
     assert self_demote.status_code == 409
+
+
+def test_google_sso_requires_verified_account_linking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    shutil.copytree("configs/clients", tmp_path / "clients")
+    _clear_caches()
+    settings = _base_settings(tmp_path, google_oauth_client_id="test-id", google_oauth_client_secret="test-secret")
+    app = create_app()
+    app.dependency_overrides[get_settings] = lambda: settings
+    verification_tokens: list[str] = []
+
+    def capture_verification_email(to_email: str, subject: str, message: str, settings: AppSettings) -> None:
+        verification_tokens.append(message.split("token=", 1)[1].strip())
+
+    monkeypatch.setattr("ireceptionist.api.auth_routes._send_auth_email", capture_verification_email)
+    registered = TestClient(app)
+    _signup_verified_owner(registered, email="target@example.org", phone="+919848022203", agency="SSO Realty")
+
+    async def exchange(**_: object) -> dict[str, str | bool]:
+        return {"email": "target@example.org", "sub": "verified-google-id", "email_verified": True}
+
+    monkeypatch.setattr("ireceptionist.api.auth_routes.exchange_login_code", exchange)
+    visitor = TestClient(app)
+    def start(browser: TestClient) -> dict[str, str]:
+        result = browser.get("/api/v1/auth/google/start?mode=json").json()
+        state = parse_qs(urlsplit(result["auth_url"]).query)["state"][0]
+        return {"code": "test", "state": state}
+
+    callback = start(visitor)
+    other_browser = TestClient(app)
+    rejected = other_browser.get("/api/v1/auth/google/callback", params=callback, follow_redirects=False)
+    assert "session+changed" in rejected.headers["location"]
+    rejected = visitor.get("/api/v1/auth/google/callback", params=callback, follow_redirects=False)
+    assert rejected.headers["location"].startswith("/login?auth_error=")
+    assert visitor.get("/api/v1/auth/me").json()["authenticated"] is False
+    assert registered.post("/api/v1/auth/verify-email", json={"token": verification_tokens[0]}).status_code == 200
+    linked = registered.get("/api/v1/auth/google/callback", params=start(registered), follow_redirects=False)
+    assert not linked.headers["location"].startswith("/login?auth_error=")
+    assert registered.get("/api/v1/auth/me").json()["user"]["google_connected"] is True
+    signed_in = visitor.get("/api/v1/auth/google/callback", params=start(visitor), follow_redirects=False)
+    assert not signed_in.headers["location"].startswith("/login?auth_error=")
+    assert visitor.get("/api/v1/auth/me").json()["authenticated"] is True
+
+
+def test_outbound_webhook_uses_checked_address_and_preserves_tls_hostname(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def resolve(*args: Any, **kwargs: Any) -> list[tuple]:
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 8443))]
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        assert request.url.host == "93.184.216.34"
+        assert request.url.port == 8443
+        assert request.headers["host"] == "hooks.example.org:8443"
+        assert request.extensions["sni_hostname"] == "hooks.example.org"
+        return httpx.Response(204)
+
+    client_type = httpx.AsyncClient
+
+    def client(**kwargs: Any) -> httpx.AsyncClient:
+        assert kwargs["trust_env"] is False
+        assert kwargs["follow_redirects"] is False
+        return client_type(transport=httpx.MockTransport(handle), **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    monkeypatch.setattr(httpx, "AsyncClient", client)
+    response = asyncio.run(post_outbound_webhook("https://hooks.example.org:8443/path", timeout=5, payload={}))
+    assert response.status_code == 204
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *args, **kwargs: [])
+    with pytest.raises(ValueError, match="could not be resolved"):
+        asyncio.run(post_outbound_webhook("https://hooks.example.org:8443/path", timeout=5, payload={}))
 
 
 def test_cashfree_webhook_replay_timestamp_and_amount_guard(
@@ -474,6 +558,44 @@ def test_dpdp_and_lead_lookup_work_beyond_100_records(tmp_path: Path) -> None:
     assert erase.status_code == 200
     assert erase.json()["calls_anonymized"] == 1
     assert erase.json()["leads_anonymized"] == 1
+
+
+def test_account_mobile_change_commits_only_latest_verified_number(tmp_path: Path) -> None:
+    shutil.copytree("configs/clients", tmp_path / "clients")
+    _clear_caches()
+    settings = _base_settings(tmp_path, messaging_provider="dry_run", otp_provider="dry_run")
+    app = create_app()
+    app.dependency_overrides[get_settings] = lambda: settings
+    client = TestClient(app)
+    original, first, replacement = "+919848077711", "+919848077712", "+919848077713"
+    _signup_verified_owner(client, email="mobile@theta.in", phone=original, agency="Theta Mobile")
+
+    endpoint = "/api/v1/auth/account"
+    assert client.patch(endpoint, json={"phone": replacement}).status_code == 422
+    # A legacy client may still echo the saved number when updating the name.
+    assert client.patch(endpoint, json={"full_name": "Updated Owner", "phone": original}).status_code == 200
+    send = "/api/v1/auth/mobile/send-otp"
+    verify = "/api/v1/auth/mobile/verify-otp"
+    old_challenge = client.post(send, json={"phone": first})
+    latest_challenge = client.post(send, json={"phone": replacement})
+    assert old_challenge.status_code == latest_challenge.status_code == 200
+    before = client.get("/api/v1/auth/me").json()["user"]
+    assert before["phone"] == original
+    assert before["phone_verified"] is True
+
+    old_code = old_challenge.json()["dev_otp_preview"]
+    new_code = latest_challenge.json()["dev_otp_preview"]
+    assert client.post(verify, json={"phone": first, "otp": old_code}).status_code == 400
+    assert client.patch(endpoint, json={"full_name": "Name While Pending"}).status_code == 200
+    assert client.get("/api/v1/auth/me").json()["user"]["phone"] == original
+
+    confirmed = client.post(verify, json={"phone": replacement, "otp": new_code})
+    assert confirmed.status_code == 200
+    assert confirmed.json()["user"]["phone"] == replacement
+    assert confirmed.json()["user"]["phone_verified"] is True
+    assert confirmed.json()["user"]["full_name"] == "Name While Pending"
+    assert client.post(verify, json={"otp": old_code}).status_code == 400
+    assert client.post(verify, json={"otp": new_code}).status_code == 400
 
 
 def test_password_change_revokes_other_sessions_and_network_hardening(tmp_path: Path) -> None:

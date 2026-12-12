@@ -8,7 +8,6 @@ import time
 from typing import Any, Literal
 from uuid import UUID
 
-import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
@@ -42,7 +41,7 @@ from ireceptionist.integrations.google_oauth import (
 )
 from ireceptionist.integrations.messaging import (
     MessagingDispatcher,
-    validate_outbound_webhook_url,
+    post_outbound_webhook,
 )
 from ireceptionist.integrations.registry import (
     PROVIDER_BY_ID,
@@ -449,22 +448,17 @@ async def test_client_webhook(
     raw_url = (payload.webhook_url or config.integrations.notification_webhook_url or "").strip()
     if not raw_url:
         raise HTTPException(status_code=422, detail="No notification webhook URL configured.")
-    try:
-        safe_url = validate_outbound_webhook_url(raw_url)
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-
     t0 = time.monotonic()
     try:
-        async with httpx.AsyncClient(timeout=5.0, follow_redirects=False) as client:
-            resp = await client.post(
-                safe_url,
-                json={
-                    "event": "ireceptionist.webhook.test",
-                    "client_id": client_id,
-                    "agency_name": config.agency.name,
-                },
-            )
+        resp = await post_outbound_webhook(
+            raw_url,
+            timeout=5.0,
+            payload={
+                "event": "ireceptionist.webhook.test",
+                "client_id": client_id,
+                "agency_name": config.agency.name,
+            },
+        )
         latency_ms = round((time.monotonic() - t0) * 1000, 1)
         return {
             "ok": resp.is_success,
@@ -472,6 +466,8 @@ async def test_client_webhook(
             "latency_ms": latency_ms,
             "detail": f"Webhook endpoint responded with HTTP {resp.status_code}.",
         }
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:  # noqa: BLE001
         latency_ms = round((time.monotonic() - t0) * 1000, 1)
         return {
