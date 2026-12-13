@@ -246,6 +246,25 @@ def _dispatcher_for_billing(settings: AppSettings) -> MessagingDispatcher:
     return MessagingDispatcher.from_settings(settings)
 
 
+async def _send_notice_once(
+    billing: BillingStorage, dispatcher: MessagingDispatcher, client_id: str,
+    key: str, alert_type: str, phone: str, message: str,
+) -> bool:
+    token = billing.reserve_billing_alert(
+        idempotency_key=key, client_id=client_id, alert_type=alert_type, detail=message,
+    )
+    if not token:
+        return False
+    try:
+        result = await dispatcher.send_system_alert(recipient_phone=phone, message=message)
+    except (TimeoutError, httpx.TransportError):
+        billing.reconcile_billing_alert(client_id, key, token, "unknown")
+        return False
+    accepted = bool(result)
+    resolved = billing.reconcile_billing_alert(client_id, key, token, "sent" if accepted else "rejected")
+    return accepted and resolved
+
+
 async def maybe_dispatch_quota_alert(
     client_id: str,
     settings: AppSettings,
@@ -263,37 +282,21 @@ async def maybe_dispatch_quota_alert(
     period_tag = sub["current_period_start"][:10]
     phone = cfg.agency.failover_agent_phone
     dispatcher = _dispatcher_for_billing(settings)
-    emitted: list[str] = []
-
-    if pct >= 100:
-        key = f"quota_100:{client_id}:{period_tag}"
-        if billing.record_billing_alert_once(
-            idempotency_key=key,
-            client_id=client_id,
-            alert_type="quota_100",
-            detail=f"{usage['voice_minutes_used']} / {sub['included_voice_minutes']} mins",
-        ):
-            msg = (
-                f"[{cfg.agency.name}] You have reached 100% of your included monthly voice minutes "
-                f"({usage['voice_minutes_used']}/{sub['included_voice_minutes']} mins)."
-            )
-            await dispatcher.send_system_alert(recipient_phone=phone, message=msg)
-            emitted.append("quota_100")
-    elif pct >= 80:
-        key = f"quota_80:{client_id}:{period_tag}"
-        if billing.record_billing_alert_once(
-            idempotency_key=key,
-            client_id=client_id,
-            alert_type="quota_80",
-            detail=f"{usage['voice_minutes_used']} / {sub['included_voice_minutes']} mins",
-        ):
-            msg = (
-                f"[{cfg.agency.name}] Alert: {usage['minutes_pct']}% of monthly voice minutes used "
-                f"({usage['voice_minutes_used']}/{sub['included_voice_minutes']} mins)."
-            )
-            await dispatcher.send_system_alert(recipient_phone=phone, message=msg)
-            emitted.append("quota_80")
-    return emitted
+    if pct < 80:
+        return []
+    alert_type = "quota_100" if pct >= 100 else "quota_80"
+    headline = (
+        "You have reached 100% of your included monthly voice minutes"
+        if pct >= 100 else f"Alert: {usage['minutes_pct']}% of monthly voice minutes used"
+    )
+    message = (
+        f"[{cfg.agency.name}] {headline} "
+        f"({usage['voice_minutes_used']}/{sub['included_voice_minutes']} mins)."
+    )
+    key = f"{alert_type}:{client_id}:{period_tag}"
+    if await _send_notice_once(billing, dispatcher, client_id, key, alert_type, phone, message):
+        return [alert_type]
+    return []
 
 
 async def execute_billing_sweep(
@@ -328,13 +331,9 @@ async def execute_billing_sweep(
                     continue
                 if next_status:
                     billing.update_subscription(cfg.client_id, status=next_status)  # type: ignore[arg-type]
-                if billing.record_billing_alert_once(
-                    idempotency_key=f"{alert_type}:{inv.id}",
-                    client_id=cfg.client_id,
-                    alert_type=alert_type,
-                    detail=notice,
+                if await _send_notice_once(
+                    billing, dispatcher, cfg.client_id, f"{alert_type}:{inv.id}", alert_type, phone, notice,
                 ):
-                    await dispatcher.send_system_alert(recipient_phone=phone, message=notice)
                     dunning_actions.append(
                         {"client_id": cfg.client_id, "invoice": inv.invoice_number, "stage": alert_type}
                     )

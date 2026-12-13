@@ -111,6 +111,7 @@ export interface CallSessionRecord {
   started_at: string;
   ended_at?: string | null;
   metadata?: {
+    recording_error?: boolean;
     discovery?: {
       incomplete?: boolean;
       language: string;

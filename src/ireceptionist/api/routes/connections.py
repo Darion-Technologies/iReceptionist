@@ -4,6 +4,7 @@ import hmac
 import json
 import logging
 import re
+import shutil
 from datetime import UTC, datetime, timedelta
 from typing import Annotated
 
@@ -41,13 +42,33 @@ def get_connections(tenant: str, settings: SettingsDep, ctx: SessionCtxDep):
     rows = cc.query(
         settings,
         tenant,
-        "SELECT status,count(*) FROM call_delivery WHERE client_id=%s AND revision=%s GROUP BY status",
-        (tenant, rev),
+        """SELECT revision=%s AS current_revision,status,count(*) FROM call_delivery
+        WHERE client_id=%s GROUP BY 1,2""",
+        (rev, tenant),
     )
+    failures = cc.query(
+        settings,
+        tenant,
+        """SELECT count(*) FROM call_sessions
+        WHERE client_id=%s AND metadata->>'recording_error'='true'""",
+        (tenant,),
+    )[0][0]
+    low_disk = False
+    if not settings.recording_bucket:
+        try:
+            directory = settings.recording_directory.absolute()
+            while not directory.exists() and directory.parent != directory:
+                directory = directory.parent
+            low_disk = shutil.disk_usage(directory).free < 1_500_000_000
+        except OSError:
+            low_disk = None
     return {
+        "recording_failures": failures,
+        "low_disk": low_disk,
         "config": c.model_dump(exclude={"token", "inbound_key"}),
         "inbound": bool(c.inbound_key),
-        "counts": dict(rows),
+        "counts": {status: n for current, status, n in rows if current},
+        "previous_counts": {status: n for current, status, n in rows if not current},
         "bucket": bool(settings.recording_bucket),
         "cloud": bool(
             settings.livekit_session_token and settings.livekit_cloud_project
@@ -97,13 +118,22 @@ def update_connections(
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from None
     cc.save_connection(settings, tenant, c)
-    cc.query(
-        settings,
-        tenant,
-        """UPDATE call_audio a SET expires=LEAST(a.expires,c.started_at+%s*interval '1 day')
-      FROM call_sessions c WHERE c.id=a.call_id AND a.client_id=%s""",
-        (c.retention, tenant),
-    )
+    return {"saved": True}
+
+
+class RecordingPreferences(BaseModel):
+    archive: bool
+    retention: int = Field(ge=1, le=365)
+    downloads: bool
+
+
+@router.patch("/clients/{tenant}/call-connections/recording")
+def update_recording(
+    tenant: str, preferences: RecordingPreferences, settings: SettingsDep, ctx: SessionCtxDep
+):
+    _require_client_admin(tenant, settings, ctx)
+    check(settings)
+    cc.save_connection(settings, tenant, recording=preferences)
     return {"saved": True}
 
 

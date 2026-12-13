@@ -68,15 +68,36 @@ def connection(s, tenant):
     return "", Connection()
 
 
-def save_connection(s, tenant, c):
-    rev = uuid4().hex
-    query(
-        s,
-        tenant,
-        """INSERT INTO call_connections VALUES (%s,%s,%s) ON CONFLICT(client_id)
-    DO UPDATE SET revision=excluded.revision,config=excluded.config""",
-        (tenant, rev, encrypt_secret(c.model_dump_json(), key(s))),
-    )
+def delivery_settings(c: Connection):
+    # Sheets interprets mapping order as column order.
+    return c.provider, c.destination, c.token, tuple(c.mapping.items())
+
+
+def save_connection(s, tenant, c: Connection | None = None, *, recording=None):
+    with pg_connection(s.database_url, tenant_id=tenant) as db:
+        # Serialize even the first pair of concurrent saves for this tenant.
+        db.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ("call_connections:" + tenant,))
+        row = db.execute(
+            "SELECT revision,config FROM call_connections WHERE client_id=%s FOR UPDATE",
+            (tenant,),
+        ).fetchone()
+        old = Connection.model_validate_json(decrypt_secret(row[1], key(s))) if row else Connection()
+        if recording is not None:
+            c = old.model_copy(update=recording.model_dump())
+        if c is None:
+            raise ValueError("Missing connection settings")
+        rev = row[0] if row and delivery_settings(old) == delivery_settings(c) else uuid4().hex
+        db.execute(
+            """INSERT INTO call_connections(client_id,revision,config) VALUES (%s,%s,%s)
+            ON CONFLICT(client_id) DO UPDATE SET revision=excluded.revision,config=excluded.config""",
+            (tenant, rev, encrypt_secret(c.model_dump_json(), key(s))),
+        )
+        db.execute(
+            """UPDATE call_audio a SET expires=LEAST(a.expires,c.started_at+%s*interval '1 day')
+            FROM call_sessions c WHERE c.id=a.call_id AND a.client_id=%s AND c.client_id=a.client_id""",
+            (c.retention, tenant),
+        )
+        db.commit()
 
 
 def phone_hash(s, tenant, phone):
@@ -207,20 +228,17 @@ def finish(s, call, report):
             "INSERT INTO audio_import(client_id,call_id,due) VALUES(%s,%s,now()+interval '3 minutes') ON CONFLICT DO NOTHING",
             (tenant, call.id),
         )
-    if (
-        c.archive
-        and call.metadata.get("archive_enabled")
-        and report
-        and report.audio_recording_path
-    ):
-        with Path(report.audio_recording_path).open("rb") as file:
-            archive(
-                s,
-                call,
-                c,
-                file,
-                report.audio_recording_started_at or call.started_at.timestamp(),
-            )
+    if c.archive and call.metadata.get("archive_enabled"):
+        try:
+            if not report or not report.audio_recording_path:
+                raise FileNotFoundError("Recording unavailable")
+            with Path(report.audio_recording_path).open("rb") as file:
+                archive(s, call, c, file, report.audio_recording_started_at or call.started_at.timestamp())
+        except Exception as exc:  # noqa: BLE001 - persist failures from either archive backend
+            log.warning("Recording archive failed for call %s (%s)",call.id,type(exc).__name__)
+            query(s,tenant,"""UPDATE call_sessions SET metadata=metadata || '{"recording_error":true}'::jsonb
+                WHERE client_id=%s AND id=%s AND caller_number IS DISTINCT FROM 'ERASED'""",(tenant,call.id))
+
 
 
 def cloud_recording(s, call):
@@ -282,6 +300,7 @@ def import_recording(settings, call, c):
                 raise ValueError("Recording too large")
             file.write(chunk)
         archive(settings, call, c, file, started)
+    query(settings,call.client_id,"UPDATE call_sessions SET metadata=metadata - 'recording_error' WHERE client_id=%s AND id=%s",(call.client_id,call.id))
     return started
 
 

@@ -494,3 +494,174 @@ def test_pipeline_with_fallback_wraps_sarvam_when_spare_keys_exist() -> None:
     assert solo_tts is solo_primary
     assert not isinstance(build_stt_with_fallback(cfg.voice_pipeline, sarvam_only), lk_stt.FallbackAdapter)
     assert not isinstance(build_llm_with_fallback(cfg.voice_pipeline, sarvam_only), lk_llm.FallbackAdapter)
+
+
+@pytest.fixture(params=["memory", "sqlite"])
+def visit_tools(request, tmp_path):
+    cfg = load_client_config("darion_demo_realty", Path("configs/clients"))
+    storage = CallStorage(sqlite_path=str(tmp_path / "visits.db") if request.param == "sqlite" else "")
+    phone = "+919900112233"
+    session = storage.create_call_session(client_id=cfg.client_id, room_name="book-first", caller_number=phone)
+    state = CallContextState(call_session_id=session.id, caller_phone=phone)
+    calendar = CalendarService(timezone=cfg.agency.timezone)
+    messaging = MessagingDispatcher(provider="dry_run")
+    tools = ReceptionistToolset(config=cfg, storage=storage, calendar=calendar, messaging=messaging, state=state)
+
+    async def run(name="book_site_visit", **kwargs):
+        if name == "book_site_visit":
+            kwargs.setdefault("visit_start_iso", "2099-01-02T11:00:00+05:30")
+            kwargs.update(project_name="Meadows", prospect_name="Ananya")
+        return json.loads(await by_name[name](None, **kwargs))
+
+    by_name = {tool.info.name: tool for tool in tools.as_tools()}
+    return run, storage, calendar, messaging, state
+
+
+@pytest.mark.asyncio
+async def test_booking_first_qualification_and_agent_only_delivery(visit_tools, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from ireceptionist.integrations.messaging import ConfirmationReport, DispatchResult
+
+    run, storage, _, messaging, state = visit_tools
+    state.last_lead_id = "historical"
+    report = ConfirmationReport([DispatchResult("sms", "+919000000000", True, "fake")])
+    monkeypatch.setattr(messaging, "send_visit_confirmations", AsyncMock(return_value=report))
+    result = await run()
+    await run("record_qualified_lead", caller_name="Ananya", caller_phone=state.caller_phone)
+    assert storage.get_booking(result["booking_id"]).lead_id == state.recorded_lead_id
+    assert len(storage.list_leads()) == 1
+    assert not result["sms_dispatched"]
+    assert "sent" not in result["instruction"].lower()
+
+
+@pytest.mark.asyncio
+async def test_booking_calendar_timeout(visit_tools, monkeypatch):
+    from unittest.mock import Mock
+
+    run, _, calendar, _, _ = visit_tools
+    monkeypatch.setattr(calendar, "book_site_visit", Mock(side_effect=TimeoutError))
+    result = await run()
+    assert result["confirmation_status"] == "reconciliation_required"
+    assert "pending" in result["instruction"].lower()
+
+
+@pytest.mark.asyncio
+async def test_calendar_rejected_cancel_keeps_booking(visit_tools, monkeypatch):
+    from unittest.mock import Mock
+
+    run, storage, calendar, _, _ = visit_tools
+    booking = await run()
+    monkeypatch.setattr(calendar, "cancel_event", Mock(side_effect=PermissionError))
+    result = await run("cancel_site_visit", booking_id=booking["booking_id"])
+    assert "error" in result
+    assert storage.get_booking(booking["booking_id"]).confirmation_status == "confirmed"
+
+
+@pytest.mark.asyncio
+async def test_simultaneous_moves_patch_once(visit_tools, monkeypatch):
+    import asyncio
+    from unittest.mock import Mock
+
+    run, _, calendar, _, _ = visit_tools
+    first = await run()
+    second = await run(visit_start_iso="2099-01-03T11:00:00+05:30")
+    patch = Mock(wraps=calendar.reschedule_event)
+    monkeypatch.setattr(calendar, "reschedule_event", patch)
+    results = await asyncio.gather(*(
+        run("reschedule_site_visit", booking_id=b["booking_id"], new_start_iso="2099-01-04T11:00:00+05:30")
+        for b in (first, second)
+    ))
+    assert sum("error" in r for r in results) == 1
+    assert patch.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_move_reconciles_unknown_result_before_retry(visit_tools, monkeypatch):
+    from datetime import datetime
+    from unittest.mock import Mock
+
+    run, storage, calendar, _, _ = visit_tools
+    first = await run()
+    target = "2099-01-04T11:00:00+05:30"
+    start = datetime.fromisoformat(target)
+    booking = storage.get_booking(first["booking_id"])
+    end = start + (booking.scheduled_end - booking.scheduled_start)
+    patch = Mock(side_effect=TimeoutError)
+    lookup = Mock(side_effect=[TimeoutError(), (start, end)])
+    monkeypatch.setattr(calendar, "reschedule_event", patch)
+    monkeypatch.setattr(calendar, "event_times", lookup, raising=False)
+    move = {"booking_id": booking.id, "new_start_iso": target}
+    assert "error" in await run("reschedule_site_visit", **move)
+    assert "error" in await run(visit_start_iso=target)
+    assert "error" in await run()
+    assert (await run("reschedule_site_visit", **move))["confirmation_status"] == "rescheduled"
+    assert patch.call_count == 1
+
+
+@pytest.mark.parametrize(("action", "status"), [("both", 422), ("cancel", 503), ("delete", 503)])
+def test_live_booking_requires_calendar_to_cancel(action, status, monkeypatch):
+    from datetime import UTC, datetime, timedelta
+
+    from fastapi import HTTPException
+
+    from ireceptionist.api.routes import booking_routes as routes
+
+    storage = CallStorage()
+    start = datetime(2099, 1, 1, tzinfo=UTC)
+    booking = storage.reserve_booking(
+        client_id="missing_calendar_client", project_name="Meadows", scheduled_start=start,
+        scheduled_end=start + timedelta(hours=1), calendar_event_id="live-event", confirmation_status="confirmed",
+    )
+    settings = AppSettings(_env_file=None, auth_mode="disabled", database_url="")
+    monkeypatch.setattr(routes, "require_visit_manage_access", lambda **kwargs: None)
+    monkeypatch.setattr(routes, "_require_client_admin", lambda *args: None)
+    with pytest.raises(HTTPException) as error:
+        if action == "delete":
+            routes.delete_booking(booking.id, settings, storage, None)
+        else:
+            payload = routes.BookingStatusPatch(
+                confirmation_status="cancelled",
+                scheduled_start=(start + timedelta(days=1)).isoformat() if action == "both" else None,
+            )
+            routes.patch_booking(booking.id, None, payload, settings, storage, None, "", "")
+    assert error.value.status_code == status
+    assert storage.get_booking(booking.id).confirmation_status == "confirmed"
+
+
+def test_live_calendar_cancel_distinguishes_absence_from_rejection(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    calendar = CalendarService(credentials_file=__file__)
+    service = Mock()
+    monkeypatch.setattr(calendar, "_build_client", lambda: service)
+    failure = PermissionError()
+    failure.resp = SimpleNamespace(status=403)
+    service.events().delete().execute.side_effect = failure
+    with pytest.raises(PermissionError):
+        calendar.cancel_event(event_id="live")
+    failure.resp.status = 404
+    assert calendar.cancel_event(event_id="live") is False
+
+
+def test_calendar_insert_timeout_checks_preallocated_event(monkeypatch):
+    from datetime import UTC, datetime, timedelta
+    from unittest.mock import Mock
+
+    calendar = CalendarService(credentials_file=__file__)
+    service = Mock()
+    monkeypatch.setattr(calendar, "_build_client", lambda: service)
+    monkeypatch.setattr(calendar, "_fetch_busy_intervals", lambda **kw: [])
+    start = datetime(2099, 1, 1, tzinfo=UTC)
+    service.events().insert().execute.side_effect = TimeoutError
+    service.events().get().execute.return_value = {
+        "start": {"dateTime": start.isoformat()},
+        "end": {"dateTime": (start + timedelta(minutes=45)).isoformat()},
+    }
+    result = calendar.book_site_visit(
+        project_name="Meadows", prospect_name="Ananya", prospect_phone="123", start_time=start, event_id="abc123",
+    )
+    assert result.event_id == "abc123"
+    assert service.events().insert.call_args.kwargs["body"]["id"] == result.event_id
+    assert service.events().get.call_args.kwargs["eventId"] == result.event_id

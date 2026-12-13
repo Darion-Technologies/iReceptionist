@@ -6,10 +6,13 @@ import logging
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+import httpx
 
 from ireceptionist.config.schema import ClientConfig
 from ireceptionist.integrations.call_connections import lookup
-from ireceptionist.integrations.messaging import MessagingDispatcher
+from ireceptionist.integrations.messaging import DispatchResult, MessagingDispatcher
 from ireceptionist.operations.policies import (
     WORKFLOW_REGISTRY,
     PolicyViolationError,
@@ -241,23 +244,8 @@ async def execute_due_workflows(
         msg_client = dispatcher or MessagingDispatcher.for_tenant(
             wf.client_id, settings, whatsapp_store=wa_store
         )
-        if wf.opportunity_id:
-            ops_storage.update_opportunity(
-                client_id=wf.client_id,
-                opportunity_id=wf.opportunity_id,
-                state="executing",
-            )
-        ops_storage.record_outcome_evidence(
-            client_id=wf.client_id,
-            opportunity_id=wf.opportunity_id,
-            workflow_run_id=wf.id,
-            stage="action_attempted",
-            evidence_source="policy_engine",
-            confidence="low",
-            attribution_key=f"attempted:{wf.id}:{wf.attempt_count + 1}",
-            provenance={"workflow_type": wf.workflow_type, "attempt": wf.attempt_count + 1},
-        )
-
+        accepted = False
+        outbound_call_id = ""
         try:
             spec = WORKFLOW_REGISTRY.get(wf.workflow_type)
             if spec is None:
@@ -274,7 +262,6 @@ async def execute_due_workflows(
                 recipient = cfg.agency.failover_agent_phone
 
             # Production guardrail: never silently fake messaging completion if provider fails or is dry_run in prod
-            accepted = False
             provider_used = settings.messaging_provider
             voice_eligible_workflows = {
                 "missed_call_callback",
@@ -285,12 +272,14 @@ async def execute_due_workflows(
                 "quotation_request",
                 "payment_reminder",
             }
-            if wf.workflow_type in {
+            external = wf.workflow_type in {
                 *voice_eligible_workflows,
                 "human_escalation",
                 "complaint_routing",
                 "booking_reconciliation",
-            }:
+            }
+            place_voice = False
+            if external:
                 if not recipient:
                     raise RuntimeError("No target recipient phone available for outbound action.")
 
@@ -298,12 +287,17 @@ async def execute_due_workflows(
                     raise RuntimeError("CRM integration is disabled.")
                 if settings.call_connections_enabled and wf.workflow_type in voice_eligible_workflows:
                     profile = lookup(settings, wf.client_id, recipient)
-                    if payload.get("metadata", {}).get("crm_consent") and (not profile.get("voice_consent") or profile.get("event_id")!=payload["metadata"].get("crm_event")):
-                        raise RuntimeError("CRM callback consent unavailable.")
-                    if profile.get("closed") or profile.get("do_not_contact"):
-                        raise RuntimeError("CRM contact is suppressed or closed.")
+                    metadata = payload.get("metadata") or {}
+                    consent_lost = metadata.get("crm_consent") and (
+                        not profile.get("voice_consent") or profile.get("event_id") != metadata.get("crm_event")
+                    )
+                    if consent_lost or profile.get("closed") or profile.get("do_not_contact"):
+                        ops_storage.transition_workflow(
+                            client_id=wf.client_id, workflow_id=wf.id,
+                            new_state="cancelled", reason="consent_revoked_or_suppressed",
+                        )
+                        continue
                 channel = str(payload.get("channel") or "messaging").strip().lower()
-                outbound_call_id = ""
                 if channel in {"voice", "voice_then_messaging"} and wf.workflow_type in voice_eligible_workflows:
                     tz_name = cfg.agency.timezone if cfg is not None else "Asia/Kolkata"
                     if not is_within_calling_hours(
@@ -313,84 +307,124 @@ async def execute_due_workflows(
                         now_utc=ref_now,
                     ):
                         if channel == "voice":
-                            raise RuntimeError("Outside allowed outbound calling hours.")
+                            try:
+                                zone = ZoneInfo(tz_name.strip() or "Asia/Kolkata")
+                            except ZoneInfoNotFoundError:
+                                zone = ZoneInfo("Asia/Kolkata")
+                            local = ref_now.astimezone(zone)
+                            opening = local.replace(
+                                hour=settings.outbound_call_start_hour, minute=0, second=0, microsecond=0,
+                            )
+                            if opening <= local:
+                                opening += timedelta(days=1)
+                            ops_storage.transition_workflow(
+                                client_id=wf.client_id, workflow_id=wf.id, new_state="scheduled",
+                                reason="outside_calling_hours", scheduled_for=opening.astimezone(UTC),
+                            )
+                            continue
                         _LOGGER.info(
                             "Workflow %s outside calling hours (%s); falling back to messaging.",
                             wf.id,
                             tz_name,
                         )
                     else:
-                        ob_rec = None
-                        try:
-                            from_did, resolved_branch = t_store.resolve_tenant_outbound_did(
-                                wf.client_id,
-                                config_did=cfg.integrations.telephony_did if cfg is not None else "",
-                            )
-                            caller_name = str(
-                                payload.get("caller_name")
-                                or (payload.get("metadata") or {}).get("caller_name")
-                                or ""
-                            ).strip()
-                            ob_rec = t_store.create_outbound_call(
-                                client_id=wf.client_id,
-                                from_did=from_did,
-                                to_phone=recipient,
-                                branch_id=resolved_branch,
-                                purpose=wf.workflow_type,
-                                caller_name=caller_name,
-                                workflow_run_id=wf.id,
-                                opportunity_id=wf.opportunity_id or "",
-                                prompt_context={"summary": summary},
-                                fallback_to_messaging=(channel == "voice_then_messaging"),
-                                fallback_message=summary,
-                            )
-                            call_res = await place_plivo_outbound_call(
-                                settings,
-                                outbound_id=ob_rec.id,
-                                to_phone=recipient,
-                                from_did=from_did,
-                                time_limit=settings.outbound_default_time_limit_seconds,
-                            )
+                        place_voice = True
+
+            if wf.opportunity_id:
+                ops_storage.update_opportunity(
+                    client_id=wf.client_id,
+                    opportunity_id=wf.opportunity_id,
+                    state="executing",
+                )
+            ops_storage.record_outcome_evidence(
+                client_id=wf.client_id,
+                opportunity_id=wf.opportunity_id,
+                workflow_run_id=wf.id,
+                stage="action_attempted",
+                evidence_source="policy_engine",
+                confidence="low",
+                attribution_key=f"attempted:{wf.id}:{wf.attempt_count + 1}",
+                provenance={"workflow_type": wf.workflow_type, "attempt": wf.attempt_count + 1},
+            )
+
+            if external:
+                if place_voice:
+                    ob_rec = None
+                    try:
+                        from_did, resolved_branch = t_store.resolve_tenant_outbound_did(
+                            wf.client_id,
+                            config_did=cfg.integrations.telephony_did if cfg is not None else "",
+                        )
+                        caller_name = str(
+                            payload.get("caller_name")
+                            or (payload.get("metadata") or {}).get("caller_name")
+                            or ""
+                        ).strip()
+                        ob_rec = t_store.create_outbound_call(
+                            client_id=wf.client_id,
+                            from_did=from_did,
+                            to_phone=recipient,
+                            branch_id=resolved_branch,
+                            purpose=wf.workflow_type,
+                            caller_name=caller_name,
+                            workflow_run_id=wf.id,
+                            opportunity_id=wf.opportunity_id or "",
+                            prompt_context={"summary": summary},
+                            fallback_to_messaging=(channel == "voice_then_messaging"),
+                            fallback_message=summary,
+                        )
+                        call_res = await place_plivo_outbound_call(
+                            settings,
+                            outbound_id=ob_rec.id,
+                            to_phone=recipient,
+                            from_did=from_did,
+                            time_limit=settings.outbound_default_time_limit_seconds,
+                        )
+                        accepted = True
+                        t_store.update_outbound_call(
+                            ob_rec.id,
+                            client_id=wf.client_id,
+                            plivo_request_uuid=str(call_res.get("request_uuid") or ""),
+                        )
+                        outbound_call_id = ob_rec.id
+                        provider_used = "plivo_voice"
+                    except Exception as voice_exc:
+                        if accepted or isinstance(voice_exc, (TimeoutError, httpx.TransportError)):
+                            raise
+                        if ob_rec is not None:
                             t_store.update_outbound_call(
                                 ob_rec.id,
                                 client_id=wf.client_id,
-                                plivo_request_uuid=str(call_res.get("request_uuid") or ""),
+                                status="failed",
+                                error_detail=str(voice_exc),
                             )
-                            outbound_call_id = ob_rec.id
-                            accepted = True
-                            provider_used = "plivo_voice"
-                        except Exception as voice_exc:
-                            if ob_rec is not None:
-                                t_store.update_outbound_call(
-                                    ob_rec.id,
-                                    client_id=wf.client_id,
-                                    status="failed",
-                                    error_detail=str(voice_exc),
-                                )
-                            if channel == "voice":
-                                raise
-                            _LOGGER.warning(
-                                "Outbound voice failed for workflow %s (%s); falling back to messaging.",
-                                wf.id,
-                                voice_exc,
-                            )
+                        if channel == "voice":
+                            raise
+                        _LOGGER.warning(
+                            "Outbound voice failed for workflow %s (%s); falling back to messaging.",
+                            wf.id,
+                            voice_exc,
+                        )
 
                 if not accepted:
-                    accepted = await msg_client.send_system_alert(
+                    result = await msg_client.send_system_alert(
                         recipient_phone=recipient,
                         message=summary,
                     )
+                    if isinstance(result, DispatchResult):
+                        provider_used = result.provider
+                        accepted = result.delivered
+                    else:
+                        accepted = result is True
                     if not accepted:
                         raise RuntimeError(f"Messaging provider {provider_used!r} rejected dispatch.")
-            else:
-                accepted = True
-                provider_used = "internal_engine"
+
 
             ops_storage.transition_workflow(
                 client_id=wf.client_id,
                 workflow_id=wf.id,
                 new_state="completed",
-                reason="execution_dispatched",
+                reason="execution_dispatched" if accepted else "internal_completed",
                 increment_attempt=True,
                 last_error="",
             )
@@ -417,6 +451,13 @@ async def execute_due_workflows(
             completed += 1
         except Exception as exc:  # noqa: BLE001 - durable workflow retry & dead-letter boundary
             _LOGGER.warning("Workflow %s attempt failed: %s", wf.id, exc)
+            if accepted or isinstance(exc, (TimeoutError, httpx.TransportError)):
+                # Never retry a potentially accepted dispatch, including after a local write failure.
+                ops_storage.transition_workflow(
+                    client_id=wf.client_id, workflow_id=wf.id, new_state="paused",
+                    reason="dispatch_requires_reconciliation", last_error=str(exc)[:300],
+                )
+                continue
             next_attempt = wf.attempt_count + 1
             if next_attempt >= wf.max_attempts:
                 ops_storage.transition_workflow(

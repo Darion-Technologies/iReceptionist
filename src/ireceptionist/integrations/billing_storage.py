@@ -340,7 +340,7 @@ class BillingStorage:
         self._events: list[UsageEventRecord] = []
         self._invoices: list[InvoiceRecord] = []
         self._seen_keys: set[str] = set()
-        self._alerts: list[dict[str, str]] = []
+        self._alerts: dict[str, tuple[str, str, str]] = {}
         self._seen_alert_keys: set[str] = set()
         self._costs: list[ProviderCostEntry] = []
         self._seen_cost_keys: set[str] = set()
@@ -362,6 +362,8 @@ class BillingStorage:
         conn = sqlite3.connect(str(db_file), check_same_thread=False)
         conn.row_factory = sqlite3.Row
         conn.executescript(_SQLITE_BILLING_DDL)
+        if not any(row["name"] == "dispatch_state" for row in conn.execute("PRAGMA table_info(billing_alerts)")):
+            conn.execute("ALTER TABLE billing_alerts ADD COLUMN dispatch_state TEXT NOT NULL DEFAULT 'sent'")
         sub_cols = {row["name"] for row in conn.execute("PRAGMA table_info(tenant_subscriptions)").fetchall()}
         for col in ("cashfree_customer_id", "cashfree_order_id"):
             if col not in sub_cols:
@@ -1475,55 +1477,60 @@ class BillingStorage:
             None,
         )
 
-    def record_billing_alert_once(
-        self,
-        *,
-        idempotency_key: str,
-        client_id: str,
-        alert_type: str,
-        detail: str = "",
-    ) -> bool:
-        """Record an idempotent quota/dunning alert; returns True only on first emission."""
+    def reserve_billing_alert(
+        self, *, idempotency_key: str, client_id: str, alert_type: str, detail: str,
+    ) -> str | None:
+        """Only a confirmed rejection can be retried. Each attempt has a fresh token."""
+        token = str(uuid4())
         now = datetime.now(UTC)
-        alert_id = str(uuid4())
+        sql = """
+            INSERT INTO billing_alerts
+                (id, client_id, alert_type, idempotency_key, detail, created_at, dispatch_state)
+            VALUES (%s, %s, %s, %s, %s, %s, 'pending')
+            ON CONFLICT (idempotency_key) DO UPDATE SET
+                id = excluded.id, dispatch_state = 'pending', detail = excluded.detail,
+                created_at = excluded.created_at
+            WHERE billing_alerts.dispatch_state = 'rejected' AND billing_alerts.client_id = excluded.client_id
+        """
+        args = (token, client_id, alert_type, idempotency_key, detail)
         if self.is_postgres_enabled:
             with pg_connection(self._database_url, tenant_id=client_id) as conn, conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO billing_alerts (id, client_id, alert_type, idempotency_key, detail, created_at)
-                    VALUES (%s::uuid, %s, %s, %s, %s, %s)
-                    ON CONFLICT (idempotency_key) DO NOTHING
-                    RETURNING id
-                    """,
-                    (alert_id, client_id, alert_type, idempotency_key, detail, now),
-                )
-                inserted = cur.fetchone() is not None
+                cur.execute(sql, (*args, now))
                 conn.commit()
-                return inserted
+                return token if cur.rowcount else None
         if self.is_sqlite_enabled:
             with self._sqlite_conn() as conn:
-                cur = conn.execute(
-                    """
-                    INSERT OR IGNORE INTO billing_alerts (id, client_id, alert_type, idempotency_key, detail, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    """,
-                    (alert_id, client_id, alert_type, idempotency_key, detail, now.isoformat()),
-                )
+                cur = conn.execute(sql.replace("%s", "?"), (*args, now.isoformat()))
+                return token if cur.rowcount else None
+        prior = self._alerts.get(idempotency_key)
+        if prior and (prior[0] != client_id or prior[2] != "rejected"):
+            return None
+        self._alerts[idempotency_key] = (client_id, token, "pending")
+        return token
+
+    def reconcile_billing_alert(
+        self, client_id: str, idempotency_key: str, token: str,
+        state: Literal["sent", "rejected", "unknown"],
+    ) -> bool:
+        """Resolve a reservation from provider evidence, ignoring stale attempt tokens."""
+        sql = """
+            UPDATE billing_alerts SET dispatch_state = %s
+            WHERE client_id = %s AND idempotency_key = %s AND id = %s
+              AND dispatch_state IN ('pending', 'unknown')
+        """
+        args = (state, client_id, idempotency_key, token)
+        if self.is_postgres_enabled:
+            with pg_connection(self._database_url, tenant_id=client_id) as conn, conn.cursor() as cur:
+                cur.execute(sql, args)
                 conn.commit()
-                return cur.rowcount > 0
-        if idempotency_key in self._seen_alert_keys:
+                return cur.rowcount == 1
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                return conn.execute(sql.replace("%s", "?"), args).rowcount == 1
+        prior = self._alerts.get(idempotency_key)
+        if not prior or prior[:2] != (client_id, token) or prior[2] not in ("pending", "unknown"):
             return False
-        self._seen_alert_keys.add(idempotency_key)
-        self._alerts.append(
-            {
-                "id": alert_id,
-                "client_id": client_id,
-                "alert_type": alert_type,
-                "idempotency_key": idempotency_key,
-                "detail": detail,
-                "created_at": now.isoformat(),
-            }
-        )
+        self._alerts[idempotency_key] = (client_id, token, state)
         return True
 
     def record_webhook_event_once(

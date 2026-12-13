@@ -11,6 +11,9 @@ import tempfile
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from cryptography.exceptions import InvalidTag
+
+from ireceptionist.integrations.call_connections import local_audio
 from ireceptionist.observability import redact_sensitive_text
 from ireceptionist.settings import get_settings
 
@@ -28,6 +31,11 @@ REQUIRED_TABLES = (
     "invoices",
     "support_tickets",
     "rate_limit_buckets",
+    "call_audio",
+    "call_delivery",
+    "call_connections",
+    "crm_context",
+    "audio_import",
 )
 
 
@@ -62,6 +70,13 @@ def verify_backup_and_restore(
     if not database_url:
         raise ValueError("DATABASE_URL is required to verify backups.")
 
+    if restore_dsn:
+        source, target = urlsplit(database_url), urlsplit(restore_dsn)
+        if not target.hostname or not target.path.strip("/") or (
+            (source.hostname, source.port or 5432, source.path)
+            == (target.hostname, target.port or 5432, target.path)
+        ):
+            raise ValueError("Provide a separate empty scratch database")
     env, conn_args = _pg_env_and_args(database_url)
     with tempfile.TemporaryDirectory(prefix="irecep_backup_") as tmpdir:
         dump_path = Path(tmpdir) / "ireceptionist.dump"
@@ -107,18 +122,22 @@ def verify_backup_and_restore(
         missing_tables = [
             tbl
             for tbl in REQUIRED_TABLES
-            if not any(f" {tbl} " in line or line.endswith(f" {tbl}") for line in toc_lines)
+            if not any(
+                f" {tbl} " in line or line.endswith(f" {tbl}") for line in toc_lines
+            )
         ]
         if missing_tables:
-            raise RuntimeError(f"Backup archive is missing required tables: {missing_tables}")
+            raise RuntimeError(
+                f"Backup archive is missing required tables: {missing_tables}"
+            )
 
         restored_to_scratch = False
         if restore_dsn:
             r_env, r_args = _pg_env_and_args(restore_dsn)
             r_cmd = [
                 "pg_restore",
-                "--clean",
-                "--if-exists",
+                "--single-transaction",
+                "--exit-on-error",
                 "--no-owner",
                 "--no-acl",
                 *r_args,
@@ -148,6 +167,16 @@ def verify_backup_and_restore(
         }
 
 
+def verify_recording(settings, tenant: str, call_id: str) -> None:
+    """Authenticate a restored local archive without printing customer content."""
+    try:
+        audio = local_audio(settings, tenant, call_id)
+    except InvalidTag as exc:
+        raise ValueError("Recording key mismatch or damaged ciphertext") from exc
+    if not audio.startswith(b"OggS") or b"OpusHead" not in audio[:256]:
+        raise ValueError("Expected an Ogg Opus recording")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dsn", default="", help="Override DATABASE_URL")
@@ -156,11 +185,15 @@ def main(argv: list[str] | None = None) -> int:
         default="",
         help="Optional isolated scratch PostgreSQL DSN for full pg_restore dry-run",
     )
+    parser.add_argument("--verify-local-audio", nargs=2, metavar=("TENANT", "CALL_ID"))
     args = parser.parse_args(argv)
     dsn = args.dsn.strip() or get_settings().database_url
     try:
         report = verify_backup_and_restore(dsn, restore_dsn=args.restore_dsn.strip())
-    except Exception as exc:
+        if args.verify_local_audio:
+            verify_recording(get_settings(), *args.verify_local_audio)
+            report["recording_verified"] = True
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         print(json.dumps({"status": "error", "error": redact_sensitive_text(str(exc))}))
         return 1
     print(json.dumps(report, indent=2))

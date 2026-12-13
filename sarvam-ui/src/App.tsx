@@ -1,5 +1,5 @@
 import React, { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { BrowserRouter, Link, Navigate, Route, Routes, useLocation, useNavigate, useNavigationType } from 'react-router-dom';
+import { BrowserRouter, Link, Navigate, Route, Routes, useLocation, useNavigate, useNavigationType, useParams } from 'react-router-dom';
 import { PortalShell } from './components/PortalShell';
 import { ErrorBoundary } from './components/ui/ErrorBoundary';
 import { SkeletonBlock } from './components/ui/StateViews';
@@ -203,6 +203,11 @@ function RouteFocus() {
   return null;
 }
 
+function TenantWorkspace() {
+  const { clientId } = useParams();
+  return <ClientPortalPage key={clientId} />;
+}
+
 export function AppRoutes() {
   return (
     <ErrorBoundary title="Unable to render this page">
@@ -232,7 +237,7 @@ export function AppRoutes() {
           <Route path="/agent-builder/:clientId" element={<AgentBuilderPage />} />
           <Route path="/account" element={<AccountPage />} />
           <Route path="/client" element={<ClientEntryRedirect />} />
-          <Route path="/client/:clientId" element={<ClientPortalPage />} />
+          <Route path="/client/:clientId" element={<TenantWorkspace />} />
           <Route path="/admin" element={<AdminPortalPage />} />
           <Route path="*" element={<NotFoundPage />} />
         </Routes>

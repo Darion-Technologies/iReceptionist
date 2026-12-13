@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import logging
 import threading
 import time as _time
 from dataclasses import dataclass
@@ -19,7 +18,6 @@ from google.oauth2 import service_account
 from googleapiclient.discovery import build
 
 CALENDAR_SCOPES = ["https://www.googleapis.com/auth/calendar"]
-_LOGGER = logging.getLogger(__name__)
 _BUSY_CACHE_TTL = 20.0
 _BUSY_CACHE_LOCK = threading.Lock()
 _BUSY_CACHE: dict[tuple[str, str, str, str], tuple[float, list[tuple[datetime, datetime]]]] = {}
@@ -208,6 +206,7 @@ class CalendarService:
         calendar_id: str | None = None,
         notes: str = "",
         allow_dry_run: bool = True,
+        event_id: str = "",
     ) -> CalendarBookingResult:
         cal_id = calendar_id or self._default_calendar_id
         localized_start = (
@@ -261,7 +260,21 @@ class CalendarService:
             },
             "end": {"dateTime": localized_end.isoformat(), "timeZone": str(self._tz)},
         }
-        created = service.events().insert(calendarId=cal_id, body=event_body).execute()
+        if event_id:
+            event_body["id"] = event_id
+        try:
+            created = service.events().insert(calendarId=cal_id, body=event_body).execute()
+        except Exception as exc:
+            # Google may have accepted the insert even if its response was lost.
+            try:
+                matched = event_id and self.event_times(event_id=event_id, calendar_id=cal_id) == (
+                    localized_start, localized_end
+                )
+            except Exception:  # noqa: BLE001 - preserve the ambiguous insert
+                matched = False
+            if not matched:
+                raise RuntimeError("Calendar insert pending reconciliation.") from exc
+            created = {"id": event_id}
         invalidate_calendar_busy_cache(cal_id)
         return CalendarBookingResult(
             event_id=created["id"],
@@ -296,7 +309,9 @@ class CalendarService:
         if any(b_start < localized_end and b_end > localized_start for b_start, b_end in busy):
             raise ValueError("Requested reschedule slot is no longer available on the calendar.")
 
-        if self.is_live and event_id and not event_id.startswith("dryrun-"):
+        if event_id and not event_id.startswith("dryrun-"):
+            if not self.is_live:
+                raise ValueError("Live calendar unavailable.")
             service = self._build_client()
             service.events().patch(
                 calendarId=cal_id,
@@ -309,12 +324,31 @@ class CalendarService:
             invalidate_calendar_busy_cache(cal_id)
         return localized_start, localized_end
 
-    def cancel_event(self, *, event_id: str, calendar_id: str | None = None) -> None:
+    def event_times(self, *, event_id: str, calendar_id: str | None = None) -> tuple[datetime, datetime]:
+        if not self.is_live:
+            raise SimulatedCalendarError("Live calendar unavailable.")
         cal_id = calendar_id or self._default_calendar_id
-        if self.is_live and event_id and not event_id.startswith("dryrun-"):
-            service = self._build_client()
-            try:
-                service.events().delete(calendarId=cal_id, eventId=event_id).execute()
-                invalidate_calendar_busy_cache(cal_id)
-            except Exception:
-                _LOGGER.warning("Failed deleting calendar event %s", event_id, exc_info=True)
+        event = self._build_client().events().get(calendarId=cal_id, eventId=event_id).execute()
+        if event.get("status") == "cancelled":
+            raise ValueError("Calendar event was cancelled.")
+        invalidate_calendar_busy_cache(cal_id)
+        return datetime.fromisoformat(event["start"]["dateTime"]), datetime.fromisoformat(event["end"]["dateTime"])
+
+    def cancel_event(self, *, event_id: str, calendar_id: str | None = None) -> bool:
+        """Return False for an already absent event. Other failures must reach the caller."""
+        if not event_id:
+            return False
+        if event_id.startswith("dryrun-"):
+            return True
+        if not self.is_live:
+            raise SimulatedCalendarError("Live calendar unavailable.")
+        cal_id = calendar_id or self._default_calendar_id
+        try:
+            self._build_client().events().delete(calendarId=cal_id, eventId=event_id).execute()
+        except Exception as exc:
+            if getattr(getattr(exc, "resp", None), "status", None) not in (404, 410):
+                raise
+            invalidate_calendar_busy_cache(cal_id)
+            return False
+        invalidate_calendar_busy_cache(cal_id)
+        return True

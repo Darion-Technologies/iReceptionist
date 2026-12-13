@@ -9,7 +9,7 @@ from dataclasses import asdict
 from datetime import timedelta
 from pathlib import Path
 from typing import Any, Literal
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from livekit import api as livekit_api
@@ -218,8 +218,9 @@ def update_client_profile(
     ctx: SessionCtxDep,
 ) -> dict[str, Any]:
     _require_client_admin(client_id, settings, ctx)
-    payload["client_id"] = client_id
-    cfg = ClientConfig.model_validate(payload)
+    if payload.get("client_id", client_id) != client_id:
+        raise HTTPException(409, "Configuration belongs to a different tenant.")
+    cfg = ClientConfig.model_validate({**payload, "client_id": client_id})
     validate_client_config_security(client_id, cfg, settings)
     try:
         validate_unique_did(
@@ -314,9 +315,29 @@ def list_calls(
     storage: StorageDep,
     ctx: SessionCtxDep,
     client_id: str | None = Query(default=None),
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=100, ge=1, le=100),
 ) -> list[dict[str, Any]]:
     require_tenant_or_superadmin(client_id, settings, ctx)
-    return [asdict(call) for call in storage.list_call_sessions(client_id=client_id)]
+    return [
+        asdict(call)
+        for call in storage.list_call_sessions(client_id=client_id, offset=offset, limit=limit)
+    ]
+
+
+@router.get("/api/v1/calls/{call_session_id}")
+def get_call(
+    call_session_id: UUID,
+    client_id: str,
+    settings: SettingsDep,
+    storage: StorageDep,
+    ctx: SessionCtxDep,
+) -> dict[str, Any]:
+    require_client_access(client_id, settings, ctx)
+    session = storage.get_call_session(str(call_session_id))
+    if session is None or session.client_id != client_id:
+        raise HTTPException(404, "Call session not found.")
+    return asdict(session)
 
 
 @router.get("/api/v1/leads")

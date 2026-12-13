@@ -258,7 +258,7 @@ async def create_manual_booking(
             project_name=payload.project_name,
             scheduled_start=start_dt,
             scheduled_end=end_dt,
-            calendar_event_id="",
+            calendar_event_id=booking_id.replace("-", "") if calendar.is_live else "",
             lead_id=lead.id,
             confirmation_status="synchronization_pending",
             booking_id=booking_id,
@@ -267,7 +267,7 @@ async def create_manual_booking(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     is_prod = settings.app_env.lower() == "production"
-    cal_event_id = ""
+    cal_event_id = booking.calendar_event_id
     cal_html_link = ""
     final_status = "confirmed"
     cal_start = start_dt
@@ -281,6 +281,7 @@ async def create_manual_booking(
             calendar_id=cal_id,
             notes=payload.notes,
             allow_dry_run=not is_prod,
+            event_id=cal_event_id,
         )
         cal_event_id = cal_res.event_id
         cal_html_link = cal_res.html_link
@@ -746,6 +747,9 @@ def patch_booking(
         ctx=ctx,
     )
 
+    if payload.scheduled_start and payload.confirmation_status == "cancelled":
+        raise HTTPException(status_code=422, detail="Cancel and reschedule are separate operations.")
+
     try:
         cfg = load_client_config(
             existing.client_id, settings.client_configs_dir, database_url=settings.database_url
@@ -769,31 +773,16 @@ def patch_booking(
             new_start = new_start.replace(tzinfo=tz)
         new_end = new_start + timedelta(minutes=duration)
 
-        for other in storage.list_bookings(client_id=existing.client_id):
-            if other.id == booking_id or other.confirmation_status == "cancelled":
-                continue
-            o_start = other.scheduled_start.astimezone(tz)
-            o_end = other.scheduled_end.astimezone(tz)
-            if o_start < new_end and o_end > new_start:
-                raise HTTPException(status_code=409, detail="Requested reschedule slot is already booked.")
-
-        if calendar is not None:
-            try:
-                new_start, new_end = calendar.reschedule_event(
-                    event_id=existing.calendar_event_id,
-                    new_start=new_start,
-                    duration_minutes=duration,
-                    calendar_id=cal_id,
-                )
-            except ValueError as exc:
-                raise HTTPException(status_code=409, detail=str(exc)) from exc
-
+        if existing.calendar_event_id and calendar is None:
+            raise HTTPException(status_code=503, detail="Calendar unavailable.")
         try:
             updated = storage.reschedule_booking(
                 booking_id,
                 new_start,
                 new_end,
                 confirmation_status=payload.confirmation_status or existing.confirmation_status,
+                calendar=calendar,
+                calendar_id=cal_id,
             )
         except BookingConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -803,8 +792,8 @@ def patch_booking(
             updated = storage.update_booking_fields(booking_id, project_name=payload.project_name) or updated
         return asdict(updated)
 
-    if payload.confirmation_status == "cancelled" and calendar is not None:
-        calendar.cancel_event(event_id=existing.calendar_event_id, calendar_id=cal_id)
+    if payload.confirmation_status == "cancelled":
+        _cancel_calendar_event(calendar, existing.calendar_event_id, cal_id)
 
     updated = storage.update_booking_fields(
         booking_id,
@@ -814,6 +803,17 @@ def patch_booking(
     if updated is None:
         raise HTTPException(status_code=404, detail="Booking not found.")
     return asdict(updated)
+
+
+def _cancel_calendar_event(calendar: CalendarService | None, event_id: str, calendar_id: str) -> None:
+    if not event_id or event_id.startswith("dryrun-"):
+        return
+    if calendar is None:
+        raise HTTPException(status_code=503, detail="Calendar unavailable.")
+    try:
+        calendar.cancel_event(event_id=event_id, calendar_id=calendar_id)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail="Calendar cancellation could not be verified.") from exc
 
 
 @router.delete("/api/v1/bookings/{booking_id}")
@@ -833,9 +833,8 @@ def delete_booking(
         )
         cal = _calendar_for_client(cfg, settings)
         cal_id = cfg.integrations.google_calendar_id or settings.google_calendar_default_id
-        if existing.calendar_event_id:
-            cal.cancel_event(event_id=existing.calendar_event_id, calendar_id=cal_id)
     except ClientConfigNotFoundError:
-        pass
+        cal, cal_id = None, ""
+    _cancel_calendar_event(cal, existing.calendar_event_id, cal_id)
     storage.delete_booking(booking_id)
     return {"deleted": True, "booking_id": booking_id}

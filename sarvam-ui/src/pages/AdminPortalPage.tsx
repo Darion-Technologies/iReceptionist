@@ -1,5 +1,5 @@
 import { ScrollableTable } from '../components/ui/ScrollableTable';
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { WorkspaceNotifications, type WorkspaceAlert } from '../components/portal/WorkspaceAlerts';
 import { DashboardNavItem, DashboardShell } from '../components/DashboardShell';
@@ -38,6 +38,9 @@ export function AdminPortalPage() {
   };
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedClientId, setSelectedClientId] = useState('');
+  const generation = useRef(0);
+  const [loaded, setLoaded] = useState<{id: string; generation: number} | null>(null);
+  const ready = loaded?.id === selectedClientId && loaded.generation === generation.current;
   const [configJson, setConfigJson] = useState('');
   const [globalBookings, setGlobalBookings] = useState<EnrichedBooking[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -61,6 +64,7 @@ export function AdminPortalPage() {
   };
 
   const loadOverview = async () => {
+    const initial = generation.current;
     setLoadError(null);
     try {
       const [ov, bks, usageRes, supRes, poolRes] = await Promise.all([
@@ -72,22 +76,15 @@ export function AdminPortalPage() {
       ]);
       setOverview({ ...ov, isFallback: false });
       setAvailableDids(poolRes?.numbers || []);
-      setSelectedClientId(ov.active_client_id);
+
       setGlobalBookings(bks);
       setAdminUsage(usageRes);
       setAdminSupport(supRes);
-      if (ov.active_client_id) {
-        const cfg = await apiFetch<ClientConfig>(
-          `/api/v1/clients/${encodeURIComponent(ov.active_client_id)}/config`
-        );
-        setConfigJson(JSON.stringify(cfg, null, 2));
-      } else {
-        setConfigJson('');
-      }
+      if (generation.current === initial) await loadConfigForClient(ov.active_client_id);
     } catch (err) {
       setOverview(createEmptyAdminOverview());
       setGlobalBookings([]);
-      setConfigJson('');
+      if (generation.current === initial) await loadConfigForClient('');
       setLoadError(err instanceof Error ? err.message : 'Unable to load Control Plane from PostgreSQL.');
     }
   };
@@ -97,11 +94,19 @@ export function AdminPortalPage() {
   }, []);
 
   const loadConfigForClient = async (id: string) => {
+    const request = ++generation.current;
     setSelectedClientId(id);
+    setConfigJson('');
+    setLoaded(null);
+    if (!id) return;
     try {
       const cfg = await apiFetch<ClientConfig>(`/api/v1/clients/${encodeURIComponent(id)}/config`);
+      if (request !== generation.current) return;
+      if (cfg.client_id !== id) throw new Error('Configuration belongs to a different tenant.');
       setConfigJson(JSON.stringify(cfg, null, 2));
+      setLoaded({ id, generation: request });
     } catch (err) {
+      if (request !== generation.current) return;
       notify(err instanceof Error ? err.message : 'Failed to load client config.');
     }
   };
@@ -124,15 +129,16 @@ export function AdminPortalPage() {
   };
 
   const handleSaveConfig = async () => {
-    if (busyAction) return;
+    if (busyAction || !ready || loaded.generation !== generation.current) return;
     setBusyAction(true);
     try {
       const parsed = JSON.parse(configJson);
-      await apiFetch(`/api/v1/clients/${encodeURIComponent(selectedClientId)}/config`, {
+      if (parsed?.client_id !== loaded.id) throw new Error('Configuration must match the selected tenant.');
+      await apiFetch(`/api/v1/clients/${encodeURIComponent(loaded.id)}/config`, {
         method: 'PUT',
         body: JSON.stringify(parsed),
       });
-      await loadOverview();
+      if (generation.current !== loaded.generation) return;
       notify(`Saved configuration for ${selectedClientId}.`);
     } catch (err) {
       notify(err instanceof Error ? err.message : 'Invalid JSON syntax.');
@@ -544,7 +550,7 @@ export function AdminPortalPage() {
               </div>
               <button
                 type="button"
-                disabled={busyAction}
+                disabled={busyAction || !ready}
                 onClick={handleSaveConfig}
                 className="h-8 px-3.5 rounded-lg bg-sr-indigo-700 hover:bg-sr-indigo-800 disabled:opacity-60 text-white text-xs font-medium cursor-pointer"
               >
@@ -553,6 +559,7 @@ export function AdminPortalPage() {
             </div>
             <textarea
               aria-label="Client Configuration Editor"
+              disabled={!ready || busyAction}
               value={configJson}
               onChange={(e) => setConfigJson(e.target.value)}
               rows={22}

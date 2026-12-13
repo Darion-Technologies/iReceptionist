@@ -416,6 +416,20 @@ def _publish_room_event(ctx: agents.JobContext, payload: dict[str, Any]) -> None
         logger.debug("Skipping DataChannel publish for room event", exc_info=True)
 
 
+def _record_outbound_connection(
+    store: Any, client_id: str, workflow_id: str, opportunity_id: str | None,
+    outbound_id: str, session_id: str, duration: int,
+) -> None:
+    # A connected line can be silent or voicemail. Only explicit confirmation proves engagement.
+    store.record_outcome_evidence(
+        client_id=client_id, opportunity_id=opportunity_id, workflow_run_id=workflow_id,
+        stage="action_delivered", evidence_source="policy_engine", confidence="low",
+        attribution_key=f"outbound_voice_connected:{session_id}",
+        provenance={"outbound_call_id": outbound_id, "call_session_id": session_id,
+                    "duration_seconds": duration, "event": "voice_connected"},
+    )
+
+
 async def entrypoint(ctx: agents.JobContext) -> None:
     settings = get_settings()
     job_meta = _parse_job_metadata(ctx)
@@ -992,19 +1006,9 @@ async def entrypoint(ctx: agents.JobContext) -> None:
 
                     ops_store = OperationsStorage(database_url=db_url, sqlite_path=sqlite_path)
                     await asyncio.to_thread(
-                        ops_store.record_outcome_evidence,
-                        client_id=config.client_id,
-                        opportunity_id=outbound_rec.opportunity_id or None,
-                        workflow_run_id=outbound_rec.workflow_run_id,
-                        stage="customer_acknowledged",
-                        evidence_source="provider_webhook",
-                        confidence="high",
-                        attribution_key=f"outbound_voice_connected:{call_record.id}",
-                        provenance={
-                            "outbound_call_id": outbound_rec.id,
-                            "call_session_id": call_record.id,
-                            "duration_seconds": duration_sec,
-                        },
+                        _record_outbound_connection, ops_store, config.client_id,
+                        outbound_rec.workflow_run_id, outbound_rec.opportunity_id or None,
+                        outbound_rec.id, call_record.id, duration_sec,
                     )
                 except Exception:
                     logger.debug("Skipping outbound outcome evidence write", exc_info=True)

@@ -194,6 +194,9 @@ class DispatchResult:
     provider: str
     detail: str = ""
 
+    def __bool__(self) -> bool:
+        return self.delivered
+
 
 @dataclass
 class ConfirmationReport:
@@ -1153,6 +1156,9 @@ class MessagingDispatcher:
                     )
                 )
         except (httpx.HTTPError, OSError, ValueError, RuntimeError) as exc:
+            # A lost response can mean the provider already accepted this alert.
+            if purpose == "system_alert" and isinstance(exc, (TimeoutError, httpx.TransportError)):
+                raise
             return _log_result(self._record_dispatch_exception(channel, exc))
 
         self.last_error = f"Unsupported or unconfigured {channel} provider: {self._provider}"

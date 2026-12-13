@@ -761,3 +761,50 @@ def test_cashfree_whitelisted_bridge_urls_and_return_redirect(tmp_path: Path, mo
     assert chk.json()["checkout_redirect_url"] == (
         f"https://tech.darion.in/pay.html?session_id=session_bridge_001&mode=production&client_id={cid}"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeout", [False, True])
+async def test_notice_retries_only_confirmed_rejections(tmp_path, monkeypatch, timeout):
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from ireceptionist.api import billing_routes as routes
+    from ireceptionist.integrations.messaging import DispatchResult
+
+    billing = BillingStorage(sqlite_path=str(tmp_path / "alerts.db"))
+    settings = AppSettings(_env_file=None, database_url="", app_env="test")
+    cfg = SimpleNamespace(client_id="demo", agency=SimpleNamespace(name="Demo", failover_agent_phone="+910000000000"))
+    monkeypatch.setattr(routes, "list_client_configs", lambda *a, **kw: [cfg])
+    monkeypatch.setattr(routes, "load_client_config", lambda *a, **kw: cfg)
+    monkeypatch.setattr(billing, "get_client_usage_summary", lambda cid: {
+        "usage": {"minutes_pct": 80, "voice_minutes_used": 80},
+        "subscription": {"current_period_start": "2026-01-01", "included_voice_minutes": 100},
+    })
+    invoice = SimpleNamespace(id="inv", status="issued", created_at=datetime.now(UTC), invoice_number="1", total_inr=10)
+    monkeypatch.setattr(billing, "list_invoices", lambda **kw: [invoice])
+    rejected = DispatchResult("sms", "demo", False, "fake")
+    accepted = DispatchResult("sms", "demo", True, "fake")
+    send = AsyncMock(side_effect=[TimeoutError() if timeout else rejected] * 2 + [accepted] * 2)
+    monkeypatch.setattr(routes, "_dispatcher_for_billing", lambda _: SimpleNamespace(send_system_alert=send))
+    for expected in [0, 0 if timeout else 1, 0]:
+        sweep = await routes.execute_billing_sweep(settings, billing)
+        assert sweep["quota_alerts_emitted"] == len(sweep["dunning_actions"]) == expected
+    assert send.await_count == (2 if timeout else 4)
+
+
+def test_unknown_notice_requires_reconciliation_across_restarts(tmp_path):
+    db = str(tmp_path / "alerts.db")
+    billing = BillingStorage(sqlite_path=db)
+    args = {"client_id": "demo", "idempotency_key": "key", "alert_type": "quota_100", "detail": "test"}
+    token = billing.reserve_billing_alert(**args)
+    assert token and billing.reconcile_billing_alert("demo", "key", token, "unknown")
+    restarted = BillingStorage(sqlite_path=db)
+    assert not restarted.reserve_billing_alert(**args)
+    assert restarted.reconcile_billing_alert("demo", "key", token, "rejected")
+    retry = restarted.reserve_billing_alert(**args)
+    assert retry and retry != token
+    assert not billing.reconcile_billing_alert("demo", "key", token, "rejected")
+    assert restarted.reconcile_billing_alert("demo", "key", retry, "sent")
+    assert not billing.reserve_billing_alert(**args)

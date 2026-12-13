@@ -29,7 +29,7 @@ from ireceptionist.integrations import (
     SimulatedCalendarError,
 )
 from ireceptionist.integrations.billing_storage import BillingStorage
-from ireceptionist.integrations.messaging import visit_reference
+from ireceptionist.integrations.messaging import ConfirmationReport, visit_reference
 from ireceptionist.integrations.storage import QualificationStatus, is_placeholder_value
 from ireceptionist.integrations.telephony_storage import format_e164
 from ireceptionist.knowledge import KnowledgeStorage
@@ -424,7 +424,7 @@ class ReceptionistToolset:
                 if state.call_session_id:
                     storage.update_call_caller_number(state.call_session_id, final_phone)
             if (
-                state.last_lead_id is None
+                state.recorded_lead_id is None
                 and not is_placeholder_value(final_name)
                 and final_phone
             ):
@@ -449,6 +449,7 @@ class ReceptionistToolset:
                     qualification_notes=auto_note,
                     call_session_id=state.call_session_id,
                 )
+                state.recorded_lead_id = saved_lead.id
                 state.last_lead_id = saved_lead.id
 
             booking_id = str(uuid4())
@@ -458,8 +459,8 @@ class ReceptionistToolset:
                     project_name=project_name,
                     scheduled_start=start_dt,
                     scheduled_end=end_dt,
-                    calendar_event_id="",
-                    lead_id=state.last_lead_id,
+                    calendar_event_id=booking_id.replace("-", "") if calendar.is_live else "",
+                    lead_id=state.recorded_lead_id,
                     call_session_id=state.call_session_id,
                     confirmation_status="synchronization_pending",
                     booking_id=booking_id,
@@ -468,7 +469,7 @@ class ReceptionistToolset:
                 return json.dumps({"error": str(exc)})
 
             is_prod = app_env.lower() == "production"
-            cal_event_id = ""
+            cal_event_id = booking.calendar_event_id
             cal_html_link = ""
             final_status = "confirmed"
             cal_start = start_dt
@@ -484,6 +485,7 @@ class ReceptionistToolset:
                         calendar_id=config.integrations.google_calendar_id,
                         notes=notes,
                         allow_dry_run=not is_prod,
+                        event_id=cal_event_id,
                     )
                 cal_event_id = cal_result.event_id
                 cal_html_link = cal_result.html_link
@@ -510,27 +512,45 @@ class ReceptionistToolset:
                 manage_token = create_visit_manage_token(booking.id, settings)
                 base_url = settings.public_base_url.strip().rstrip("/")
                 manage_url = f"{base_url}/visit/{booking.id}?token={manage_token}"
-            report = await messaging.send_visit_confirmations(
-                agency_name=config.agency.name,
-                project_name=project_name,
-                visit_time_display=visit_time_display,
-                prospect_name=final_name,
-                prospect_phone=final_phone,
-                agent_name=config.agency.failover_agent_name,
-                agent_phone=config.agency.failover_agent_phone,
-                calendar_link=cal_html_link,
-                manage_url=manage_url,
-                webhook_url=config.integrations.notification_webhook_url,
-                whatsapp_enabled=config.integrations.whatsapp_enabled,
-                sms_enabled=config.integrations.sms_enabled,
-                booking_id=booking.id,
-                confirmation_status=final_status,
+            try:
+                report = await messaging.send_visit_confirmations(
+                    agency_name=config.agency.name,
+                    project_name=project_name,
+                    visit_time_display=visit_time_display,
+                    prospect_name=final_name,
+                    prospect_phone=final_phone,
+                    agent_name=config.agency.failover_agent_name,
+                    agent_phone=config.agency.failover_agent_phone,
+                    calendar_link=cal_html_link,
+                    manage_url=manage_url,
+                    webhook_url=config.integrations.notification_webhook_url,
+                    whatsapp_enabled=config.integrations.whatsapp_enabled,
+                    sms_enabled=config.integrations.sms_enabled,
+                    booking_id=booking.id,
+                    confirmation_status=final_status,
+                )
+
+            except Exception:
+                logging.getLogger(__name__).warning("Visit notification failed", exc_info=True)
+                report = ConfirmationReport()
+            channels = {
+                result.channel for result in report.results
+                if result.delivered and result.recipient == final_phone
+            }
+            instruction = (
+                "Confirm the project and visit time."
+                if final_status == "confirmed"
+                else "Explain that the visit request is pending calendar verification."
             )
+            if channels & {"whatsapp", "sms"} and getattr(messaging, "_provider", "") != "dry_run":
+                names = " and ".join(name for key, name in (("whatsapp", "WhatsApp"), ("sms", "SMS")) if key in channels)
+                instruction += f" Say the visit details were sent by {names}."
+            instruction += " Do not read IDs aloud."
 
             booking = storage.update_booking_details(
                 booking.id,
-                whatsapp_dispatched=report.whatsapp_sent,
-                sms_dispatched=report.sms_sent,
+                whatsapp_dispatched="whatsapp" in channels,
+                sms_dispatched="sms" in channels,
             ) or booking
             provider = getattr(messaging, "_provider", "dry_run")
             if billing is not None:
@@ -552,9 +572,9 @@ class ReceptionistToolset:
                     "calendar_event_id": cal_event_id,
                     "project_name": project_name,
                     "visit_time": visit_time_display,
-                    "whatsapp_dispatched": report.whatsapp_sent,
-                    "sms_dispatched": report.sms_sent,
-                    "instruction": "Confirm only project_name and visit_time politely. Do NOT read booking_id, visit_id or UUID codes aloud; tell the caller the visit ID is sent on WhatsApp/SMS.",
+                    "whatsapp_dispatched": "whatsapp" in channels,
+                    "sms_dispatched": "sms" in channels,
+                    "instruction": instruction,
                 }
             )
 
@@ -696,17 +716,10 @@ class ReceptionistToolset:
             duration = config.integrations.visit_duration_minutes
             new_end = new_start + timedelta(minutes=duration)
             cal_link = ""
-            try:
-                if existing.calendar_event_id:
-                    new_start, new_end = await asyncio.to_thread(
-                        calendar.reschedule_event,
-                        event_id=existing.calendar_event_id,
-                        new_start=new_start,
-                        duration_minutes=duration,
-                        calendar_id=config.integrations.google_calendar_id,
-                    )
-            except Exception as exc:  # noqa: BLE001
-                return json.dumps({"error": str(exc)})
+            if not existing.calendar_event_id and existing.confirmation_status in {
+                "synchronization_pending", "reconciliation_required",
+            }:
+                return json.dumps({"error": "Calendar verification pending."})
             try:
                 updated = await asyncio.to_thread(
                     storage.reschedule_booking,
@@ -714,9 +727,13 @@ class ReceptionistToolset:
                     new_start,
                     new_end,
                     confirmation_status="rescheduled",
+                    calendar=calendar,
+                    calendar_id=config.integrations.google_calendar_id,
                 )
             except BookingConflictError as exc:
                 return json.dumps({"error": str(exc)})
+            if updated is None:
+                return json.dumps({"error": "Booking unavailable."})
             visit_display = new_start.astimezone(tz).strftime("%d %b %Y, %I:%M %p").replace(" 0", " ")
             if phone:
                 _fire_background(
@@ -739,7 +756,7 @@ class ReceptionistToolset:
                 {
                     "booking_id": existing.id,
                     "visit_id": visit_reference(existing.id),
-                    "confirmation_status": updated.confirmation_status if updated else "rescheduled",
+                    "confirmation_status": updated.confirmation_status,
                     "visit_time": visit_display,
                     "instruction": "Confirm the new date and time politely. Do NOT read booking_id or visit_id aloud.",
                 }
@@ -773,8 +790,10 @@ class ReceptionistToolset:
                         event_id=existing.calendar_event_id,
                         calendar_id=config.integrations.google_calendar_id,
                     )
-                except Exception:
-                    logging.getLogger(__name__).warning("Skipping calendar cancel for %s", existing.id, exc_info=True)
+                except Exception:  # noqa: BLE001 - leave the booking active
+                    return json.dumps({"error": "Calendar cancellation could not be verified."})
+            elif existing.confirmation_status in {"synchronization_pending", "reconciliation_required"}:
+                return json.dumps({"error": "Calendar verification pending."})
             await asyncio.to_thread(storage.update_booking_status, existing.id, "cancelled")
             if state.call_session_id:
                 await asyncio.to_thread(

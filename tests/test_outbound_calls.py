@@ -456,3 +456,39 @@ async def test_workflow_engine_voice_and_quiet_hours_fallback(
     assert len(plivo_calls) == 1
     assert len(msg_alerts) == 1
     assert wf2.id
+
+
+@pytest.mark.asyncio
+async def test_overnight_callback_rechecks_opt_out(monkeypatch):
+    from ireceptionist.settings import AppSettings
+
+    settings = AppSettings(_env_file=None, database_url="", app_env="test", call_connections_enabled=True,
+                           outbound_call_start_hour=9, outbound_call_end_hour=21)
+    store = OperationsStorage()
+    evening = datetime.now(UTC).replace(hour=18, minute=0) + timedelta(days=1)
+    opening = (evening + timedelta(days=1)).replace(hour=3, minute=30, second=0, microsecond=0)
+    profile = {"voice_consent": True, "event_id": "evt"}
+    monkeypatch.setattr("ireceptionist.operations.engine.lookup", lambda *a: profile)
+    job, _ = store.create_workflow_run(
+        client_id="demo", workflow_type="missed_call_callback", definition_version="1", opportunity_id=None,
+        idempotency_key="overnight", input_payload={"recipient_phone": "+910000000000", "channel": "voice",
+            "metadata": {"crm_consent": True, "crm_event": "evt"}},
+        action_tier=3, approval_required=False,
+    )
+    await execute_due_workflows(ops_storage=store, settings=settings, reference_now=evening)
+    assert job.attempt_count == 0 and job.scheduled_for == opening
+    assert not store.list_outcomes("demo")
+    profile["do_not_contact"] = True
+    await execute_due_workflows(ops_storage=store, settings=settings, reference_now=opening)
+    assert job.state == "cancelled" and job.attempt_count == 0
+
+
+@pytest.mark.parametrize("duration", [6, 45], ids=["silence", "voicemail"])
+def test_connection_alone_never_proves_acknowledgement(duration):
+    from ireceptionist.agent.voice_agent import _record_outbound_connection
+
+    store = OperationsStorage()
+    _record_outbound_connection(store, "demo", "wf", None, "ob", "session", duration)
+    evidence, = store.list_outcomes("demo")
+    assert evidence.stage == "action_delivered"
+    assert evidence.confidence == "low"

@@ -209,16 +209,9 @@ def test_mandatory_mobile_verification_and_full_crud_delete(tmp_path: Path) -> N
 
 
 def test_live_postgres_010_mobile_otp_roundtrip() -> None:
-    dsn = os.environ.get("DATABASE_URL", "").strip()
-    if not dsn:
-        env_p = Path(".env")
-        if env_p.is_file():
-            for line in env_p.read_text(encoding="utf-8").splitlines():
-                if line.startswith("DATABASE_URL="):
-                    dsn = line.split("=", 1)[1].strip().strip('"').strip("'")
-                    break
+    dsn = os.environ.get("DISPOSABLE_CALL_TEST_DSN", "").strip()
     if not dsn.startswith(("postgresql://", "postgres://")):
-        pytest.skip("DATABASE_URL not configured.")
+        pytest.skip("DISPOSABLE_CALL_TEST_DSN not configured.")
 
     auth = AuthStorage(database_url=dsn)
     email = f"otp_{uuid4().hex[:8]}@darion.example"

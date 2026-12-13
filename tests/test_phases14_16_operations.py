@@ -390,3 +390,42 @@ def test_live_postgres_006_operations_rls() -> None:
                 cur.execute(f"DELETE FROM {tbl} WHERE client_id IN (%s, %s)", (tenant_a, tenant_b))
             conn.commit()
         close_all_pg_pools()
+
+
+@pytest.mark.asyncio
+async def test_mixed_internal_rejected_and_unknown_dispatch(tmp_path):
+    from unittest.mock import AsyncMock
+
+    from ireceptionist.integrations.messaging import DispatchResult
+
+    store = OperationsStorage()
+    dispatcher = MessagingDispatcher(provider="dry_run")
+    dispatcher.send_system_alert = AsyncMock(side_effect=[
+        DispatchResult("sms", "demo", False, "fake"), TimeoutError(),
+        DispatchResult("sms", "demo", True, "fake"),
+    ])
+    jobs = [
+        store.create_workflow_run(
+            client_id="demo", workflow_type=kind, definition_version="1", opportunity_id=None,
+            idempotency_key=str(i), input_payload={"recipient_phone": "+910000000000"},
+            action_tier=1, approval_required=False,
+        )[0]
+        for i, kind in enumerate(["business_report", "human_escalation", "human_escalation", "human_escalation", "staff_assignment"])
+    ]
+    await execute_due_workflows(ops_storage=store, settings=_ops_settings(tmp_path), dispatcher=dispatcher)
+    assert [job.state for job in jobs] == ["completed", "scheduled", "paused", "completed", "completed"]
+    assert [e.workflow_run_id for e in store.list_outcomes("demo") if e.stage == "provider_accepted"] == [jobs[3].id]
+
+
+@pytest.mark.asyncio
+async def test_provider_timeout_stops_sms_fallback(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    import httpx
+
+    dispatcher = MessagingDispatcher(provider="twilio")
+    send = AsyncMock(side_effect=httpx.ReadTimeout("response lost"))
+    monkeypatch.setattr(dispatcher, "_send_twilio", send)
+    with pytest.raises(httpx.ReadTimeout):
+        await dispatcher.send_system_alert(recipient_phone="+910000000000", message="alert")
+    send.assert_awaited_once()

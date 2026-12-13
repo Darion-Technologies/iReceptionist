@@ -139,7 +139,31 @@ export function ClientPortalPage() {
 
   // Transcript inspector
   const dashboardRequest = useRef(0);
-  const [selectedCall, setSelectedCall] = useState<{ clientId: string; id: string } | null>(null);
+  const requestedId = searchParams.get('call');
+  const [lookup, setLookup] = useState<{ id: string; call: CallSessionRecord | null } | null>(null);
+  const inLog = data.calls.some(call => call.id === requestedId && call.client_id === clientId);
+  const linked = lookup?.id === requestedId && !inLog ? lookup.call : null;
+
+  useEffect(() => {
+    if (activeNav !== 'calls' || loading || requestedId === null || inLog) {
+      setLookup(null);
+      return;
+    }
+    const request = new AbortController();
+    const unavailable = () => {
+      if (!request.signal.aborted) setLookup({ id: requestedId, call: null });
+    };
+    if (!requestedId) unavailable();
+    else apiFetch<CallSessionRecord>(
+      `/api/v1/calls/${encodeURIComponent(requestedId)}?client_id=${encodeURIComponent(clientId)}`,
+      { signal: request.signal }
+    ).then(call => {
+      if (request.signal.aborted) return;
+      if (call.id !== requestedId || call.client_id !== clientId) unavailable();
+      else setLookup({ id: requestedId, call });
+    }).catch(unavailable);
+    return () => request.abort();
+  }, [activeNav, loading, clientId, requestedId, inLog]);
   const [transcript, setTranscript] = useState<{
     clientId: string;
     callId: string;
@@ -151,16 +175,18 @@ export function ClientPortalPage() {
     if (data.client.client_id !== clientId) return [];
     // A lost worker can leave an old session open indefinitely. Keep its history visible.
     const staleBefore = Date.now() - 24 * 60 * 60 * 1000;
-    return data.calls.map((call) =>
+    const calls = data.calls.filter(call => call.client_id === clientId);
+    if (linked) calls.push(linked);
+    return calls.map((call) =>
       call.status === 'active' && (call.ended_at || Date.parse(call.started_at) < staleBefore)
         ? { ...call, status: 'unverified' }
         : call
     );
-  }, [data.calls, data.client.client_id, clientId]);
+  }, [data.calls, data.client.client_id, clientId, linked]);
   const activeCalls = workspaceCalls.filter((call) => call.status === 'active');
-  const selectedCallId = selectedCall?.clientId === clientId
-    ? selectedCall.id
-    : workspaceCalls.find(call => call.id === searchParams.get('call'))?.id ?? activeCalls[0]?.id ?? workspaceCalls[0]?.id ?? null;
+  const selectedCallId = requestedId !== null
+    ? workspaceCalls.find(call => call.id === requestedId)?.id ?? null
+    : activeCalls[0]?.id ?? workspaceCalls[0]?.id ?? null;
   const watchingLive = activeCalls.some((call) => call.id === selectedCallId);
   const [refreshFailed, setRefreshFailed] = useState(false);
   const currentTranscript = transcript?.clientId === clientId && transcript.callId === selectedCallId ? transcript : null;
@@ -227,6 +253,7 @@ export function ClientPortalPage() {
     globalThis.setTimeout(() => setToast(null), 3200);
   };
 
+  const workspaceRequest = useRef<AbortController | null>(null);
   const loadSlots = async (id: string, dateStr: string) => {
     const key = `${id}/${dateStr}`;
     if (!dateStr || key !== activeTimelineKey.current) return;
@@ -234,7 +261,7 @@ export function ClientPortalPage() {
     setSlotResult(null);
     try {
       const res = await apiFetch<ClientSlotsResponse>(
-        `/api/v1/clients/${encodeURIComponent(id)}/slots?date=${encodeURIComponent(dateStr)}`
+        `/api/v1/clients/${encodeURIComponent(id)}/slots?date=${encodeURIComponent(dateStr)}`, { signal: workspaceRequest.current?.signal }
       );
       if (request === slotRequest.current) setSlotResult({ key, data: res });
     } catch {
@@ -243,8 +270,10 @@ export function ClientPortalPage() {
   };
 
   const selectCallTranscript = (callId: string, switchTab = true) => {
-    setSelectedCall({ clientId, id: callId });
-    if (switchTab) setActiveNav('calls');
+    const next = new URLSearchParams(searchParams);
+    next.set('call', callId);
+    if (switchTab) next.set('section', 'calls');
+    setSearchParams(next, { preventScrollReset: true });
   };
 
   useEffect(() => {
@@ -305,7 +334,7 @@ export function ClientPortalPage() {
     setLoadError(null);
     try {
       const res = await apiFetch<ClientDashboardResponse>(
-        `/api/v1/clients/${encodeURIComponent(id)}/dashboard`
+        `/api/v1/clients/${encodeURIComponent(id)}/dashboard`, { signal: workspaceRequest.current?.signal }
       );
       if (request !== dashboardRequest.current) return;
       setData({ ...res, isFallback: false });
@@ -327,7 +356,7 @@ export function ClientPortalPage() {
       if (request !== dashboardRequest.current) return;
       setData(createEmptyDashboard(id));
       setBookProject('');
-      setSelectedCall((current) => current?.clientId === id ? null : current);
+      setLookup(null);
       setLoadError(
         err instanceof Error ? err.message : 'Unable to load dashboard from PostgreSQL API.'
       );
@@ -339,14 +368,14 @@ export function ClientPortalPage() {
   const loadUsage = async (id: string) => {
     try {
       const [u, invRes] = await Promise.all([
-        apiFetch<ClientUsageSummary>(`/api/v1/clients/${encodeURIComponent(id)}/usage`),
+        apiFetch<ClientUsageSummary>(`/api/v1/clients/${encodeURIComponent(id)}/usage`, { signal: workspaceRequest.current?.signal }),
         apiFetch<{
           invoices: InvoiceItem[];
           cashfree_configured?: boolean;
           cashfree_env?: 'sandbox' | 'production';
           direct_upi_configured?: boolean;
           merchant_upi_id?: string;
-        }>(`/api/v1/clients/${encodeURIComponent(id)}/invoices`).catch(() => ({
+        }>(`/api/v1/clients/${encodeURIComponent(id)}/invoices`, { signal: workspaceRequest.current?.signal }).catch(() => ({
           invoices: [],
           cashfree_configured: false,
           cashfree_env: 'sandbox' as const,
@@ -379,7 +408,7 @@ export function ClientPortalPage() {
   const loadSupport = async (id: string) => {
     try {
       const s = await apiFetch<ClientSupportResponse>(
-        `/api/v1/clients/${encodeURIComponent(id)}/support`
+        `/api/v1/clients/${encodeURIComponent(id)}/support`, { signal: workspaceRequest.current?.signal }
       );
       setSupportData(s);
     } catch {
@@ -388,12 +417,19 @@ export function ClientPortalPage() {
   };
 
   useEffect(() => {
+    const request = new AbortController();
+    workspaceRequest.current = request;
     void loadDashboard(clientId);
     void loadUsage(clientId);
     void loadSupport(clientId);
-    apiFetch<TeamMember[]>(`/api/v1/clients/${encodeURIComponent(clientId)}/members`)
+    apiFetch<TeamMember[]>(`/api/v1/clients/${encodeURIComponent(clientId)}/members`, { signal: workspaceRequest.current?.signal })
       .then(setMembers)
       .catch(() => setMembers([]));
+    return () => {
+      request.abort();
+      dashboardRequest.current++;
+      slotRequest.current++;
+    };
   }, [clientId]);
 
   useEffect(() => {
@@ -714,7 +750,7 @@ export function ClientPortalPage() {
     setActionBusy(true);
     try {
       await apiFetch(`/api/v1/calls/${encodeURIComponent(callSessionId)}`, { method: 'DELETE' });
-      setSelectedCall((current) => current?.id === callSessionId ? null : current);
+      setLookup(null);
       await loadDashboard(clientId);
       showToast('Call session deleted.');
     } catch (err) {
@@ -835,7 +871,7 @@ export function ClientPortalPage() {
     try {
       await operationsApi.updateMemberRole(data.client.client_id, m.id, nextRole);
       const refreshed = await apiFetch<TeamMember[]>(
-        `/api/v1/clients/${encodeURIComponent(data.client.client_id)}/members`
+        `/api/v1/clients/${encodeURIComponent(data.client.client_id)}/members`, { signal: workspaceRequest.current?.signal }
       );
       setMembers(refreshed);
       showToast(`Updated role for ${m.full_name}.`);
@@ -853,7 +889,7 @@ export function ClientPortalPage() {
     try {
       await operationsApi.removeMember(data.client.client_id, m.id);
       const refreshed = await apiFetch<TeamMember[]>(
-        `/api/v1/clients/${encodeURIComponent(data.client.client_id)}/members`
+        `/api/v1/clients/${encodeURIComponent(data.client.client_id)}/members`, { signal: workspaceRequest.current?.signal }
       );
       setMembers(refreshed);
       showToast(`Removed ${m.full_name}.`);
@@ -873,13 +909,14 @@ export function ClientPortalPage() {
         `/api/v1/clients/${encodeURIComponent(data.client.client_id)}/invites`,
         {
           method: 'POST',
+          signal: workspaceRequest.current?.signal,
           body: JSON.stringify({ email: inviteEmail, role: inviteRole }),
         }
       );
       setInviteEmail('');
       setLastInviteUrl(res.invite_url ? `${window.location.origin}${res.invite_url}` : null);
       const updated = await apiFetch<TeamMember[]>(
-        `/api/v1/clients/${encodeURIComponent(data.client.client_id)}/members`
+        `/api/v1/clients/${encodeURIComponent(data.client.client_id)}/members`, { signal: workspaceRequest.current?.signal }
       );
       setMembers(updated);
       showToast(
@@ -1282,6 +1319,11 @@ export function ClientPortalPage() {
         />
       )}
 
+      {activeNav === 'calls' && requestedId !== null && !selectedCallId && !loading && (
+        <p role="status" className="text-sm text-amber-900">
+          {lookup?.id === requestedId ? 'The requested call is unavailable.' : 'Loading requested call…'}
+        </p>
+      )}
       {activeNav === 'calls' && refreshFailed && (
         <p role="status" className="text-sm text-amber-900">Call log updates paused. Retrying automatically…</p>
       )}

@@ -155,6 +155,9 @@ export function ClientCallsPanel({
             {selected && <p className="mt-1 wrap-break-word text-sm text-tx-secondary">{callerLabel(selected)} · {formatSlotTime(selected.started_at, timezone)}</p>}
           </header>
           <div className="space-y-4 p-4">
+            {selected?.metadata?.recording_error && (
+              <p role="alert" className="mt-2 text-sm text-amber-900">This recording could not be saved.</p>
+            )}
             {selected && !live && selected.caller_number !== 'ERASED' && (
               <CallAudio key={selected.id} id={selected.id} player={player} onTime={time => setAudio(prev =>
                 time === null ? null : {id:selected.id, time, start: prev?.id === selected.id ? prev.start : time})} />

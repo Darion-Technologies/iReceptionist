@@ -14,6 +14,7 @@ from uuid import uuid4
 
 from psycopg.rows import dict_row
 
+from ireceptionist.integrations.calendar import CalendarService
 from ireceptionist.integrations.pg_pool import pg_connection, pg_pipeline
 
 QualificationStatus = Literal["qualified", "nurture", "unqualified"]
@@ -134,6 +135,15 @@ class SiteVisitBookingRecord:
     sms_dispatched: bool = False
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
 
+    pending_start: datetime | None = None
+    pending_end: datetime | None = None
+
+    def overlaps(self, start: datetime, end: datetime) -> bool:
+        return (self.scheduled_start < end and self.scheduled_end > start) or (
+            self.pending_start is not None and self.pending_end is not None
+            and self.pending_start < end and self.pending_end > start
+        )
+
 
 @dataclass
 class ReturningCallerProfile:
@@ -194,6 +204,16 @@ class CallStorage:
             Path(self._sqlite_path).parent.mkdir(parents=True, exist_ok=True)
             with self._sqlite_conn() as conn:
                 conn.executescript(_SQLITE_SCHEMA)
+                conn.execute("BEGIN IMMEDIATE")
+                columns = {row[1] for row in conn.execute("PRAGMA table_info(site_visit_bookings)")}
+                for name in ("pending_start", "pending_end"):
+                    if name not in columns:
+                        conn.execute(f"ALTER TABLE site_visit_bookings ADD COLUMN {name} TEXT")
+                conn.commit()
+                if "erased_at" not in {r[1] for r in conn.execute("PRAGMA table_info(call_sessions)")}:
+                    conn.execute("ALTER TABLE call_sessions ADD COLUMN erased_at TEXT")
+                    conn.execute("UPDATE call_sessions SET erased_at=CURRENT_TIMESTAMP WHERE caller_number='ERASED'")
+                conn.commit()
 
     @property
     def is_postgres_enabled(self) -> bool:
@@ -274,7 +294,7 @@ class CallStorage:
                     session_id = existing["id"]
                     now = _parse_dt(existing["started_at"])
                     conn.execute(
-                        "UPDATE call_sessions SET caller_number = ? WHERE id = ?",
+                        "UPDATE call_sessions SET caller_number = ? WHERE id = ? AND erased_at IS NULL",
                         (caller_number, session_id),
                     )
                 else:
@@ -405,18 +425,18 @@ class CallStorage:
         if self.is_postgres_enabled:
             with pg_connection(self._database_url, tenant_id="*") as conn:
                 conn.execute(
-                    "UPDATE call_sessions SET caller_number = %s WHERE id = %s::uuid",
+                    "UPDATE call_sessions SET caller_number = %s WHERE id = %s::uuid AND caller_number <> 'ERASED'",
                     (clean, call_session_id),
                 )
                 conn.commit()
         elif self.is_sqlite_enabled:
             with self._sqlite_conn() as conn:
                 conn.execute(
-                    "UPDATE call_sessions SET caller_number = ? WHERE id = ?",
+                    "UPDATE call_sessions SET caller_number = ? WHERE id = ? AND erased_at IS NULL",
                     (clean, call_session_id),
                 )
                 conn.commit()
-        if call_session_id in self._sessions:
+        if call_session_id in self._sessions and self._sessions[call_session_id].caller_number != "ERASED":
             self._sessions[call_session_id].caller_number = clean
 
     def update_call_metadata(
@@ -473,9 +493,11 @@ class CallStorage:
                 conn.execute(
                     """
                     INSERT INTO call_transcripts (call_session_id, speaker, content, created_at, metadata)
-                    VALUES (?, ?, ?, ?, ?)
+                    SELECT ?, ?, ?, ?, ? WHERE EXISTS (
+                        SELECT 1 FROM call_sessions WHERE id = ? AND erased_at IS NULL
+                    )
                     """,
-                    (call_session_id, speaker, content, now.isoformat(), json.dumps(meta)),
+                    (call_session_id, speaker, content, now.isoformat(), json.dumps(meta), call_session_id),
                 )
                 conn.commit()
 
@@ -486,7 +508,10 @@ class CallStorage:
             created_at=now,
             metadata=meta,
         )
-        self._transcripts.append(entry)
+        if not self.is_postgres_enabled and not self.is_sqlite_enabled:
+            session = self._sessions.get(call_session_id)
+            if session is None or session.caller_number != "ERASED":
+                self._transcripts.append(entry)
         return entry
 
     def save_lead(
@@ -542,9 +567,17 @@ class CallStorage:
                             now,
                         ),
                     )
+                    if cur.rowcount != 1:
+                        raise ValueError("Call erased or unavailable")
                 conn.commit()
         elif self.is_sqlite_enabled:
             with self._sqlite_conn() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                if call_session_id and conn.execute(
+                    "SELECT 1 FROM call_sessions WHERE id=? AND erased_at IS NOT NULL",
+                    (call_session_id,),
+                ).fetchone():
+                    raise ValueError("Call erased")
                 conn.execute(
                     """
                     INSERT INTO qualified_leads (
@@ -573,6 +606,13 @@ class CallStorage:
                     ),
                 )
                 conn.commit()
+
+        elif (
+            call_session_id
+            and (parent := self._sessions.get(call_session_id))
+            and parent.caller_number == "ERASED"
+        ):
+            raise ValueError("Call erased")
 
         record = LeadRecord(
             id=lead_id,
@@ -627,11 +667,11 @@ class CallStorage:
                         SELECT 1 FROM site_visit_bookings
                         WHERE client_id = %s
                           AND confirmation_status <> 'cancelled'
-                          AND scheduled_start < %s
-                          AND scheduled_end > %s
+                          AND ((scheduled_start < %s AND scheduled_end > %s)
+                               OR (pending_start < %s AND pending_end > %s))
                         LIMIT 1
                         """,
-                        (client_id, scheduled_end, scheduled_start),
+                        (client_id, scheduled_end, scheduled_start, scheduled_end, scheduled_start),
                     )
                     if cur.fetchone() is not None:
                         raise BookingConflictError(
@@ -671,7 +711,7 @@ class CallStorage:
                 conn.execute("BEGIN IMMEDIATE")
                 existing_rows = conn.execute(
                     """
-                    SELECT scheduled_start, scheduled_end FROM site_visit_bookings
+                    SELECT scheduled_start, scheduled_end, pending_start, pending_end FROM site_visit_bookings
                     WHERE client_id = ? AND confirmation_status != 'cancelled'
                     """,
                     (client_id,),
@@ -679,7 +719,10 @@ class CallStorage:
                 for row in existing_rows:
                     b_start = _parse_dt(row["scheduled_start"])
                     b_end = _parse_dt(row["scheduled_end"])
-                    if b_start < scheduled_end and b_end > scheduled_start:
+                    if (b_start < scheduled_end and b_end > scheduled_start) or (
+                        row["pending_start"] and _parse_dt(row["pending_start"]) < scheduled_end
+                        and _parse_dt(row["pending_end"]) > scheduled_start
+                    ):
                         conn.rollback()
                         raise BookingConflictError(
                             "Requested slot is already booked for this agency."
@@ -715,8 +758,7 @@ class CallStorage:
                     if (
                         existing.client_id == client_id
                         and existing.confirmation_status != "cancelled"
-                        and existing.scheduled_start < scheduled_end
-                        and existing.scheduled_end > scheduled_start
+                        and existing.overlaps(scheduled_start, scheduled_end)
                     ):
                         raise BookingConflictError(
                             "Requested slot is already booked for this agency."
@@ -1058,8 +1100,9 @@ class CallStorage:
         }
 
     def list_call_sessions(
-        self, client_id: str | None = None, *, limit: int | None = 100
+        self, client_id: str | None = None, *, limit: int | None = 100, offset: int = 0
     ) -> list[CallSessionRecord]:
+        offset = max(0, offset)
         eff_limit = max(1, int(limit)) if limit is not None else 1_000_000_000
         if self.is_postgres_enabled:
             with pg_pipeline(
@@ -1069,26 +1112,26 @@ class CallStorage:
             ) as conn:
                 if client_id:
                     q = conn.execute(
-                        "SELECT * FROM call_sessions WHERE client_id = %s ORDER BY started_at DESC LIMIT %s",
-                        (client_id, eff_limit),
+                        "SELECT * FROM call_sessions WHERE client_id = %s ORDER BY started_at DESC, id DESC LIMIT %s OFFSET %s",
+                        (client_id, eff_limit, offset),
                     )
                 else:
                     q = conn.execute(
-                        "SELECT * FROM call_sessions ORDER BY started_at DESC LIMIT %s",
-                        (eff_limit,),
+                        "SELECT * FROM call_sessions ORDER BY started_at DESC, id DESC LIMIT %s OFFSET %s",
+                        (eff_limit, offset),
                     )
             return [self._row_to_call_session(r) for r in q.fetchall()]
         if self.is_sqlite_enabled:
             with self._sqlite_conn() as conn:
                 if client_id:
                     rows = conn.execute(
-                        "SELECT * FROM call_sessions WHERE client_id = ? ORDER BY started_at DESC LIMIT ?",
-                        (client_id, eff_limit),
+                        "SELECT * FROM call_sessions WHERE client_id = ? ORDER BY started_at DESC, id DESC LIMIT ? OFFSET ?",
+                        (client_id, eff_limit, offset),
                     ).fetchall()
                 else:
                     rows = conn.execute(
-                        "SELECT * FROM call_sessions ORDER BY started_at DESC LIMIT ?",
-                        (eff_limit,),
+                        "SELECT * FROM call_sessions ORDER BY started_at DESC, id DESC LIMIT ? OFFSET ?",
+                        (eff_limit, offset),
                     ).fetchall()
                 return [
                     CallSessionRecord(
@@ -1109,7 +1152,8 @@ class CallStorage:
         sessions = list(self._sessions.values())
         if client_id:
             sessions = [s for s in sessions if s.client_id == client_id]
-        return sorted(sessions, key=lambda item: item.started_at, reverse=True)
+        sessions.sort(key=lambda item: (item.started_at, item.id), reverse=True)
+        return sessions[offset : offset + eff_limit]
 
     def get_lead(self, lead_id: str) -> LeadRecord | None:
         if self.is_postgres_enabled:
@@ -1225,23 +1269,7 @@ class CallStorage:
                         "SELECT * FROM site_visit_bookings ORDER BY scheduled_start ASC LIMIT ?",
                         (eff_limit,),
                     ).fetchall()
-                return [
-                    SiteVisitBookingRecord(
-                        id=r["id"],
-                        client_id=r["client_id"],
-                        project_name=r["project_name"],
-                        scheduled_start=_parse_dt(r["scheduled_start"]),
-                        scheduled_end=_parse_dt(r["scheduled_end"]),
-                        calendar_event_id=r["calendar_event_id"],
-                        lead_id=r["lead_id"],
-                        call_session_id=r["call_session_id"],
-                        confirmation_status=r["confirmation_status"],
-                        whatsapp_dispatched=bool(r["whatsapp_dispatched"]),
-                        sms_dispatched=bool(r["sms_dispatched"]),
-                        created_at=_parse_dt(r["created_at"]),
-                    )
-                    for r in rows
-                ]
+                return [self._row_to_booking(row, is_sqlite=True) for row in rows]
 
         bookings = list(self._bookings.values())
         if client_id:
@@ -1309,6 +1337,8 @@ class CallStorage:
             scheduled_start=_parse_dt(r["scheduled_start"]) if is_sqlite else r["scheduled_start"],
             scheduled_end=_parse_dt(r["scheduled_end"]) if is_sqlite else r["scheduled_end"],
             calendar_event_id=r["calendar_event_id"],
+            pending_start=_parse_dt(r["pending_start"]) if r["pending_start"] else None,
+            pending_end=_parse_dt(r["pending_end"]) if r["pending_end"] else None,
             lead_id=r["lead_id"] if is_sqlite else (str(r["lead_id"]) if r["lead_id"] else None),
             call_session_id=(
                 r["call_session_id"]
@@ -1377,113 +1407,154 @@ class CallStorage:
             return self._bookings[booking_id]
         return None
 
+    def _hold_move(self, booking_id: str, start: datetime, end: datetime) -> tuple[SiteVisitBookingRecord, bool]:
+        """Serialize with reserve_booking. Only the first requester can patch Google."""
+        def check(record: SiteVisitBookingRecord) -> bool:
+            if record.confirmation_status == "cancelled":
+                raise BookingConflictError("Booking has been cancelled.")
+            if record.pending_start is None:
+                return True
+            if (record.pending_start, record.pending_end) != (start, end):
+                raise BookingConflictError("Another calendar change is pending.")
+            return False
+
+        conflict = "Requested reschedule slot is already booked."
+        if self.is_postgres_enabled:
+            with pg_connection(self._database_url, row_factory=dict_row, tenant_id="*") as conn:
+                row = conn.execute(
+                    "SELECT client_id FROM site_visit_bookings WHERE id = %s::uuid", (booking_id,)
+                ).fetchone()
+                if not row:
+                    raise BookingConflictError("Booking unavailable.")
+                client = row["client_id"]
+                conn.execute("SELECT pg_advisory_xact_lock(hashtext('booking:' || %s))", (client,))
+                row = conn.execute(
+                    "SELECT * FROM site_visit_bookings WHERE id = %s::uuid FOR UPDATE", (booking_id,)
+                ).fetchone()
+                if not row:
+                    raise BookingConflictError("Booking unavailable.")
+                record = self._row_to_booking(row)
+                if not check(record):
+                    return record, False
+                if conn.execute(
+                    """SELECT 1 FROM site_visit_bookings
+                       WHERE client_id = %s AND id <> %s::uuid AND confirmation_status <> 'cancelled'
+                         AND ((scheduled_start < %s AND scheduled_end > %s)
+                           OR (pending_start < %s AND pending_end > %s)) LIMIT 1""",
+                    (client, booking_id, end, start, end, start),
+                ).fetchone():
+                    raise BookingConflictError(conflict)
+                conn.execute(
+                    "UPDATE site_visit_bookings SET pending_start=%s, pending_end=%s WHERE id=%s::uuid",
+                    (start, end, booking_id),
+                )
+                conn.commit()
+                return record, True
+        if self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute("SELECT * FROM site_visit_bookings WHERE id=?", (booking_id,)).fetchone()
+                if not row:
+                    raise BookingConflictError("Booking unavailable.")
+                record = self._row_to_booking(row, is_sqlite=True)
+                if not check(record):
+                    return record, False
+                others = conn.execute(
+                    """SELECT * FROM site_visit_bookings WHERE client_id=? AND id!=?
+                       AND confirmation_status!='cancelled'""", (record.client_id, booking_id),
+                )
+                if any(self._row_to_booking(r, is_sqlite=True).overlaps(start, end) for r in others):
+                    raise BookingConflictError(conflict)
+                conn.execute(
+                    "UPDATE site_visit_bookings SET pending_start=?, pending_end=? WHERE id=?",
+                    (start.isoformat(), end.isoformat(), booking_id),
+                )
+                conn.commit()
+                return record, True
+        with self._booking_lock:
+            if booking_id not in self._bookings:
+                raise BookingConflictError("Booking unavailable.")
+            record = self._bookings[booking_id]
+            if not check(record):
+                return record, False
+            for other in self._bookings.values():
+                if (other.id != booking_id and other.client_id == record.client_id
+                        and other.confirmation_status != "cancelled" and other.overlaps(start, end)):
+                    raise BookingConflictError(conflict)
+            record.pending_start, record.pending_end = start, end
+            return record, True
+
+    def _finish_move(self, booking_id: str, start: datetime, end: datetime, status: str | None) -> None:
+        # A definite rejection clears only the hold. A stale response cannot resurrect a cancellation.
+        sql = """UPDATE site_visit_bookings SET
+                 scheduled_start=CASE WHEN %s THEN pending_start ELSE scheduled_start END,
+                 scheduled_end=CASE WHEN %s THEN pending_end ELSE scheduled_end END,
+                 confirmation_status=COALESCE(%s, confirmation_status),
+                 pending_start=NULL, pending_end=NULL
+                 WHERE id=%s AND pending_start=%s AND pending_end=%s AND confirmation_status!='cancelled'"""
+        args = (status is not None, status is not None, status, booking_id)
+        if self.is_postgres_enabled:
+            with pg_connection(self._database_url, tenant_id="*") as conn:
+                conn.execute(sql, (*args, start, end))
+                conn.commit()
+        elif self.is_sqlite_enabled:
+            with self._sqlite_conn() as conn:
+                conn.execute(sql.replace("%s", "?"), (*args, start.isoformat(), end.isoformat()))
+                conn.commit()
+        else:
+            with self._booking_lock:
+                record = self._bookings.get(booking_id)
+                if (record and record.confirmation_status != "cancelled"
+                        and (record.pending_start, record.pending_end) == (start, end)):
+                    if status is not None:
+                        record.scheduled_start, record.scheduled_end = start, end
+                        record.confirmation_status = status
+                    record.pending_start = record.pending_end = None
+
     def reschedule_booking(
         self,
         booking_id: str,
         scheduled_start: datetime,
         scheduled_end: datetime,
         confirmation_status: str = "rescheduled",
+        *,
+        calendar: CalendarService | None = None,
+        calendar_id: str | None = None,
     ) -> SiteVisitBookingRecord | None:
-        if self.is_postgres_enabled:
-            with (
-                pg_connection(
-                    self._database_url,
-                    row_factory=dict_row,
-                    tenant_id="*",
-                ) as conn,
-                conn.cursor() as cur,
-            ):
-                cur.execute(
-                    "SELECT client_id FROM site_visit_bookings WHERE id = %s::uuid",
-                    (booking_id,),
-                )
-                target = cur.fetchone()
-                if not target:
-                    return None
-                cur.execute(
-                    "SELECT pg_advisory_xact_lock(hashtext('booking:' || %s))",
-                    (target["client_id"],),
-                )
-                cur.execute(
-                    """
-                    SELECT 1 FROM site_visit_bookings
-                    WHERE client_id = %s
-                      AND id <> %s::uuid
-                      AND confirmation_status <> 'cancelled'
-                      AND scheduled_start < %s
-                      AND scheduled_end > %s
-                    LIMIT 1
-                    """,
-                    (target["client_id"], booking_id, scheduled_end, scheduled_start),
-                )
-                if cur.fetchone() is not None:
-                    raise BookingConflictError("Requested reschedule slot is already booked.")
-                cur.execute(
-                    """
-                    UPDATE site_visit_bookings
-                    SET scheduled_start = %s, scheduled_end = %s, confirmation_status = %s
-                    WHERE id = %s::uuid RETURNING *
-                    """,
-                    (scheduled_start, scheduled_end, confirmation_status, booking_id),
-                )
-                r = cur.fetchone()
-                conn.commit()
-                return self._row_to_booking(r) if r else None
-        if self.is_sqlite_enabled:
-            with self._sqlite_conn() as conn:
-                conn.execute("BEGIN IMMEDIATE")
-                target = conn.execute(
-                    "SELECT client_id FROM site_visit_bookings WHERE id = ?",
-                    (booking_id,),
-                ).fetchone()
-                if not target:
-                    conn.rollback()
-                    return None
-                others = conn.execute(
-                    """
-                    SELECT scheduled_start, scheduled_end FROM site_visit_bookings
-                    WHERE client_id = ? AND id != ? AND confirmation_status != 'cancelled'
-                    """,
-                    (target["client_id"], booking_id),
-                ).fetchall()
-                for row in others:
-                    o_start = _parse_dt(row["scheduled_start"])
-                    o_end = _parse_dt(row["scheduled_end"])
-                    if o_start < scheduled_end and o_end > scheduled_start:
-                        conn.rollback()
-                        raise BookingConflictError("Requested reschedule slot is already booked.")
-                cur = conn.execute(
-                    """
-                    UPDATE site_visit_bookings
-                    SET scheduled_start = ?, scheduled_end = ?, confirmation_status = ?
-                    WHERE id = ?
-                    """,
-                    (scheduled_start.isoformat(), scheduled_end.isoformat(), confirmation_status, booking_id),
-                )
-                conn.commit()
-                if cur.rowcount == 0:
-                    return None
-                r = conn.execute(
-                    "SELECT * FROM site_visit_bookings WHERE id = ?", (booking_id,)
-                ).fetchone()
-                return self._row_to_booking(r, is_sqlite=True) if r else None
-        with self._booking_lock:
-            if booking_id in self._bookings:
-                rec = self._bookings[booking_id]
-                for other in self._bookings.values():
-                    if (
-                        other.id != booking_id
-                        and other.client_id == rec.client_id
-                        and other.confirmation_status != "cancelled"
-                        and other.scheduled_start < scheduled_end
-                        and other.scheduled_end > scheduled_start
-                    ):
-                        raise BookingConflictError("Requested reschedule slot is already booked.")
-                rec.scheduled_start = scheduled_start
-                rec.scheduled_end = scheduled_end
-                rec.confirmation_status = confirmation_status
-                return rec
-        return None
+        if not self.get_booking(booking_id):
+            return None
+        start, end = scheduled_start, scheduled_end
+        record, owner = self._hold_move(booking_id, start, end)
+        if not owner:
+            start, end = record.pending_start, record.pending_end
+        if calendar and record.calendar_event_id:
+            event = {"event_id": record.calendar_event_id, "calendar_id": calendar_id}
+            applied = False
+            if owner:
+                try:
+                    calendar.reschedule_event(
+                        **event, new_start=start, duration_minutes=int((end - start).total_seconds() // 60)
+                    )
+                    applied = True
+                except ValueError as exc:
+                    self._finish_move(booking_id, start, end, None)
+                    raise BookingConflictError(str(exc)) from exc
+                except Exception:  # noqa: BLE001 - check provider state before retrying
+                    applied = False
+            if not applied:
+                try:
+                    applied = calendar.event_times(**event) == (start, end)
+                except Exception as exc:
+                    raise BookingConflictError("Calendar change pending reconciliation.") from exc
+                if not applied:
+                    raise BookingConflictError("Calendar change pending reconciliation.")
+        self._finish_move(booking_id, start, end, confirmation_status)
+        updated = self.get_booking(booking_id)
+        if not updated or updated.confirmation_status == "cancelled" or (
+            updated.scheduled_start, updated.scheduled_end
+        ) != (start, end):
+            raise BookingConflictError("Calendar change could not be verified.")
+        return updated
 
     def update_lead_status(
         self,
@@ -1506,7 +1577,7 @@ class CallStorage:
                         """
                         UPDATE qualified_leads
                         SET qualification_status = %s, qualification_notes = %s, updated_at = %s
-                        WHERE id = %s::uuid RETURNING *
+                        WHERE id = %s::uuid AND caller_phone <> 'ERASED' RETURNING *
                         """,
                         (qualification_status, notes, now, lead_id),
                     )
@@ -1515,7 +1586,7 @@ class CallStorage:
                         """
                         UPDATE qualified_leads
                         SET qualification_status = %s, updated_at = %s
-                        WHERE id = %s::uuid RETURNING *
+                        WHERE id = %s::uuid AND caller_phone <> 'ERASED' RETURNING *
                         """,
                         (qualification_status, now, lead_id),
                     )
@@ -1544,12 +1615,12 @@ class CallStorage:
             with self._sqlite_conn() as conn:
                 if notes is not None:
                     cur = conn.execute(
-                        "UPDATE qualified_leads SET qualification_status = ?, qualification_notes = ?, updated_at = ? WHERE id = ?",
+                        "UPDATE qualified_leads SET qualification_status = ?, qualification_notes = ?, updated_at = ? WHERE id = ? AND caller_phone <> 'ERASED'",
                         (qualification_status, notes, now.isoformat(), lead_id),
                     )
                 else:
                     cur = conn.execute(
-                        "UPDATE qualified_leads SET qualification_status = ?, updated_at = ? WHERE id = ?",
+                        "UPDATE qualified_leads SET qualification_status = ?, updated_at = ? WHERE id = ? AND caller_phone <> 'ERASED'",
                         (qualification_status, now.isoformat(), lead_id),
                     )
                 conn.commit()
@@ -1575,7 +1646,7 @@ class CallStorage:
                     call_session_id=r["call_session_id"],
                     created_at=_parse_dt(r["created_at"]),
                 )
-        if lead_id in self._leads:
+        if lead_id in self._leads and self._leads[lead_id].caller_phone != "ERASED":
             self._leads[lead_id].qualification_status = qualification_status
             if notes is not None:
                 self._leads[lead_id].qualification_notes = notes
@@ -1789,7 +1860,7 @@ class CallStorage:
                         (cid,),
                     )
                     cur.execute(
-                        "UPDATE call_transcripts SET content = '[Redacted per DPDP request]' WHERE call_session_id = %s::uuid",
+                        "UPDATE call_transcripts SET content = '[Redacted per DPDP request]', metadata = '{}' WHERE call_session_id = %s::uuid",
                         (cid,),
                     )
                     redacted_transcripts += cur.rowcount or 0
@@ -1810,11 +1881,11 @@ class CallStorage:
             with self._sqlite_conn() as conn:
                 for cid in call_ids:
                     conn.execute(
-                        "UPDATE call_sessions SET caller_number = 'ERASED', metadata = json_remove(metadata, '$.discovery', '$.call_summary', '$.summary_source') WHERE id = ?",
+                        "UPDATE call_sessions SET caller_number = 'ERASED', erased_at = CURRENT_TIMESTAMP, metadata = CASE WHEN json_extract(metadata, '$.direction') IN ('inbound','outbound') THEN json_object('direction',json_extract(metadata,'$.direction')) ELSE '{}' END WHERE id = ?",
                         (cid,),
                     )
                     cur = conn.execute(
-                        "UPDATE call_transcripts SET content = '[Redacted per DPDP request]' WHERE call_session_id = ?",
+                        "UPDATE call_transcripts SET content = '[Redacted per DPDP request]', metadata = '{}' WHERE call_session_id = ?",
                         (cid,),
                     )
                     redacted_transcripts += cur.rowcount or 0
@@ -1837,12 +1908,15 @@ class CallStorage:
             for cid in call_set:
                 if cid in self._sessions:
                     self._sessions[cid].caller_number = "ERASED"
-                    self._sessions[cid].metadata.pop("discovery", None)
-                    self._sessions[cid].metadata.pop("call_summary", None)
-                    self._sessions[cid].metadata.pop("summary_source", None)
+                    metadata = self._sessions[cid].metadata
+                    direction = metadata.get("direction")
+                    metadata.clear()
+                    if direction in ("inbound", "outbound"):
+                        metadata["direction"] = direction
             for entry in self._transcripts:
                 if entry.call_session_id in call_set:
                     entry.content = "[Redacted per DPDP request]"
+                    entry.metadata.clear()
                     redacted_transcripts += 1
             for lid in lead_set:
                 if lid in self._leads:
@@ -1872,7 +1946,7 @@ class CallStorage:
     ) -> LeadRecord | None:
         now = datetime.now(UTC)
         existing = self.get_lead(lead_id)
-        if existing is None:
+        if existing is None or existing.caller_phone == "ERASED":
             return None
         new_name = caller_name.strip() if caller_name is not None else existing.caller_name
         new_phone = caller_phone.strip() if caller_phone is not None else existing.caller_phone
@@ -1902,7 +1976,7 @@ class CallStorage:
                         qualification_status = %s,
                         qualification_notes = %s,
                         updated_at = %s
-                    WHERE id = %s::uuid
+                    WHERE id = %s::uuid AND caller_phone <> 'ERASED'
                     RETURNING *
                     """,
                     (
@@ -1946,7 +2020,7 @@ class CallStorage:
                     SET caller_name = ?, caller_phone = ?, budget_min_inr = ?, budget_max_inr = ?,
                         preferred_locations = ?, asset_category = ?, acquisition_timeline = ?,
                         qualification_status = ?, qualification_notes = ?, updated_at = ?
-                    WHERE id = ?
+                    WHERE id = ? AND caller_phone <> 'ERASED'
                     """,
                     (
                         new_name,

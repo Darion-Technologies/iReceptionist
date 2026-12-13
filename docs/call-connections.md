@@ -4,7 +4,7 @@
 
 Open **Integrations → Preview a sample CRM handoff** to inspect a synthetic lead. The preview sends nothing. Leave the destination disconnected to keep using the existing Leads, Calls and Schedule panels. The preview illustrates a handoff and does not test provider authentication.
 
-Apply [migration 020](../migrations/020_call_connections.sql) once after the existing PostgreSQL migrations. Deploy the API, voice worker and dashboard together. Set `AUTH_MODE=enforced`, `PUBLIC_BASE_URL`, a strong stable `CREDENTIAL_ENCRYPTION_KEY` and `CALL_CONNECTIONS_ENABLED=true` on both services. The encryption key falls back to the authentication session secret. Changing the key requires re-encrypting archives and credentials and rebuilding CRM phone indexes. The feature flag defaults off. With it off, the existing LiveKit recording behavior is unchanged.
+Apply the [database upgrades](#upgrades-and-recovery) first. Deploy the API, voice worker and dashboard together. Set `AUTH_MODE=enforced`, `PUBLIC_BASE_URL`, a strong stable `CREDENTIAL_ENCRYPTION_KEY` and `CALL_CONNECTIONS_ENABLED=true` on both services. The encryption key falls back to the authentication session secret. Changing the key requires re-encrypting archives and credentials and rebuilding CRM phone indexes. The feature flag defaults off. With it off, the existing LiveKit recording behavior is unchanged.
 
 A workspace owner or manager selects retention and recording in **Integrations**. CRM delivery is independent. Enable recording in the LiveKit project as well. If the job has recording disabled the worker leaves it disabled. Recording starts at session start, with an announcement in the opening greeting. Only enable it for calls already authorized for recording. This version does not collect verbal consent or support pausing mid-call. When the feature is enabled, tenants without archive opt-in request audio recording off from the SDK. Check project-level LiveKit data settings separately.
 
@@ -26,7 +26,7 @@ Import eligible calls from Integrations. The queue uses the shorter of 30 days a
 
 ## CRM delivery
 
-Choose one destination per workspace. Credentials are stored encrypted. Saving replaces the configuration and invalidates remaining deliveries from earlier revisions. Re-enter credentials when saving. Tokens need manual renewal. Use sandbox accounts to verify destination fields before sending actual calls.
+Choose one destination per workspace. Credentials are stored encrypted. Saving recording preferences preserves queued deliveries. A change to the provider, credentials, destination or mapping starts a new revision. Review pending and skipped deliveries from earlier revisions before changing destinations. Tokens need manual renewal. Use sandbox accounts to verify destination fields before sending actual calls.
 
 | Destination | Required configuration |
 | --- | --- |
@@ -50,3 +50,13 @@ Send HTTPS POST requests to `/api/v1/clients/{tenant}/crm-context` with `Authori
 ```
 
 Omitted fields retain existing values. Stored context is encrypted and available for later calls. A contact marked closed or do-not-contact suppresses manual outbound calls and customer recovery workflows while this integration is enabled. Ensure the source CRM sends suppression updates. Send a callback request only for an open, consenting contact with `callback_requested` and `voice_consent` both true, a unique `event_id`, E.164 phone and optional `delay_minutes`. This submits a voice workflow through the existing calling-hours and policy checks. Test in an isolated environment with mocked telephony. Keep suppression controls active until outstanding workflows have been reviewed.
+
+## Upgrades and recovery
+
+Pause writers and retain a database snapshot, a matching encrypted recording directory and a separately secured copy of the encryption key. Use the same PostgreSQL major version for dump, restore and server. Test recovery on an isolated host with outbound delivery disabled.
+
+1. Verify the target in `DATABASE_URL`. For an existing untracked schema, compare each applied migration with the database and deployment records. Only if 001 through 020 are already applied, run `uv run python -m scripts.migrate_supabase --schema-only --baseline-through 20` once. Substitute the verified number if different. The baseline trusts your review. Append `--allow-local` for a verified non-Supabase host.
+2. For fresh and tracked installations run `uv run python -m scripts.migrate_supabase --schema-only`. Repeat to confirm no migrations remain. Leave checksummed files unchanged. Apply 021 through 023 before starting the updated services.
+3. In staging, archive a synthetic Ogg Opus call. Copy the encrypted directory into an isolated restore location. Set `RECORDING_DIRECTORY` to that copy and supply the original key from separate storage. With the staging source in `DATABASE_URL`, run `uv run python -m scripts.backup_restore_verify --restore-dsn "$EMPTY_SCRATCH_DSN" --verify-local-audio "$TENANT" "$CALL_ID"`. Require both restore and recording flags to be true. Repeat with a missing file and an incorrect key, omitting the restore option. Both checks must fail.
+4. Point the isolated app at the restored database. Verify authorized playback, erase the synthetic call, run cleanup and check that playback and queued exports are gone. Investigate low space and failed recordings in Integrations. A database dump alone excludes local audio.
+5. If rollout fails, keep workers paused. Restore the matching snapshot and files into a separate environment, reapply subsequent erasures and reconcile any external sends or calendar changes before routing traffic back. For uncertain billing sends, verify provider evidence before using `reconcile_billing_alert`. Unresolved calendar moves can hold both time slots until reconciled.

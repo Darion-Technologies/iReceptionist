@@ -27,7 +27,7 @@ npm --prefix sarvam-ui run build
 ```
 
 1. Set `DATABASE_URL` in `.env`. Development and production require PostgreSQL. Only tests support in-memory storage.
-2. For a fresh database, apply the numbered SQL files in [migrations](migrations/) in ascending order with a migration account. For an existing database, apply only outstanding migrations.
+2. Use a migration account and run `uv run python -m scripts.migrate_supabase --schema-only`. Add `--allow-local` for a verified non-Supabase target. For an existing database without a migration ledger, follow the [baseline and recovery procedure](docs/call-connections.md#upgrades-and-recovery) first.
 3. Configure LiveKit and the speech and language providers selected in your [tenant profile](configs/clients/). See the [API keys guide](docs/API_KEYS_GUIDE.md). Keep credentials out of Git.
 
 Start the API and voice worker in separate terminals.
@@ -44,7 +44,7 @@ Check [API readiness](http://127.0.0.1:8000/readyz) and confirm the worker regis
 
 ## Recordings and CRM
 
-For a new installation, apply [migration 020](migrations/020_call_connections.sql) and configure both services with `AUTH_MODE=enforced`, `CALL_CONNECTIONS_ENABLED=true` and the same stable `CREDENTIAL_ENCRYPTION_KEY`. Set `PUBLIC_BASE_URL` for dashboard links. Restart both services after changing the environment.
+For a new installation, apply all numbered migrations and configure both services with `AUTH_MODE=enforced`, `CALL_CONNECTIONS_ENABLED=true` and the same stable `CREDENTIAL_ENCRYPTION_KEY`. Set `PUBLIC_BASE_URL` for dashboard links. Restart both services after changing the environment.
 
 **Recordings** require LiveKit project recording and workspace opt-in. An owner or manager can enable the archive in **Integrations**, choose retention and allow downloads. Recording starts before the spoken announcement. Enable it only for calls already authorized for recording.
 
@@ -59,7 +59,7 @@ See [Call recordings and CRM connections](docs/call-connections.md) for storage 
 ## Tests and deployment
 
 ```bash
-uv run pytest
+uv run python -m pytest
 npm --prefix sarvam-ui test -- --maxWorkers=1
 npm --prefix sarvam-ui run build
 ```
